@@ -6,6 +6,37 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.8.0] - 2026-12-02
+
+### Added
+
+- **SQL-injection / sqlmap next-steps after a real web crawl** (`_sqli_recos`, surfaced from the
+  `--crawl`/katana block in `fp_web_slow`). Once katana has crawled a site, palantir now turns the
+  injection points it found into a ready `sqlmap` workflow — recommendations only, it never runs
+  sqlmap or any SQL query — mirroring the HTB "SQL Injection Fundamentals" + "SQLMap Essentials"
+  modules. It covers the full spectrum: detection on **GET** params and on **POST** forms (built from
+  the form's real fields, with the anti-CSRF token marked via `--csrf-token`/`--csrf-url` and logins
+  flagged for `--risk=3` OR-payloads); the authenticated/complex path (`-r request.txt` from Burp,
+  cookie injection `--cookie="id=1*"`, JSON-body APIs `--data '{"id":1}'`, multipart → `-r`); the
+  "not detected" tuning branch (`--level=5 --risk=3`, `--parse-errors`, `--technique`, `--tamper`,
+  `--dbms`, `--flush-session`, `--ignore-code`) and the manual branch (non-standard boundary →
+  `--prefix/--suffix`; `AND`/`OR` filtered → UNION `--technique=U`; small-table enumeration →
+  `--sql-query`); enumeration **only once injection is confirmed** (`--banner/--current-*/--is-dba/
+  --users/--passwords/--privileges/--schema/--search/--columns/--dump`); and OS exploitation **only
+  if the DB user is DBA** (`--file-read/--file-write/--os-shell/--os-cmd`). Each escalation line is
+  clearly gated ("only if it confirms" / "only if DBA"), emitted once, and the per-endpoint lines are
+  capped so the next-steps don't flood.
+- **Deeper parsing of the katana crawl to feed the SQLi workflow** (`_parse_katana_jsonl`, now also
+  returning `params` and `form_details`). It surfaces URLs that carry a GET query string over a
+  **non-static** resource as injection candidates (static assets like `app.js?v=9`/`style.css` are
+  filtered out), extracts each form's `method`/`action`/`enctype`/`parameters` (confirmed against
+  katana's own Go structs) to build the `--data`, and parses `response.xhr_requests` — the XHR/fetch
+  endpoints a headless crawl captures (API/SPA endpoints the static crawl never visits), adding their
+  GET params and form-encoded POST bodies as further candidates. Parameters hidden **inside JS**
+  (`script.php?param=`, already used for the LFI probe) are folded in as GET candidates too. When the
+  app looks JS-heavy (forms present or no GET params found), palantir also recommends a deeper
+  **headless** re-crawl (`katana -headless -d 3`) to reveal more attack surface.
+
 ## [2.7.0] - 2026-11-28
 
 ### Added
