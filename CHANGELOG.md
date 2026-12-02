@@ -6,6 +6,25 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.8.1] - 2026-12-02
+
+### Changed
+
+- **`--crawl` now crawls headless automatically when a real browser is available** — no extra flags
+  needed. When a Chrome/Chromium binary is on the `PATH` (`_chrome_bin`), katana runs with
+  `-headless -no-sandbox -system-chrome -xhr-extraction -d 3`: it executes JS and captures the
+  XHR/fetch endpoints of APIs/SPAs that the static crawl never sees, so more params and forms reach
+  the sqlmap workflow. `-system-chrome` is forced so katana never downloads its own (~150 MB)
+  Chromium over the network behind the operator's back. When no browser is present (e.g. a default
+  Kali box, which ships Firefox, not Chromium), the crawl falls back to the previous static mode and
+  recommends installing one as a next-step (`sudo apt install -y chromium`) — it recommends, it never
+  downloads. A safety net re-runs the static crawl if the headless attempt fails (broken browser,
+  unsupported flag, timeout, empty output), so a crawl never silently produces nothing.
+- Sharpened the SQLi enumeration next-step (`_sqli_recos`): it now makes explicit that `--dump`
+  **auto-cracks** hash-looking columns of an application table (distinct from `--passwords`, which
+  cracks the DBMS users' own hashes), and that `--search -C/-T` is the way to locate a table/column
+  when its exact name is unknown.
+
 ## [2.8.0] - 2026-12-02
 
 ### Added

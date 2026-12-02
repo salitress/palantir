@@ -160,7 +160,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.8.0"
+__version__ = "2.8.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -992,6 +992,23 @@ def _run_capture_progressive(cmd, timeout=1800, stall_timeout=300, poll_interval
 def have(tool):
     """¿Está la herramienta en el PATH?"""
     return shutil.which(tool) is not None
+
+
+# Binarios de navegador que katana -headless puede reutilizar con -system-chrome. Sin uno,
+# katana se descargaría su PROPIO Chromium (~150MB) por la red a mitad del escaneo, cosa que
+# NO queremos hacer a espaldas del operador: por eso --crawl solo va headless si YA hay un
+# navegador instalado; si no, cae al crawl estático y RECOMIENDA instalar chromium (ver
+# fp_web_slow). Orden: el nombre de paquete de Kali/Debian (chromium) primero.
+_CHROME_BINS = ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome")
+
+
+def _chrome_bin():
+    """Primer binario de Chrome/Chromium en el PATH, o None. Decide si --crawl puede ir
+    HEADLESS (navegador real: ejecuta JS y captura XHR/fetch) o cae al crawl estático."""
+    for b in _CHROME_BINS:
+        if have(b):
+            return b
+    return None
 
 
 def sanitize(s):
@@ -5384,9 +5401,11 @@ def _sqli_recos(param_urls=None, form_details=None, forms=None, base_url=None, l
     # 6) Enumeración — SOLO tras confirmar la SQLi (sqlmap reutiliza la sesión, no vuelve a detectar).
     recos.append(
         f'sqlmap {anchor} --batch --banner --current-user --current-db --is-dba --users --passwords --privileges   # SOLO '
-        "si confirma: versión/usuario/BD actual, si es DBA, usuarios del DBMS y sus hashes (los crackea solo con su "
-        "diccionario) y privilegios. Estructura: --schema; localizar: --search -C pass / --search -T user; volcar: --dbs "
-        "→ -D <db> --tables → -D <db> -T <tabla> --columns → --dump (-C col1,col2 / --where / --dump-format=sqlite); todo: --all")
+        "si confirma: versión/usuario/BD actual, si es DBA, y los usuarios/hashes DEL DBMS (--passwords; los crackea solo "
+        "con su diccionario). Estructura: --schema; localizar (sin saber el nombre exacto): --search -C pass / --search -T "
+        "user; volcar: --dbs → -D <db> --tables → -D <db> -T <tabla> --columns → --dump (-C col1,col2 / --where / "
+        "--dump-format=sqlite — y --dump AUTOCRACKEA también las columnas con pinta de hash de la tabla de la app, "
+        "no solo --passwords); todo: --all")
 
     # 7) Explotación del SO — SOLO si el usuario de la BD es DBA (lectura/escritura de ficheros → RCE).
     recos.append(
@@ -5912,12 +5931,36 @@ def fp_web_slow(ip, p, res, whatweb_out, host, deep, hostname=None):
 
     if CRAWL:
         if have("katana"):
-            info(f"katana contra {url} — crawling real, puede tardar hasta un par de minutos")
-            cmd = ["katana", "-u", url, "-d", "2", "-jc", "-fx", "-kf", "all",
-                   "-mdp", "60", "-or", "-ob", "-silent", "-jsonl", "-timeout", "10"]
-            rc, out = run_capture(cmd, timeout=180)
+            # --crawl ya va PROFUNDO sin flags de más: si hay un navegador real (Chrome/Chromium) en el
+            # sistema, katana crawlea HEADLESS (ejecuta JS y llena response.xhr_requests con los XHR/fetch
+            # de APIs/SPAs que el crawl estático jamás ve). Se fuerza -system-chrome para NO descargar un
+            # Chromium propio (~150MB) por la red a espaldas del operador; -no-sandbox porque en Kali/HTB
+            # se corre como root. Si NO hay navegador, cae al crawl estático y luego RECOMIENDA instalar
+            # chromium (nunca lo descarga solo). -d 3 (vs 2) porque el headless aguanta más profundidad.
+            chrome = _chrome_bin()
+            if chrome:
+                info(f"katana contra {url} — crawling real HEADLESS ({chrome}: ejecuta JS y captura XHR/fetch), puede tardar unos minutos")
+                cmd = ["katana", "-u", url, "-d", "3", "-jc", "-fx", "-kf", "all",
+                       "-headless", "-no-sandbox", "-system-chrome", "-xhr-extraction",
+                       "-mdp", "60", "-or", "-ob", "-silent", "-jsonl", "-timeout", "15"]
+                rc, out = run_capture(cmd, timeout=300)
+            else:
+                info(f"katana contra {url} — crawling real (estático, sin navegador), puede tardar un par de minutos")
+                cmd = ["katana", "-u", url, "-d", "2", "-jc", "-fx", "-kf", "all",
+                       "-mdp", "60", "-or", "-ob", "-silent", "-jsonl", "-timeout", "10"]
+                rc, out = run_capture(cmd, timeout=180)
+            # Red de seguridad: si el headless falló (chrome roto, flag no soportado, timeout o 0 salida),
+            # NO nos quedamos sin crawl — reintentamos el estático, que siempre funciona si katana está.
+            headless_failed = bool(chrome) and (rc != 0 or not (out or "").strip())
+            if headless_failed:
+                info("katana -headless no produjo salida — reintento con crawl estático")
+                cmd = ["katana", "-u", url, "-d", "2", "-jc", "-fx", "-kf", "all",
+                       "-mdp", "60", "-or", "-ob", "-silent", "-jsonl", "-timeout", "10"]
+                rc, out = run_capture(cmd, timeout=180)
+            did_headless = bool(chrome) and not headless_failed
             _step(res, shlex.join(cmd), rc == 0, out,
-                  note="crawling real: sigue enlaces/JS/formularios de verdad (no adivina rutas como ffuf) — --crawl: opt-in")
+                  note="crawling real: sigue enlaces/JS/formularios de verdad (no adivina rutas como ffuf)" +
+                       (" — HEADLESS: ejecuta JS y captura XHR/fetch" if did_headless else "") + " — --crawl: opt-in")
             crawled = _parse_katana_jsonl(out)
             if crawled["urls"]:
                 js = sum(1 for u in crawled["urls"] if u.split("?")[0].endswith(".js"))
@@ -5971,15 +6014,22 @@ def fp_web_slow(ip, p, res, whatweb_out, host, deep, hostname=None):
                         f"Katana {port}: {len(get_cands)} endpoint(s) con parámetros GET — candidatos a "
                         "SQL injection (sqlmap recomendado en los pasos, NO ejecutado)"))
                 res["next"] += _sqli_recos(get_cands, crawled["form_details"], crawled["forms"], base_url=url)
-                # Crawl MÁS PROFUNDO opt-in: el crawl por defecto (-d 2, sin navegador) no ejecuta JS ni
-                # captura XHR/fetch. En apps JS-heavy/SPA (hay formularios o NO salió ningún parámetro GET)
-                # merece la pena recomendar un segundo crawl headless: ejecuta JS y llena response.xhr_requests
-                # (endpoints de API que el estático no ve) → más superficie que pasar a sqlmap. Solo se recomienda.
-                if crawled["forms"] or not get_cands:
-                    res["next"].append(
-                        f"katana -u {url} -headless -jc -fx -kf all -d 3 -mdp 60 -or -ob -silent -jsonl -timeout 15   "
-                        "# crawl MÁS PROFUNDO con navegador real: ejecuta JS y captura XHR/fetch (endpoints de "
-                        "APIs/SPAs que el crawl estático no ve) → reaparecen más params/formularios para sqlmap")
+                # --crawl ya intentó ir headless solo (ver arriba). Si NO se pudo (no había navegador, o el
+                # headless falló y caímos al estático), el crawl no ejecutó JS ni capturó XHR/fetch: en apps
+                # JS-heavy/SPA (hay formularios o NO salió ningún parámetro GET) eso deja superficie sin ver.
+                # Sin navegador → OFRECEMOS instalar chromium (no lo descargamos). Con navegador roto → damos
+                # el comando headless a mano. Siempre se RECOMIENDA, nunca se descarga/ejecuta solo.
+                if not did_headless and (crawled["forms"] or not get_cands):
+                    if chrome is None:
+                        res["next"].append(
+                            "sudo apt install -y chromium   # instala un navegador real → con él `palantir "
+                            "--crawl` crawlea HEADLESS automáticamente: ejecuta JS y captura XHR/fetch "
+                            "(endpoints de APIs/SPAs que el crawl estático no ve) → más params/formularios para sqlmap")
+                    else:
+                        res["next"].append(
+                            f"katana -u {url} -headless -no-sandbox -system-chrome -xhr-extraction -jc -fx -kf all "
+                            "-d 3 -mdp 60 -or -ob -silent -jsonl -timeout 20   # el crawl headless falló aquí "
+                            f"(¿{chrome} roto/incompatible?): reláncalo a mano para ejecutar JS y capturar XHR/fetch")
                 # LFI confirmado contra parámetros vistos DENTRO del JS (ver _extract_js_params):
                 # katana no ejecuta JS, así que 'script.php?param=' solo como string literal
                 # nunca se visita como URL por sí solo — caso real: index.php?referer= hallado
@@ -18048,6 +18098,9 @@ def selftest():
     assert "http://x.com/api/v1/user?id=7" in _kxhr["params"]            # XHR GET con ?id= → candidato SQLi
     assert any(fd["action"] == "http://x.com/api/v1/login" and fd["parameters"] == ["user", "pass"]
                for fd in _kxhr["form_details"])                          # XHR POST form-encoded → form_details
+    # --crawl headless: _chrome_bin detecta un navegador real del sistema (o None) → decide si el crawl
+    # va HEADLESS (ejecuta JS/captura XHR) o cae al estático y OFRECE instalar chromium. Invariante sin red.
+    assert _chrome_bin() is None or _chrome_bin() in _CHROME_BINS
     # --nuclei: parseo del jsonl (tolerante a líneas no-JSON) + orden/mapeo de severidad
     _nuclei_jsonl = "\n".join([
         json.dumps({"template-id": "tls-version", "info": {"name": "TLS", "severity": "low"}, "matched-at": "x:443"}),
