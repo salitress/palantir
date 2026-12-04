@@ -6,6 +6,156 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.9.0] - 2026-12-04
+
+### Added
+
+Big bucket-A batch mined from the CPTS vault and folded into palantir's existing
+"detect-and-RECOMMEND, never execute" plumbing. Every helper is pure (no network,
+no subprocess) and testable in `--selftest`; all new hooks only add findings and
+next-steps, nothing is executed that was not already.
+
+- **A#4 Version→CVE banner matcher** (`_banner_cves` + `_VERSION_CVES` table).
+  Curated producto+version → CVE + severity + copy-paste next-step. palantir
+  already captured versions with `-sV`/banners but never crossed them against a
+  table. Entries: ProFTPD mod_copy (CVE-2015-3306), CoreFTP <727 (CVE-2022-22836),
+  OpenSMTPD ≤6.6.2 (CVE-2020-7247), RDP BlueKeep (CVE-2019-0708), SMBGhost
+  (CVE-2020-0796), PRTG <18.2.39 (CVE-2018-9276), ColdFusion 8 (CVE-2010-2861),
+  OpenSSH <7.8 userenum (CVE-2018-15473), vsftpd 2.3.4 backdoor (CVE-2011-2523),
+  Apache CGI Shellshock (CVE-2014-6271). Hooked in `fp_ftp` (welcome banner),
+  `fp_smtp` (EHLO), `fp_ssh` (SSH banner), `fp_web_slow` (whatweb_out) and
+  `fp_snmp` (installed-software OIDs).
+- **A#5a Policy-aware wordlist filter** in `_wordlist_recos`
+  (`_policy_filter_pipeline`). The `grep -E` filter chain that recorts a CeWL/CUPP
+  wordlist now adapts to the real pass-policy that `_parse_pass_pol` already
+  extracted (min-length + complexity): `complex=0` drops the upper/digit/special
+  requirements; `complex=1` emits the full `[A-Z]`/`[0-9]`/`[^A-Za-z0-9]` chain
+  with the exact `min_len` the domain requires. The HTB "Custom Wordlists" filter
+  was hardcoded 8-chars-plus-mayús until now.
+- **A#5b Precise hydra http-post-form builder** in `_wordlist_recos`
+  (`_best_login_form` + `_hydra_form_string`). Builds the hydra `http-post-form`
+  string from the REAL form fields katana already parsed, not the placeholder
+  `username=^USER^&password=^PASS^`: the `username`/`password` fields are detected
+  by regex, a CSRF token (reusing `_CSRF_NAME_RX` from the sqli_recos work) is
+  marked `<CSRF-del-GET-previo>` with a note that hydra needs the dynamic value,
+  and the `F=<error>` substring is pre-filled from the detected failure probe
+  (when supplied) instead of a hardcoded message.
+- **A#6 Unified identity pool** (`_normalize_identities` +
+  `_merge_extra_identities`). palantir already merged kerbrute/SMB-RID/LDAP users
+  into `ad_users.txt`; now finger, SMTP-VRFY/RCPT, SNMP sysContact/LanMgr and
+  web-crawled emails are funneled through the same merge (email local-part,
+  `DOM\user` → `user`, dedup case-insensitive, SIDs/GUIDs dropped). Hooks in
+  `fp_finger`, `fp_smtp`, `fp_snmp`, `fp_imap_pop3` and the katana crawl block.
+- **A#10 SPF / TXT → internal IPs + 3rd-party provider map**
+  (`_parse_spf_record` + `_spf_internal_ips` + `_TXT_PROVIDER_HINTS` +
+  `_txt_providers`). palantir already ran `dig TXT` in `fp_dns_nameservers` but
+  only printed the raw strings. Now `ip4:`/`ip6:` IPs are parsed and the ones
+  that fall in RFC1918/CGNAT are promoted to a `critica/alta` finding
+  ("SPF LEAKA IPs internas"), with a one-liner `nmap` on the leaked IP; and
+  `include:` directives are mapped to providers (Microsoft 365, Google Workspace,
+  Mailgun, SendGrid, Zoho, Atlassian, Salesforce…) so the stack is visible at a
+  glance.
+- **A#11 Cloud-storage detector** (passive) (`_CLOUD_STORAGE_RX` +
+  `_cloud_storage_hits`). Scans the HTML of each crawled URL for references to
+  AWS S3 (`*.s3*.amazonaws.com`), Azure Blob (`*.blob.core.windows.net`) and GCS
+  (`*.storage.googleapis.com` / `storage.googleapis.com/<bucket>`). Flags the
+  bucket and recommends a read-only `curl -sI`/`?comp=list`/`?prefix=` to check
+  if it is public — never downloads.
+- **A#12 Subdomain-takeover detector** (`_TAKEOVER_FP` + `_takeover_from_cname`).
+  For every passively-enumerated subdomain (capped at 30) resolves the CNAME +
+  cross-references against the can-i-take-over-xyz fingerprint table (AWS S3,
+  GitHub Pages, Heroku, Azure CloudApp/Blob, Fastly, Shopify, Pantheon, Tumblr,
+  Bitbucket, Readme), optionally issues ONE GET to confirm the "unclaimed" body
+  substring (`NoSuchBucket`, "There isn't a GitHub Pages site here", "No such
+  app", "Fastly error: unknown domain", "The gods are wise…"). `confirmado` →
+  `critica`; `candidato` → `alta`.
+- **A#13 IDOR candidate detector + JS function-disclosure**
+  (`_IDOR_PARAM_NAMES` + `_classify_idor_value` + `_JS_IDOR_BUILDERS` +
+  `_idor_candidates`). Classifies values by shape (`seq` for small integers,
+  `md5`/`sha1`/`uuid`/`b64`/`hex` for opaque refs). If a ref is opaque, greps
+  the crawled `.js` bodies for the builder (`CryptoJS.MD5`, `btoa(`, `crypto.subtle`,
+  `HmacSHA*`, `Base64.encode`) — once the builder is known, the ref is
+  derivable and mass-enum becomes trivial. Mass-enum loops are RECOMMENDED only
+  (consistent with palantir's read-only stance, exfil = active).
+- **A#14 Upload-form bypass recommender** (`_is_upload_form` +
+  `_upload_bypass_tips`). Any crawled form with `enctype=multipart/form-data` and
+  a file-ish field → one `alta` finding + the 8-step bypass matrix as
+  next-steps: double-extension, alt-PHP (`.phtml`/`.phar`), Content-Type swap,
+  magic-byte `GIF89a`, null-byte, polyglot zip/phar, SVG+script, LFI-chain hint.
+  Pasive — nothing is uploaded.
+- **A#15 HTTP verb-tampering (OPTIONS enum)** (`_verb_tamper_tips`). ONE OPTIONS
+  to the web root + one GET; if GET returns 401/403, recommend testing alternate
+  verbs (HEAD/POST/PUT/PATCH) and `$_REQUEST` GET↔POST filter-inconsistency. If
+  the Allow header lists `PUT`/`PROPFIND`/`TRACE`, emits the matching bypass
+  tip (webshell upload / WebDAV / Cross-Site Tracing).
+- **A#17 Command-injection candidate recommender** (`_CMDI_PARAM_NAMES` +
+  `_CMDI_CONTEXT_WORDS` + `_cmdi_candidates` + `_cmdi_tips`). Pattern-match
+  passive over param/form-field names that sound like shell sinks
+  (`ip`/`host`/`ping`/`nslookup`/`cmd`/`exec`/`file`/…). If the root HTML
+  mentions "Ping Tool"/"traceroute"/"network diagnostic" the context is marked
+  `strong`. Emits the full operator table + blacklist-evasion table
+  (`$IFS`/`%09`, `WhOaMi`/`$(rev<<<)`, b64, wildcards, Windows caret/env
+  variants) once per page. **No active probe**.
+- **A#20 MX-based mail-stack classifier** (`_MX_CLOUD_HINTS` + `_classify_mx` +
+  `_mail_stack_tips`). `dig MX dom +short` already runs — now its hosts are
+  classified `cloud` (`protection.outlook.com`, `aspmx.l.google.com`, Mimecast,
+  Proofpoint, Mailgun, SendGrid, Zoho, Fastmail) vs `self-hosted` vs `mixto`;
+  the recommendation chain routes accordingly: cloud → `o365spray` / `MailSniper`
+  instead of pointless `hydra smtp` against a tenant that caps auth attempts.
+- **A#24 NFS nfs-ls sensitive files + UID/GID parser** (`_NFS_LS_LINE_RX` +
+  `_parse_nfs_ls` + `_nfs_sensitive_files_from_ls`). Parses the nmap NSE
+  `nfs-ls` output (which lists export CONTENTS without mounting) and cross-refs
+  the names against `_SMB_LOOT_RE` (`id_rsa`/`.kdbx`/`web.config`/…) + flags
+  any entry owned by UID=0. Also recommends `useradd -u <uid> nfsreader` when a
+  non-trivial UID would be needed to read the file (classic "match the UID" NFS
+  trick).
+- **A#25 Mail ssl-cert + capability harvester** (`_parse_mail_ssl_cert` +
+  `_parse_mail_capabilities`). palantir already called the `ssl-cert`,
+  `imap-capabilities` and `pop3-capabilities` NSEs in `fp_imap_pop3` but only
+  showed the raw output. Now: CN/SAN → hostnames worth adding to `/etc/hosts` as
+  vhost; `emailAddress=` → identities funneled through `_merge_extra_identities`;
+  `AUTH=PLAIN` without `STARTTLS/STLS` → one `alta` finding "credentials travel
+  in cleartext".
+- **A#26 IPMI vendor-aware default creds** (`_IPMI_VENDOR_MAP` +
+  `_ipmi_vendor_from_text` + `_ipmi_vendor_tips`). Identifies the BMC vendor
+  (Dell/HP/HPE/IBM/Lenovo/Supermicro/Intel/Fujitsu/Oracle) from the
+  `ipmi-version` NSE and Windows service banners, then emits the correct
+  vendor-specific creds (`root:calvin` / `Administrator:random8` /
+  `USERID:PASSW0RD` / `ADMIN:ADMIN` / `root:changeme`) and a hashcat `-m 7300`
+  RAKP recipe with the vendor-appropriate mask.
+- **A#1 Safe-Spray Planner (badpwdcount-aware)** (`_parse_badpwd_from_users` +
+  `_safe_spray_plan` + `_format_spray_plan`). palantir already parsed the
+  domain's lockout-policy and already ran `--spray --safe`; the missing piece
+  was combining it with the per-user `badpwdcount` that `nxc --users` exposes.
+  `confirm_creds_spray` now, when a lockout policy is detected on a single
+  target, pulls `--pass-pol` + `--users`, computes the per-account safe budget
+  (`budget[u] = max(0, threshold - safety_margin - badpwd[u])`), emits a
+  one-line plan ("spray plan: threshold=5, 10 users, safe budget this window =
+  30 attempts, 2 account(s) already near the limit → skip"), and adds a
+  warning that names the at-risk accounts.
+- **A#2 LFI→RCE decision chain** (`_lfi_php_rce_probe` + `_PHP_INI_PATHS` +
+  `_parse_php_ini_flags` + `_lfi_rce_plan`). After `_lfi_probe` confirms an LFI,
+  one extra read via `php://filter/convert.base64-encode/resource=<path>` over
+  the typical `php.ini` locations (PHP 7.0-8.3 / Apache / FPM / CLI); the body
+  is base64-decoded locally and classified: `allow_url_include=On` →
+  `data://` RCE with a ready payload; `extension=expect` loaded → `expect://`
+  shell; otherwise → log-poisoning (User-Agent / PHPSESSID / `/proc/self/environ`).
+  `disable_functions` is surfaced as a warning so the operator doesn't try
+  `system()` when it's blocked.
+- **A#3 SNMP loot → identities + version→CVE** (`_parse_snmp_loot` +
+  `_SNMP_SYSCONTACT_RX` / `_SNMP_LANMGR_*_RX` / `_SNMP_SW_RX`).
+  `_snmp_walk_juicy` already captured `sysContact` (email), LanMgr users
+  (`1.3.6.1.4.1.77.1.2.25.*`) and installed-software (`1.3.6.1.2.1.25.6.3.1.2.*`);
+  they were being printed and thrown away. Now the emails and users go through
+  `_merge_extra_identities` → `ad_users.txt`, and every installed-software
+  string with a version is crossed against `_VERSION_CVES` → CVE findings + the
+  matching `searchsploit` command. Zero extra network cost: all data was
+  already captured.
+- Version bump `2.8.1` → `2.9.0`; selftests added for every new helper
+  (`--selftest` prints `selftest OK`); existing `--version`/`py_compile`/`ruff`/
+  `mypy` gates pass; the SQLi broad-fuzz simulation
+  (`scratchpad/sqli_sim.py`) still prints "TODO OK".
+
 ## [2.8.1] - 2026-12-02
 
 ### Changed
