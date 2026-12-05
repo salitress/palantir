@@ -108,7 +108,9 @@ Más ejemplos copia-pega en [Uso](#uso).
    - **Informe PRELIMINAR (antes del fuzzing)** — en cuanto terminan escaneo, footprint y searchsploit, y **antes** de arrancar el fuzzing web/vhost, se vuelcan ya `report.html`/`report.md`/`findings.json`. El HTML preliminar lleva un banner y se **auto-recarga cada 60 s**, y **va creciendo** con cada puerto/vhost que el fuzzing encuentra; el informe final lo sustituye al terminar. Ese informe final se escribe **siempre**, aunque interrumpas con `Ctrl-C` o falle un comando del fuzzing — nunca te quedas sin informe.
    - **`report.html`** — informe autocontenido (sin CDNs), tema ámbar oscuro, con **Quick wins** arriba, un **índice "Ir a:"** que salta a cada sección, **desplegables** (`<details>` nativos) **agrupados por protocolo real**, tarjetas de resumen, **hallazgos ordenados por severidad** con una **tira de recuento por severidad**, **botón de copiar** en cada comando, filtro de texto y botones expandir/colapsar.
    - **`report.md`** — el mismo informe en **Markdown**, para pegar directamente en las notas/writeups CPTS.
-   - **`findings.json`** — todo el resultado en JSON máquina-legible para reproceso o para volcarlo al informe de pentest.
+   - **`findings.json`** — todo el resultado en JSON máquina-legible (puertos, scripts NSE, footprints, hallazgos —cada uno con `sev` y un nivel de `confidence`—, el desglose de exposición `posture`, el mapa `mitre` de ATT&CK, dominios, web) para reproceso o para volcarlo al informe de pentest.
+   - **Scoring y transparencia** — cada hallazgo lleva una **severidad** y, de forma ortogonal, un nivel de **confianza** (`confirmado` / `inferido` / `heurístico`: no cuánto daño, sino cuánta certeza hay — observado de primera mano, deducido, o un match por patrón que aún hay que validar a mano), mostrado como chip en el HTML, columna `Conf.` en el Markdown y campo `confidence` en el JSON. El informe calcula además una **puntuación de exposición (0–100)** a partir de señales detectadas (heurística de triaje transparente, NO compromiso confirmado), imprime el **CVSS v3.1** base junto a cada CVE con vector oficial del NVD conocido (el único número verificable — nada se inventa), un apéndice **MITRE ATT&CK** (mapeo por patrón) y un apéndice de **metodología de severidad** que publica cómo se deriva todo lo anterior.
+   - **Ledger de cobertura («ausente ≠ limpio»)** — una sección final que lista, explícitamente, **qué NO se comprobó y por qué** (fase opt-in desactivada, barrido omitido, sin credencial): crawling con katana, fuzzing con ffuf, nikto, escáner CMS dedicado, nuclei, el barrido UDP y el camino autenticado — para que un informe con pocos hallazgos deje de leerse como «el objetivo está limpio».
 
 > Historial de cambios en [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -160,6 +162,14 @@ Además: tabla ANSI ordenada, bloque de **★ hallazgos destacados**, resumen de
 - Ejecuta como **root** para SYN scan (`-sS`) y UDP; sin root cae a connect scan (`-sT`).
 
 ## Uso
+
+Ejecuta el fichero directamente, o instálalo como comando `palantir` (el repo trae `pyproject.toml` → console script `palantir`, Python ≥3.8):
+
+```bash
+# instalar como comando `palantir` en el PATH
+pipx install git+https://github.com/salitress/palantir   # aislado (recomendado)
+pip install .                                            # o desde un clon local
+```
 
 ```bash
 chmod +x palantir.py

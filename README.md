@@ -403,9 +403,27 @@ More copy-paste examples in [Usage](#usage).
      findings + ports + footprint + exploits + web), grouped by protocol
      just like the HTML, ready to paste straight into CPTS notes/writeups.
    - **`findings.json`** — the full result as machine-readable JSON (ports,
-     NSE scripts, footprints, findings, domains, web; with
-     `"preliminary": true/false`) for reprocessing or feeding into a pentest
-     report.
+     NSE scripts, footprints, findings — each with `sev` and a `confidence`
+     level —, the `posture` exposure breakdown, the `mitre` ATT&CK map,
+     domains, web; with `"preliminary": true/false`) for reprocessing or
+     feeding into a pentest report.
+   - **Scoring & transparency** — every finding carries a **severity** and,
+     orthogonally, a **confidence** level (`confirmed` / `inferred` /
+     `heuristic`: not how much damage, but how sure the finding is — observed
+     first-hand vs derived vs a pattern-match you still have to hand-validate),
+     shown as a chip in the HTML, a `Conf.` column in the Markdown and the
+     `confidence` field in JSON. The report also computes an **exposure score
+     (0–100)** from detected signals (a transparent triage heuristic, not
+     confirmed compromise), prints a **CVSS v3.1** base score next to each CVE
+     whose official NVD vector is known (the only verifiable number — nothing is
+     invented), a **MITRE ATT&CK** appendix (pattern-mapped) and a
+     **severity-methodology** appendix that publishes how all of the above is
+     derived.
+   - **Coverage ledger ("absent ≠ clean")** — a closing section listing,
+     explicitly, what was **not** checked and why (opt-in phase off, sweep
+     skipped, no credential): katana crawl, ffuf fuzzing, nikto, dedicated CMS
+     scan, nuclei, the UDP sweep and the authenticated path — so a thin report
+     no longer reads as "the target is clean".
 
 ## Requirements
 
@@ -492,6 +510,14 @@ More copy-paste examples in [Usage](#usage).
   to connect scan (`-sT`).
 
 ## Usage
+
+Run the single file directly, or install it as a `palantir` command (the repo ships a `pyproject.toml` → console script `palantir`, Python ≥3.8):
+
+```bash
+# install as a `palantir` command on PATH
+pipx install git+https://github.com/salitress/palantir   # isolated (recommended)
+pip install .                                            # or from a local clone
+```
 
 ```bash
 chmod +x palantir.py
