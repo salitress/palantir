@@ -6,6 +6,202 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.10.0] - 2026-12-05
+
+The large batch after 2.9.0: verifiable, transparent scoring; broader service and
+enumeration coverage; deeper AD CS / web / Linux tradecraft; and targeted
+post-enumeration advice on every high-severity finding. Mined from the
+`ADScanPro/adscan` codebase, a deep read of comparable recon tools (AutoRecon,
+nmapAutomator, Reconnoitre, linWinPwn), and certipy 5.x / SpecterOps AD CS
+tradecraft, then folded into palantir's existing "detect-and-RECOMMEND, never
+execute" model. Nothing is executed against a target: every escalation step
+(certipy req/auth/relay/ca, sqlmap, arjun, linpeas, mount, ypcat, swaks…) is emitted
+as a manual next-step string. New pure helpers are covered in `--selftest`, plus
+integration tests that mock the network layer for `fp_web_fast`, the katana crawl
+block, `fp_ssh`, `fp_nfs` and the DMARC path. Default output for a run is unchanged
+except for the new report sections and recommendations.
+
+### Added — Scoring & transparency
+
+- **CVSS v3.1 base score** (`_cvss_base` + `_CVE_CVSS` table). Computes the exact
+  FIRST §7.1 base score from the official NVD v3.1 vector and shows it (` · CVSS
+  x.x`) next to each CVE that `_banner_cves` already detects. Only CVEs with a
+  vector we are sure of carry a score (BlueKeep, SMBGhost, OpenSMTPD, vsftpd
+  backdoor, Shellshock, OpenSSH userenum, PRTG, ColdFusion); a CVE without a known
+  vector shows no CVSS (honest absence — never an invented number). The score is
+  computed from the vector, not hard-coded, so `--selftest` validates the
+  arithmetic. This is the only *verifiable* number in the report; qualitative
+  severity and the exposure score stay clearly labelled as estimates.
+- **MITRE ATT&CK appendix** (`_mitre_tags` + `_MITRE_RULES`). Maps each finding to
+  its ATT&CK technique by conservative pattern-match over the finding text palantir
+  already emits (AS-REP roasting → T1558.004, Kerberoasting → T1558.003, LLMNR/
+  NBT-NS → T1557.001, LDAP anonymous → T1087.002, spraying → T1110.003, web shell
+  upload → T1505.003, SQLi/RCE/IDOR → T1190, …). A finding with no clear signature
+  is left untagged (no invented techniques). Rendered as a table in report.html and
+  report.md and as a `mitre` array in findings.json. Does not change severity.
+- **Exposure score 0-100** (`_posture_score`). A transparent triage heuristic over
+  detected findings (weights crítica=25, alta=10, media=4, info=1; cap 70; critical
+  floor so ≥1 crítica can never land in the "buena" band). 100 = least exposed.
+  Explicitly labelled as a heuristic over *detected signals*, NOT a measure of
+  confirmed compromise — palantir detects and recommends, it never exploits. Shown
+  as a KPI card (HTML), a headline line (Markdown), a line in the terminal run
+  summary, and a `posture` object (with auditable component breakdown) in
+  findings.json.
+- **Severity-methodology appendix** (`_SEVERITY_METHOD_LINES`). Publishes *how*
+  severity, CVSS and the exposure score are derived, as data, so the reader does not
+  have to take the grading on trust. Rendered in report.html and report.md.
+- **Precise Kerberoast LDAP filter** (`_KERBEROAST_LDAP_FILTER`). Adds a manual
+  `ldapsearch` enumeration next-step whose filter excludes machine accounts and
+  gMSA/sMSA (their 120-240 char managed passwords are not crackable, so listing them
+  as roastable is noise). Read-only recommendation; `GetUserSPNs` already filters
+  server-side — this is for manual understanding/validation.
+
+### Added — Service & enumeration breadth
+
+- **Niche service footprints** (`classify` + `footprint_services`). Three services
+  that the classic recon loop ignored now get their own footprint and default-cred
+  recommendations: **Apache Cassandra** (9042 CQL / 9160 Thrift — default
+  `cassandra`/`cassandra`, `AllowAllAuthenticator`), **distccd** (3632 — CVE-2004-2687
+  unauthenticated RCE if it accepts arbitrary jobs; the classic Metasploitable
+  vector; PoC command only, never run), and **SIP/VoIP** (5060/5061 — extension
+  enumeration via `svwar`/`svmap`, default PBX creds / toll fraud). Port- and
+  name-based detection; does not shadow existing protocols (9200 stays Elastic).
+- **droopescan for Drupal** (`_CMS_RE` + `_CMS_TOOL`). The CMS recommender now
+  recognises Drupal and recommends `droopescan`, alongside the existing WordPress
+  (`wpscan`) and Joomla (`joomscan`) paths. Under `--cms-scan` it runs droopescan
+  (read-only) and counts vuln/CVE references in the output.
+- **AD CS ESC1-ESC16 reference appendix** (`_ADCS_ESC_REF` + `_adcs_esc_ref_lines`).
+  `certipy find` reports ESC codes up to ESC16 but only emits the code; the report
+  now carries a compact catalogue explaining what each one is (ESC1-8 SpecterOps
+  "Certified Pre-Owned" plus ESC9-16: weak SID binding / mappings, ICPR relay,
+  YubiHSM, OID group links, altSecurityIdentities, EKUwu/CVE-2024-49019, CA-wide
+  SID extension). Gated: it renders in report.html and report.md **only** when the
+  run actually detected AD CS — a box without a CA never sees it.
+- **Credentialed-LDAP next steps: ldeep + SCCM** (`provided_creds_check`). With one
+  valid domain credential, alongside the existing BloodHound recommendation palantir
+  now also suggests **ldeep** (offline one-shot LDAP dump — ~40 JSON files, no neo4j,
+  for labs without a GUI or for quick grep) and **passive SCCM/MECM enumeration**
+  (`nxc ldap -M sccm`, with `sccmhunter find` as the follow-up) — a lateral/escalation
+  surface the classic AD recon loop skips. Both use a `PASS` placeholder, never the
+  operator's real secret.
+- **Manual-review + vulners note** (`_SEVERITY_METHOD_LINES`). The methodology
+  appendix now closes with Reconnoitre's philosophy stated plainly: this is a
+  *starting point*, not a verdict — re-read every service and the raw `commands.log`
+  by hand, and enrich detected versions with `nmap -sV --script vulners <ip>`
+  (CVEs from the whole NVD, not just the curated set) before trusting anything.
+
+### Added — AD CS / web / Linux depth
+
+- **AD CS — real CA/template names + the full ESC chain** (`_creds_enum`,
+  `_parse_certipy_find`, `_adcs_ldap_recon_cmds`). `certipy find` now runs with
+  `-ns <dc>` (resolves the CA host via the DC's DNS) and its output is parsed so the
+  suggested `certipy req` carries the **real** CA and template names instead of
+  `CA_NAME`/`TEMPLATE` placeholders (G1). On a vulnerable template palantir now also
+  suggests `certipy auth -pfx` (UnPAC-the-hash / TGT, G2), an `-enabled -hide-admins
+  -json` refinement scan (G5), and per-ESC follow-ups: ESC11 ICPR RPC relay (G6),
+  ESC13 issuance-policy→group note (G7, no invented flags), and the ESC7 CA-officer
+  chain + `certipy ca -backup`→`certsync` golden-cert NTDS dump (G8). When certipy is
+  absent but `ldapsearch` + a domain are available, it falls back to pure-LDAP AD CS
+  enumeration (`ldapsearch` on `pKICertificateTemplate` + `nxc -M adcs` + the msf
+  `ldap_esc_vulnerable_cert_finder`), with a `PASS` placeholder (G3).
+- **Web — API/GraphQL/CORS/favicon/JWT surface in `fp_web_fast`** (read-only, a
+  handful of extra GETs). OpenAPI/Swagger spec discovery (W1, `WEB_API_DOCS` +
+  `_openapi_body_hit`); `.svn`/`.hg`/`.DS_Store` VCS exposure with content
+  confirmation (W2, folded into `WEB_SENSITIVE`); reflected-Origin CORS check with an
+  attacker `Origin` header (W3, `_cors_finding`); Shodan-style favicon hash for
+  infrastructure pivoting (W4, pure MurmurHash3 — no `mmh3` dependency); GraphQL
+  endpoint detection + introspection hint (W6, `_graphql_body_hit`); and passive JWT
+  detection flagging `alg:none`/`HS*` in the root body and `Set-Cookie` (W7,
+  `_jwt_findings`).
+- **Web — injection candidates + param discovery in the `--crawl` block**
+  (`fp_web_slow`). SSTI and SSRF candidate parameters flagged by name with a
+  detection polyglot / OOB+metadata recipe (W8, `_ssti_candidates`/`_ssrf_candidates`,
+  same passive model as the existing cmd-injection detector); JWTs found in crawled JS
+  bundles (W7); hidden-parameter discovery via `arjun`/`paramspider` (W5); and
+  header/stack-gated hints for cache poisoning, request smuggling and WebSocket
+  (CSWSH) testing (W9).
+- **Mail — DMARC spoofability** (`fp_dns_nameservers`, W10, `_dmarc_verdict`). Reads
+  `_dmarc.<domain>` TXT; an absent record or `p=none` flags the domain as spoofable
+  (with an authorized `swaks` PoC), `p=quarantine` is info, `p=reject` is clean.
+- **Linux — SSH algorithms, NIS, NFSv4, post-foothold** (`fp_ssh`, `fp_nfs`,
+  `_ssh_post_enum`). Terrapin (CVE-2023-48795) + weak CBC/MAC/host-key/KEX detection
+  from the `ssh2-enum-algos` output palantir already collects, with an `ssh-audit`
+  follow-up (L1, `_ssh_algo_findings`); NIS/`ypserv` exposure spotted in `rpcinfo`
+  output with a `ypcat` map-dump recipe (L2, `_nis_from_rpcinfo`/`_nis_recon_cmds`);
+  `showmount -d/-a` plus an NFSv4 pseudo-root mount path with an idmap note when no
+  NFSv3 exports are visible but 2049 is listening (L4); and post-foothold enumeration
+  recommendations (`linpeas`/`pspy`/`lse.sh`) after a confirmed SSH credential (L3).
+
+### Changed
+
+- **Targeted post-enumeration advice on every `critica`/`alta` finding.** `quick_wins`
+  used to fall back to the first-N steps of the merged protocol pool when a finding had
+  no command wired to it — so a looted SAM hash or a confirmed credential would show
+  generic "RID cycling / BloodHound" steps that had nothing to do with it. Each
+  high-severity finding is now linked (via `_attach_cmd`) to the exact next step it
+  warrants, so the "what to do after" is specific to the case found, not a generic
+  pool spill. Two new pure helpers drive this: `_loot_reuse_cmd` (reuse a looted
+  password/hash with `nxc` + pass-the-hash / spray guidance) and `_cred_use_cmd`
+  (protocol-aware "use this valid credential" — `evil-winrm`, `impacket-psexec`,
+  `xfreerdp`, `impacket-mssqlclient`, `ssh`, …). Applied across the credential-loot
+  cluster (`_dump_sam_lsa`: SAM/LSA/LSASS/DCC2/DPAPI/app secrets), the credential-valid
+  paths (provided-creds, reuse-chain, spray), DB enumeration, and the service and
+  protocol footprints. Both helpers respect `--hide-secrets` and are covered in
+  `--selftest`; a static audit confirms **zero** high-severity findings now fall through
+  to generic advice.
+
+### Fixed
+
+Three pre-existing bugs surfaced by an extensive review pass. Both crashes were
+masked by broad `except Exception` wrappers, so they degraded silently (a warning,
+then the affected footprint's output was lost) rather than aborting the run — and
+the selftest missed them because it exercised the pure helper but not the production
+call site. Each fix adds a regression test that drives the real call site.
+
+- **IDOR builder hint crashed `fp_web_slow` (TypeError).** `_JS_IDOR_BUILDERS` had two
+  capturing groups, so `re.findall()` returned tuples; `", ".join(builders)` then
+  raised `TypeError: sequence item 0: expected str instance, tuple found` whenever a
+  crawled page had an opaque IDOR param *and* a crawled `.js` matched a builder
+  (CryptoJS/btoa/Base64…), silently dropping the IDOR hint, the cmdi candidates and
+  everything after it for that port. Groups made non-capturing so `findall` yields
+  flat strings; this also fixes the builder name being lost for the un-grouped
+  alternations (`btoa(`/`md5(`/…).
+- **IPMI footprint always crashed (AttributeError).** The vendor-fingerprint step
+  treated `services` (a list of port dicts) as a dict — `(services or {}).get(...)`
+  on a truthy list raises `AttributeError`, discarding the entire IPMI footprint
+  including the critical "cipher 0" finding, every time an IPMI service was detected.
+  Extracted a pure `_ipmi_vendor_src(ipmi_text, services)` that iterates the port
+  dicts correctly (and still harvests sibling services' banners/products to spot the
+  BMC vendor, e.g. an iDRAC/iLO/Supermicro admin web).
+- **report.md did not escape untrusted scan data (hardening).** `_md_esc` escaped only
+  the table pipe and newlines; a service banner like `<img src=x onerror=…>` or one
+  with backticks landed verbatim in report.md, and many renderers (GitHub, pandoc,
+  VS Code) execute inline HTML in Markdown. `_md_esc` now also escapes `` ` ``, `<`
+  and `>`, and finding text is routed through it — matching the HTML report, which was
+  already escaped via `_h()`. (report.md is a local operator artifact, so this was the
+  low-severity item of the three.)
+
+### Notes
+
+- `_http_get` gained an optional `extra_headers` argument (used only for the CORS
+  `Origin` probe) — still read-only, never sends a body or changes target state.
+- No change to what runs by default beyond the new read-only checks and
+  recommendations; all additions follow the existing "detect-and-RECOMMEND, never
+  execute" contract.
+- Still a single file, stdlib-only, read-only / recommend-only. No attack is ever
+  executed; every addition is a command string for the operator to run manually.
+- The two crashes were pre-existing (introduced with the bucket-A batch, released at
+  2.9.0); they are folded into this 2.10.0 rather than a separate patch release.
+- The three internal milestones that produced this work (scoring, breadth+fixes, depth) were
+  developed locally and never released separately; they ship together as 2.10.0, the
+  single release that follows 2.9.0.
+
+Deliberately deferred for discussion (see `ADSCAN_IDEAS.md`): shareable-report loot
+redaction (conflicts with the current "discovered loot is the deliverable, shown
+even under --hide-secrets" contract), BloodHound/ACL/ADCS attack-graph ingestion,
+coverage "absent ≠ clean" ledger, username-scheme generator, full compliance-
+framework mapping, and other structural items.
+
 ## [2.9.0] - 2026-12-04
 
 ### Added
