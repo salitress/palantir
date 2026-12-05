@@ -6,6 +6,36 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.11.0] - 2026-12-05
+
+Honest-coverage milestone (ROADMAP_10 · phase 1): two transparency features that
+raise how the output is *read* and *trusted*, not what is scanned. No new attack
+surface is touched. Everything stays single-file, stdlib-only, read-only /
+recommend-only; new pure helpers are covered in `--selftest` with report-level
+drift-lock assertions.
+
+### Added
+
+- **Coverage ledger — "ausente ≠ limpio"** (`_coverage_ledger`): a synthetic
+  `coverage` footprint appended at the end of a run that lists, explicitly, what was
+  **not** checked and why (opt-in phase off, sweep skipped, no credential) — katana
+  crawl, ffuf fuzzing, nikto, dedicated CMS scan, nuclei, UDP sweep and the
+  authenticated path. A thin report no longer reads as "the target is clean". Derived
+  from end-of-run state (services + flags); adds no traffic. Renders and aggregates
+  through the normal footprint path, like `_scan_meta_footprint`.
+- **Per-finding confidence** (`_confidence_for`, `confirmado` / `inferido` /
+  `heurístico`): an axis **orthogonal to severity** — not how much damage, but how
+  certain the finding is. `confirmado` = observed first-hand (anonymous login that got
+  in, `(Pwn3d!)`, file read/listed, a permission/transfer that worked); `inferido` =
+  derived from observed facts (SPN ⇒ kerberoastable, version ⇒ probable CVE);
+  `heurístico` = candidate by pattern (searchsploit version-match, "posible LFI") and
+  is what must always be hand-validated first. An explicit author hedge
+  ("posible"/"candidato"/"por versión") deliberately wins over an observation word.
+  Reflected in HTML (colored chip + CSS), Markdown (a `Conf.` column in the aggregate
+  table and a `_(nivel)_` tag on each per-protocol bullet), `findings.json` (a
+  `confidence` field per finding) and the terminal summary, plus a methodology-appendix
+  line explaining the axis.
+
 ## [2.10.0] - 2026-12-05
 
 The large batch after 2.9.0: verifiable, transparent scoring; broader service and

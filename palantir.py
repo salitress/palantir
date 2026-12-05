@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.10.0"
+__version__ = "2.11.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1141,6 +1141,45 @@ def _scan_meta_footprint(ip, missing=None, fase2_truncada=False):
         return None
     return {"proto": "scan", "title": "Escaneo / cobertura", "ports": [], "steps": [],
             "findings": findings, "next": [], "missing": [], "phase": "scanmeta"}
+
+
+def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, udp):
+    """Ledger de cobertura 'ausente ≠ limpio': lista explícitamente qué NO se comprobó en este
+    run y por qué (fase opt-in desactivada, barrido omitido, sin credencial), para que un
+    informe con pocos hallazgos NO se lea como 'el objetivo está limpio'. Deriva de estado que
+    ya se tiene al final del run (servicios detectados + flags) — no añade tráfico ni toca la red.
+    Es otro footprint meta, como _scan_meta_footprint: se renderiza y agrega por la vía normal.
+    Devuelve None si no hay huecos que señalar (todo lo relevante se cubrió). Puro → testeable."""
+    web = any(is_web(p) for p in (services or []))
+    gaps = []
+    if web and not crawl:
+        gaps.append("No se hizo crawling real con katana: APIs/JS/formularios dinámicos pueden "
+                    "quedar sin ver. Actívalo con --crawl.")
+    if web and not fuzz:
+        gaps.append("No se hizo fuzzing de directorios/vhosts con ffuf: rutas y vhosts ocultos sin "
+                    "cubrir. Quita --no-fuzz.")
+    if web and not nikto:
+        gaps.append("No se lanzó nikto (vulnerabilidades/configuración web conocidas). Actívalo con --nikto.")
+    if web and not cms_scan:
+        gaps.append("No se lanzó el escáner CMS dedicado (wpscan/joomscan/droopescan) por si hay "
+                    "WordPress/Joomla/Drupal. Actívalo con --cms-scan.")
+    if web and not nuclei:
+        gaps.append("No se lanzaron las plantillas de nuclei (CVEs/exposiciones/misconfig). Actívalo con --nuclei.")
+    if not udp:
+        gaps.append("No se hizo barrido UDP (SNMP/IPMI/TFTP…): servicios UDP sin cubrir. Quita "
+                    "--no-udp o corre como root.")
+    if not has_creds:
+        gaps.append("No se probó el camino AUTENTICADO (enum de dominio credencializada y "
+                    "post-explotación tras un (Pwn3d!)): aporta -u/-p (o -H) para cubrirlo.")
+    if not gaps:
+        return None
+    findings = [("info",
+        "Cobertura — 'ausente ≠ limpio': este informe recoge lo que SÍ se comprobó; lo de abajo "
+        "NO se comprobó (fase desactivada, barrido omitido o sin credencial), así que no lo tomes "
+        "por limpio — complétalo antes de dar el objetivo por cerrado.")]
+    findings += [("info", g) for g in gaps]
+    return {"proto": "coverage", "title": "Cobertura — qué NO se comprobó", "ports": [], "steps": [],
+            "findings": findings, "next": [], "missing": [], "phase": "coverage"}
 
 
 def version_str(p):
@@ -5938,6 +5977,47 @@ def _posture_score(all_findings):
     return {"score": score, "band": _posture_band(score), "components": counts, "weighted": weighted}
 
 
+# ─────────────────── Confianza por hallazgo (ortogonal a la severidad) ───────────────────
+# La SEVERIDAD dice cuánto DAÑO haría un hallazgo; la CONFIANZA, cuánta CERTEZA hay de que es real.
+# Son ejes independientes: una crítica puede ser solo "heurística" (candidato por versión, a validar)
+# y una info puede estar "confirmada" (observada de primera mano). Tres niveles:
+#   confirmado  — observado directamente: login anónimo que ENTRÓ, (Pwn3d!), fichero leído/listado,
+#                 el servicio devolvió el dato, un permiso/transferencia que SÍ funcionó.
+#   inferido    — deducido de hechos observados: SPN presente ⇒ kerberoasteable, pertenencia a grupo
+#                 ⇒ DCSync viable, versión ⇒ probable CVE. Sólido, pero sin re-confirmar el impacto.
+#   heurístico  — candidato/sospecha por patrón: coincidencia por versión de searchsploit, "posible
+#                 LFI", "candidato a SSTI". Lo más incierto: hay que validarlo a mano.
+# Es una CLASIFICACIÓN del propio texto del hallazgo — orienta el triage, NO sustituye la
+# verificación manual (igual que la exposición/ATT&CK). Puro → testeable en --selftest, sin red.
+# Precedencia DELIBERADA: una marca explícita de duda del autor ("posible"/"candidato"/"por versión")
+# gana sobre una de observación — si el hallazgo se escribió como "posible X", NO cuenta como
+# confirmado por mucho que el mismo texto diga "devuelve"/"expone" (era la condición, no el hecho).
+_CONF_HEUR_RX = re.compile(
+    r"posibles?\b|\bcandidat\w*|podr[íi]an?\b|probable\w*|quiz[áa]s?\b|tal\s+vez|sospech\w*|"
+    r"potencial\w*|\bparece\b|indici\w*|heur[íi]stic\w*|por\s+versi[óo]n|exploits?\s+en\s+exploit-db|"
+    r"coincidencia\s+por\s+versi[óo]n|\bsi\s+(?:expone|hay|existe|es\b|lo\b)", re.I)
+_CONF_CONF_RX = re.compile(
+    r"\(pwn3d!?\)|login\s+an[óo]nimo|sesi[óo]n\s+nula|an[óo]nimo\s+permitid\w*|sin\s+autenticaci[óo]n|"
+    r"\baccesibles?\b|acceso\s+de\s+(?:lectura|escritura)|lectura/escritura|le[íi]d[oa]s?\b|listad\w*|"
+    r"volcad\w*|\bdump\b|expone\b|expuest\w*|habilitad\w*|deshabilitad\w*|permitid\w*|\bpermite\b|"
+    r"responde\b|devuelve\b|detectad\w*|encontrad\w*|hallad\w*|abiert\w*|accede\b|entr[óo]\b", re.I)
+
+_CONF_DISP = {"confirmado": "confirmado", "inferido": "inferido", "heuristico": "heurístico"}
+
+
+def _confidence_for(sev, text):
+    """Nivel de confianza del hallazgo (confirmado/inferido/heurístico), ORTOGONAL a la severidad
+    (ver bloque de arriba). Deriva SOLO del texto: puro, testeable, sin red. Una marca de duda del
+    autor gana sobre una de observación; sin ninguna de las dos, el default honesto es 'inferido'
+    (lo más común: palantir detecta una condición y deduce la consecuencia, sin re-confirmarla)."""
+    t = text or ""
+    if _CONF_HEUR_RX.search(t):
+        return "heuristico"
+    if _CONF_CONF_RX.search(t):
+        return "confirmado"
+    return "inferido"
+
+
 # Apéndice de metodología (idea de adscan reporting/severity_methodology): publicar CÓMO se puntúa,
 # como dato, para que el lector no tenga que aceptar las severidades "de confianza".
 _SEVERITY_METHOD_LINES = [
@@ -5950,6 +6030,11 @@ _SEVERITY_METHOD_LINES = [
     "NO es una medida de compromiso confirmado — palantir detecta y recomienda, nunca explota.",
     "Apéndice ATT&CK: mapeo heurístico hallazgo→técnica MITRE por patrón; orientativo para el "
     "informe, no exhaustivo.",
+    "Confianza (confirmado / inferido / heurístico): eje ORTOGONAL a la severidad — no es cuánto daño "
+    "haría, sino cuánta certeza hay de que el hallazgo es real. 'confirmado' = observado de primera "
+    "mano (login anónimo que entró, (Pwn3d!), fichero leído); 'inferido' = deducido de hechos "
+    "observados (SPN⇒kerberoasteable, versión⇒probable CVE); 'heurístico' = candidato por patrón "
+    "(coincidencia por versión, 'posible X') y es lo que SIEMPRE hay que validar a mano primero.",
     "Revisión manual: esto es un punto de PARTIDA, no un veredicto. Relee a mano cada servicio y la "
     "salida cruda (commands.log): el recon automático ve lo obvio, no lo que interpreta un humano. "
     "Enriquece las versiones detectadas con 'nmap -sV --script vulners <ip>' (CVEs de toda la NVD, no "
@@ -15102,7 +15187,8 @@ def render_footprint(footprints):
                 print(f"      {C_GREY}↳ por qué: {st['note']}{C_RESET}")
         for sev, txt in _findings_grouped(fpr["findings"]):
             col = {"critica": C_RED + C_BOLD, "alta": C_RED, "media": C_YELLOW, "info": C_BLUE}.get(sev, C_GREY)
-            print(f"      {col}★ [{sev}]{C_RESET} {txt}")
+            conf = _confidence_for(sev, txt)   # confianza ORTOGONAL a la severidad (ver _confidence_for)
+            print(f"      {col}★ [{sev}]{C_RESET} {C_GREY}[{_CONF_DISP[conf]}]{C_RESET} {txt}")
         if fpr["missing"]:
             print(f"      {C_GREY}(sin instalar: {', '.join(fpr['missing'])}){C_RESET}")
     print()
@@ -15589,6 +15675,11 @@ padding:6px 0;margin:0 0 20px}
 .media{background:#3a2d0a;color:var(--yel);border:1px solid #5c470f}
 .info{background:#0d2a44;color:var(--blue);border:1px solid #11395c}
 .baja{background:#20262d;color:var(--muted);border:1px solid var(--border)}
+.conf{font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;
+padding:1px 6px;border-radius:999px;white-space:nowrap;opacity:.92}
+.c-confirmado{background:#0e2e1a;color:#5fd08a;border:1px solid #15502d}
+.c-inferido{background:#12243a;color:#7aa7d8;border:1px solid #1d3a5c}
+.c-heuristico{background:#211c10;color:#b89440;border:1px dashed #4a3f14}
 details{background:var(--panel);border:1px solid var(--border);border-radius:10px;
 margin:0 0 12px;overflow:hidden}
 details[open]{box-shadow:0 0 0 1px var(--border)}
@@ -15708,7 +15799,9 @@ def _html_findings_block(findings, group=False):
     ordered = _findings_grouped(findings) if group else sorted(findings, key=lambda f: SEV_ORDER.get(f[0], 9))
     rows = []
     for sev, txt in ordered:
+        conf = _confidence_for(sev, txt)   # confianza ORTOGONAL a la severidad (ver _confidence_for)
         rows.append(f'<div class="f"><span class="badge {sev}">{sev.upper()}</span>'
+                    f'<span class="conf c-{conf}" title="confianza: {_CONF_DISP[conf]}">{_CONF_DISP[conf]}</span>'
                     f'<span>{_h(txt)}</span></div>')
     return '<div class="findings">' + "".join(rows) + "</div>"
 
@@ -16206,9 +16299,12 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
               "_— heurística de triage sobre señales detectadas, no es compromiso confirmado_", ""]
         if _summary:
             L += [f"_{_summary}_", ""]
-        L += ["| Sev | Hallazgo |", "|---|---|"]
+        L += ["_Confianza (ortogonal a la severidad): **confirmado** = observado de primera mano · "
+              "**inferido** = deducido de hechos observados · **heurístico** = candidato por patrón, "
+              "a validar a mano._", ""]
+        L += ["| Sev | Conf. | Hallazgo |", "|---|---|---|"]
         for s, t in sorted(all_findings, key=lambda f: SEV_ORDER.get(f[0], 9)):
-            L.append(f"| {s} | {_md_esc(t)} |")
+            L.append(f"| {s} | {_CONF_DISP[_confidence_for(s, t)]} | {_md_esc(t)} |")
         L.append("")
 
     L += [f"## Puertos y servicios ({len(services)})", "", "| Puerto | Servicio | Versión | Banner |", "|---|---|---|---|"]
@@ -16236,7 +16332,8 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
             if multi and label:
                 L.append(f"### {label}")
             for s, t in _findings_grouped(fpr["findings"]):
-                L.append(f"- **[{s}]** {_md_esc(t)}")   # texto de hallazgo = puede traer banner/host no confiable
+                # texto de hallazgo = puede traer banner/host no confiable; confianza ortogonal a la sev
+                L.append(f"- **[{s}]** _({_CONF_DISP[_confidence_for(s, t)]})_ {_md_esc(t)}")
             if fpr["next"]:
                 L += ["", "**Siguientes pasos:**"]
                 for n in fpr["next"]:
@@ -16385,7 +16482,7 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
             "footprints": [{k: v for k, v in fp.items() if not k.startswith("_")}
                            for fp in footprints],
             "vulns": vulns or [],
-            "findings": [{"sev": s, "text": t} for s, t in _fin_json],
+            "findings": [{"sev": s, "confidence": _confidence_for(s, t), "text": t} for s, t in _fin_json],
             "posture": _posture_score(_fin_json),
             "mitre": _mitre_tags(_fin_json),
             "domains": domains_out, "web": {str(k): v for k, v in web_hits.items()}, "vhosts": vhosts,
@@ -16613,6 +16710,32 @@ def selftest():
     assert _sm2 and len(_sm2["findings"]) == 1 and _sm2["findings"][0][0] == "info"  # solo el tipo
     # el footprint sintético renderiza sin romper en HTML/MD aunque no tenga puertos
     assert "Escaneo / cobertura" in build_html("10.0.0.9", [], {}, [_sm], [], [], {}, [], None, "2026-01-01 00:00")
+
+    # _coverage_ledger — "ausente ≠ limpio": lista lo que NO se comprobó (otro footprint meta, puro).
+    _covweb = [{"port": 80, "proto": "tcp", "name": "http", "product": "", "version": "",
+                "extrainfo": "", "tunnel": "", "banner": "", "scripts": {}}]
+    _cov = _coverage_ledger(_covweb, has_creds=False, crawl=False, nikto=False, cms_scan=False,
+                            nuclei=False, fuzz=False, udp=False)
+    assert _cov and _cov["proto"] == "coverage" and _cov["phase"] == "coverage"   # footprint meta
+    _covtxt = " ".join(t for _s, t in _cov["findings"])
+    # con web + todo opt-in OFF + sin creds salen TODOS los huecos (web + UDP + autenticado)
+    assert "ausente ≠ limpio" in _covtxt and "--crawl" in _covtxt and "--nikto" in _covtxt
+    assert "--cms-scan" in _covtxt and "--nuclei" in _covtxt and "--no-fuzz" in _covtxt
+    assert "UDP" in _covtxt and "AUTENTICADO" in _covtxt
+    assert all(_s == "info" for _s, _t in _cov["findings"])   # cobertura es siempre info, no infla score
+    # todo lo relevante cubierto (web incluida) → sin huecos → sin ledger
+    assert _coverage_ledger(_covweb, has_creds=True, crawl=True, nikto=True, cms_scan=True,
+                            nuclei=True, fuzz=True, udp=True) is None
+    # sin web: las fases web no aplican; con UDP hecho y creds → nada que señalar
+    assert _coverage_ledger([], has_creds=True, crawl=False, nikto=False, cms_scan=False,
+                            nuclei=False, fuzz=False, udp=True) is None
+    # sin web pero sin UDP → solo el hueco UDP (no aparecen los de web)
+    _covudp = _coverage_ledger([], has_creds=True, crawl=False, nikto=False, cms_scan=False,
+                               nuclei=False, fuzz=False, udp=False)
+    _covudptxt = " ".join(t for _s, t in _covudp["findings"]) if _covudp else ""
+    assert _covudp and "UDP" in _covudptxt and "--crawl" not in _covudptxt and "AUTENTICADO" not in _covudptxt
+    # el ledger se agrega/renderiza por la vía normal de footprints
+    assert "qué NO se comprobó" in build_html("10.0.0.9", [], {}, [_cov], [], [], {}, [], None, "2026-01-01 00:00")
 
     def fake(product="", version="", extrainfo="", name="http", port=80, tunnel="", banner="", **sc):
         return {"product": product, "version": version, "extrainfo": extrainfo,
@@ -23840,6 +23963,26 @@ def selftest():
     _many = _posture_score([("critica", str(i)) for i in range(10)])
     assert _many["weighted"] == 70 and _many["score"] == 30 and _many["band"] == "critica"   # techo 70
 
+    # _confidence_for: confianza ORTOGONAL a la severidad (confirmado/inferido/heurístico).
+    # confirmado — evidencia de primera mano:
+    assert _confidence_for("critica", "SMB: sesión nula permitida, listado de shares") == "confirmado"
+    assert _confidence_for("alta", "WinRM: credenciales válidas (Pwn3d!) — administrador local") == "confirmado"
+    assert _confidence_for("media", "FTP 21: login anónimo, acceso de lectura al root") == "confirmado"
+    assert _confidence_for("alta", "DNS: AXFR permitido desde el DC") == "confirmado"      # transfer que funcionó
+    # heurístico — candidato/sospecha por patrón, GANA sobre palabras de observación:
+    assert _confidence_for("critica", "vsftpd 2.3.4: 3 exploits en exploit-db (peor: critica) — verificar") == "heuristico"
+    assert _confidence_for("alta", "posible LFI en ?file= (el endpoint devuelve el contenido)") == "heuristico"  # 'posible' gana a 'devuelve'
+    assert _confidence_for("media", "candidato a SSTI en el parámetro name") == "heuristico"
+    assert _confidence_for("info", "Apache 2.4.49: probable CVE-2021-41773 por versión") == "heuristico"
+    # inferido — deducción de hechos observados, sin marca de duda ni de observación directa:
+    assert _confidence_for("alta", "Kerberos: cuenta con SPN ⇒ kerberoasteable") == "inferido"
+    assert _confidence_for("media", "SMB 445: firma no obligatoria ⇒ relay NTLM viable") == "inferido"
+    # el eje es independiente de la severidad: misma sev, distinta confianza; misma confianza, distinta sev
+    assert _confidence_for("critica", "posible RCE") == "heuristico" and _confidence_for("info", "posible nota") == "heuristico"
+    assert all(_confidence_for(s, t) in _CONF_DISP for s, t in
+               [("critica", "x"), ("info", ""), ("baja", None)])     # siempre un nivel válido, incluso sin texto
+    assert _confidence_for("info", None) == "inferido"               # None → default honesto
+
     # Cableado en el informe (drift-lock): exposición + apéndice ATT&CK + metodología llegan al
     # Markdown/HTML. Se parchea _all_findings con hallazgos fijos para no montar footprints reales.
     _real_all = globals()["_all_findings"]
@@ -23857,6 +24000,10 @@ def selftest():
     assert "**Exposición:**" in _md_fx and "Apéndice · MITRE ATT&CK" in _md_fx and "T1558.004" in _md_fx
     assert "Metodología de severidad" in _md_fx
     assert "sec-mitre" in _html_fx and "sec-method" in _html_fx and "Exposición ·" in _html_fx
+    # confianza por hallazgo cableada en ambos informes (col. en la tabla MD + chip en HTML).
+    # El fixture (SMBGhost/AS-REP) no trae marca de duda ni de observación → ambos 'inferido'.
+    assert "| Sev | Conf. | Hallazgo |" in _md_fx and "| critica | inferido |" in _md_fx
+    assert 'class="conf c-inferido"' in _html_fx and ">inferido<" in _html_fx
 
     # Filtro LDAP de Kerberoast: exige SPN y excluye equipos + gMSA/sMSA (no roasteables).
     assert "servicePrincipalName=*" in _KERBEROAST_LDAP_FILTER
@@ -25328,6 +25475,16 @@ def run_one(ip, name, args, folder=None):
     _scan_fp = _scan_meta_footprint(ip, missing=missing, fase2_truncada=_fase2_truncada)
     if _scan_fp:
         footprints.append(_scan_fp)
+    # Ledger de cobertura ('ausente ≠ limpio'): qué NO se comprobó y por qué (fase opt-in off,
+    # barrido omitido, sin credencial) — para que un informe con pocos hallazgos no se lea como
+    # 'objetivo limpio'. Otro footprint meta; se añade antes de render_footprint para que viaje al
+    # informe/JSON como una sección propia.
+    _cov_fp = _coverage_ledger(services,
+                               has_creds=bool(args.user or args.user_list or args.creds_file),
+                               crawl=CRAWL, nikto=NIKTO, cms_scan=CMS_SCAN, nuclei=NUCLEI,
+                               fuzz=not args.no_fuzz, udp=args.udp)
+    if _cov_fp:
+        footprints.append(_cov_fp)
     render_footprint(footprints)
 
     # Se guarda en findings.json (ver write_reports) para que un futuro --resume sepa qué
