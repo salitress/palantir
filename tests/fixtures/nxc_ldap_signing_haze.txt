@@ -1,0 +1,4 @@
+LDAP        10.10.11.61     389    DC01             [*] Windows Server 2022 Build 20348 (name:DC01) (domain:haze.htb) (signing:None) (channel binding:Never)
+LDAP        10.10.11.61     389    DC01             [+] haze.htb\paul.taylor:Ld@p_Auth_Sp1unk@2k24 
+MAQ         10.10.11.61     389    DC01             [*] Getting the MachineAccountQuota
+MAQ         10.10.11.61     389    DC01             MachineAccountQuota: 10

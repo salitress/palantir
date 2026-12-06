@@ -1,0 +1,21 @@
+SMB         10.129.234.66   445    DC               [*] Windows Server 2022 Build 20348 x64 (name:DC) (domain:sendai.vl) (signing:True) (SMBv1:False) (Null Auth:True) (Guest Auth:True)
+SMB         10.129.234.66   445    DC               [+] sendai.vl\Thomas.Powell:0xdf0xdf.... 
+SMB         10.129.234.66   445    DC               [+] Dumping password info for domain: SENDAI
+SMB         10.129.234.66   445    DC               Minimum password length: 7
+SMB         10.129.234.66   445    DC               Password history length: 24
+SMB         10.129.234.66   445    DC               Maximum password age: 41 days 23 hours 53 minutes 
+SMB         10.129.234.66   445    DC               
+SMB         10.129.234.66   445    DC               Password Complexity Flags: 000001
+SMB         10.129.234.66   445    DC                   Domain Refuse Password Change: 0
+SMB         10.129.234.66   445    DC                   Domain Password Store Cleartext: 0
+SMB         10.129.234.66   445    DC                   Domain Password Lockout Admins: 0
+SMB         10.129.234.66   445    DC                   Domain Password No Clear Change: 0
+SMB         10.129.234.66   445    DC                   Domain Password No Anon Change: 0
+SMB         10.129.234.66   445    DC                   Domain Password Complex: 1
+SMB         10.129.234.66   445    DC               
+SMB         10.129.234.66   445    DC               Minimum password age: 1 day 4 minutes 
+SMB         10.129.234.66   445    DC               Reset Account Lockout Counter: 10 minutes 
+SMB         10.129.234.66   445    DC               Locked Account Duration: 10 minutes 
+SMB         10.129.234.66   445    DC               Account Lockout Threshold: None
+SMB         10.129.234.66   445    DC               Forced Log off Time: Not Set
+

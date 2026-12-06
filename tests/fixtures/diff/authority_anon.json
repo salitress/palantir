@@ -1,0 +1,21 @@
+{
+  "target": "10.10.11.222",
+  "name": "authority",
+  "generated": "2024-01-01T10:00:00",
+  "preliminary": false,
+  "ports": [
+    {"port": 389, "proto": "tcp", "name": "ldap", "product": "Microsoft Windows Active Directory LDAP", "version": "", "extrainfo": "Domain: authority.htb"},
+    {"port": 445, "proto": "tcp", "name": "microsoft-ds", "product": "Windows Server 2019", "version": "", "extrainfo": ""},
+    {"port": 5985, "proto": "tcp", "name": "wsman", "product": "", "version": "", "extrainfo": ""},
+    {"port": 8443, "proto": "tcp", "name": "ssl/https", "product": "", "version": "", "extrainfo": ""}
+  ],
+  "host_scripts": [],
+  "footprints": [],
+  "vulns": [],
+  "findings": [
+    {"sev": "info", "confidence": "confirmado", "text": "SMB signing requerido (sin relay a SMB)"},
+    {"sev": "info", "confidence": "inferido", "text": "MachineAccountQuota = 10 (cualquiera puede unir hasta 10 equipos)"}
+  ],
+  "posture": {"score": 68, "band": "medio", "components": {}, "weighted": 68},
+  "phases_done": ["sweep", "fp_smb", "fp_ldap"]
+}

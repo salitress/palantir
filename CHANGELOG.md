@@ -6,6 +6,41 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.13.1] - 2026-12-06
+
+Validation-only release (no change to scanning behaviour or flags). Continues
+Phase 3.1 by widening the real-output golden corpus and adding test-harness
+checks that make coverage and robustness honest and visible.
+
+### Added
+
+- **Golden corpus widened to 16 real-output fixtures** (from 8). New verbatim
+  captures from public HTB write-ups, replayed through the real parsers:
+  `sudo -l` (Sau), `netexec --pass-pol` (Sendai), `rpcclient enumdomgroups`
+  (Forest), `kerbrute userenum` (Sauna), `snmpwalk` (Underpass), `netexec ldap`
+  banner (Haze), impacket `GetNPUsers` AS-REP `$krb5asrep$` hash (Forest), and
+  nmap NSE `nfs-ls` (the tool's own canonical `@output`). All credited in
+  `tests/fixtures/PROVENANCE.md`; `tests/test_golden.py` now runs 49 checks.
+- **Parser-coverage meta-test.** `tests/test_golden.py` introspects every
+  `_parse_*` and reports which have a real-output fixture and which do not —
+  applying "absent ≠ clean" to the test suite itself, so validation gaps are
+  visible instead of implied. A curated must-cover set guards against regression.
+- **Robustness pass.** Each core parser is fed degenerate input (empty,
+  whitespace, access-denied noise, unrelated text) and must return empty without
+  raising — proving "garbage in → nothing out", no crashes and no fabricated
+  findings on the degraded real-world path.
+- **End-to-end `--diff` golden check.** Two `findings.json` exemplars (in
+  palantir's own output format, built from verified HTB Authority facts — see
+  `tests/fixtures/diff/PROVENANCE.md`) exercise the full file→load→diff→exit-code
+  path that in-memory self-tests don't reach.
+
+### Notes
+
+- Honest gaps (documented in `PROVENANCE.md`, not faked): `_parse_ldap_trusts`,
+  `_parse_ldap_pre2k` and `_parse_unconstrained_delegation` keep only their
+  synthetic self-tests — no genuine raw-`ldapsearch` output for them exists in
+  public write-ups, and a mismatched dump would pass falsely.
+
 ## [2.13.0] - 2026-12-06
 
 Phase 3 of ROADMAP_10 — verifiable reliability: palantir stops relying only on

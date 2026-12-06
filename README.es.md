@@ -223,6 +223,12 @@ sudo ./palantir.py 10.129.21.27 --resume -u Administrator -H 31d6cfe0d16ae931b73
 
 # Prueba interna de los parsers y del generador de HTML (no toca la red)
 ./palantir.py --selftest
+
+# Corpus golden: re-reproduce salida REAL de herramientas (nxc/certipy/kerbrute/snmpwalk/... de
+# writeups públicos de HTB, ver tests/fixtures/PROVENANCE.md) contra los parsers reales — más un
+# informe de cobertura de parsers, una pasada de robustez (basura dentro → nada fuera, sin petar)
+# y una comprobación de --diff de punta a punta.
+python3 tests/test_golden.py
 ```
 
 ## Flags

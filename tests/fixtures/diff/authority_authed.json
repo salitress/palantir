@@ -1,0 +1,24 @@
+{
+  "target": "10.10.11.222",
+  "name": "authority",
+  "generated": "2024-01-02T14:30:00",
+  "preliminary": false,
+  "ports": [
+    {"port": 389, "proto": "tcp", "name": "ldap", "product": "Microsoft Windows Active Directory LDAP", "version": "", "extrainfo": "Domain: authority.htb"},
+    {"port": 445, "proto": "tcp", "name": "microsoft-ds", "product": "Windows Server 2019", "version": "", "extrainfo": ""},
+    {"port": 636, "proto": "tcp", "name": "ssl/ldap", "product": "", "version": "", "extrainfo": ""},
+    {"port": 5985, "proto": "tcp", "name": "wsman", "product": "", "version": "", "extrainfo": ""},
+    {"port": 8443, "proto": "tcp", "name": "ssl/https", "product": "PWM password self-service", "version": "", "extrainfo": ""}
+  ],
+  "host_scripts": [],
+  "footprints": [],
+  "vulns": [],
+  "findings": [
+    {"sev": "info", "confidence": "confirmado", "text": "SMB signing requerido (sin relay a SMB)"},
+    {"sev": "media", "confidence": "confirmado", "text": "MachineAccountQuota = 10 (cualquiera puede unir hasta 10 equipos)"},
+    {"sev": "alta", "confidence": "confirmado", "text": "AD CS ESC1: plantilla CorpVPN emitida por AUTHORITY-CA permite SAN arbitrario (suplantar a cualquier principal, incl. Domain Admin)"},
+    {"sev": "media", "confidence": "confirmado", "text": "Share SMB legible con credenciales: Development"}
+  ],
+  "posture": {"score": 39, "band": "alto", "components": {}, "weighted": 39},
+  "phases_done": ["sweep", "fp_smb", "fp_ldap", "fp_adcs"]
+}

@@ -1,0 +1,15 @@
+  Volume /mnt/nfs/files
+  access: Read Lookup NoModify NoExtend NoDelete NoExecute
+  PERMISSION  UID   GID   SIZE     MODIFICATION TIME  FILENAME
+  drwxr-xr-x  1000  100   4096     2010-06-17 12:28   /mnt/nfs/files
+  drwxr--r--  1000  1002  4096     2010-05-14 12:58   sources
+  -rw-------  1000  1002  23606    2010-06-17 12:28   notes
+
+  Volume /home/storage/backup
+  access: Read Lookup Modify Extend Delete NoExecute
+  PERMISSION  UID   GID   SIZE     MODIFICATION TIME  FILENAME
+  drwxr-xr-x  1000  100   4096     2010-06-11 22:31   /home/storage/backup
+  -rw-r--r--  1000  1002  0        2010-06-10 08:34   filetest
+  drwx------  1000  100   16384    2010-02-05 17:05   lost+found
+  -rw-r--r--  0     0     5        2010-06-10 11:32   rootfile
+  lrwxrwxrwx  1000  1002  8        2010-06-10 08:34   symlink
