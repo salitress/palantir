@@ -6,6 +6,42 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.12.0] - 2026-12-06
+
+Attack-path reasoning milestone (ROADMAP_10 · phase 2): palantir stops at "I
+detected the pieces" and starts answering "here is the shortest path to Domain
+Admin from what you already have". Pure reasoning over findings already collected —
+no new traffic, no new dependencies — still single-file, stdlib-only, read-only /
+recommend-only. New pure helpers are covered in `--selftest` with report-level
+drift-lock assertions.
+
+### Added
+
+- **AD attack-path reasoner** (`_ad_attack_graph` / `_ad_shortest_path` /
+  `_ad_path_footprint`): builds an in-memory directed graph `(foothold) -[abuse]->
+  (target)` from the AD findings palantir already produces — DCSync, Zerologon, noPac,
+  AD CS ESC8/ESCx, abusable ACLs over privileged groups/accounts, privileged-group
+  membership, unconstrained delegation, reflexive relay, MSOL/AADConnect creds, AS-REP
+  roasting — and runs a hand-rolled Dijkstra (no neo4j, no BloodHound) to the shortest,
+  most reliable chain to Domain Admin / krbtgt. Emitted as a synthetic `adpath`
+  footprint, like the coverage ledger: derived from end-of-run findings, adds no
+  traffic. Edge rules are deliberately anti-false-positive (the MAQ note mentions
+  "noPac" but only "¡noPac!" fires; a lowercase "(relay reflexivo)" in the signing note
+  does not trigger the combined critical). Deterministic ordering so the report
+  drift-lock doesn't flicker. Foothold is `anon`, plus `authed` when a domain
+  credential was supplied.
+- **Path as an ordered chain of recommendations** (step 1 → 2 → 3): each edge of the
+  chosen path becomes a numbered step with its own tailored command attached via
+  `_attach_cmd`. Recommend-only — palantir proposes the chain and the exact command per
+  step, it never executes it. When there are loose AD abuses but no complete chain to DA
+  from the current foothold, it says so honestly (partial progress + the hint to supply
+  a credential to open the authenticated path).
+- **Mermaid diagram of the path in `report.md`** (`_ad_path_mermaid`): the chosen path
+  is also drawn as a `flowchart LR` Mermaid block in the Markdown report — GitHub and
+  VS Code render it natively; plain viewers just see an inert code block. No dependency;
+  node ids and edge labels are sanitized so they can't break the syntax. The structured
+  path lives on a private `_adpath` key, so it never leaks into `findings.json`.
+
 ## [2.11.0] - 2026-12-05
 
 Honest-coverage milestone (ROADMAP_10 · phase 1): two transparency features that
