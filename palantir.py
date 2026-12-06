@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.12.1"
+__version__ = "2.13.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1211,7 +1211,7 @@ def _ad_edge_rules(ip):
     """Reglas (regex sobre el texto del hallazgo, src, dst, tech, peso, título del paso, comandos).
     peso: menor = más fiable/barato/menos ruidoso. {ip} ya resuelto a la IP del objetivo."""
     return [
-        (re.compile(r"Zerologon"), "anon", "DA", "zerologon", 1,
+        (re.compile(r"Zerologon.*VULNERABLE"), "anon", "DA", "zerologon", 1,
          "Zerologon: resetea la contraseña de máquina del DC → DCSync → Domain Admin",
          [f"nxc smb {ip} -u '' -p '' -M zerologon",
           f"# exploit (manual) cve-2020-1472 <DC-NETBIOS> {ip} → luego: impacket-secretsdump -just-dc '<DOMINIO>/<DC$>'@{ip}"]),
@@ -5916,6 +5916,16 @@ def _ver_le(v, bound):
     return va + (0,) * (n - len(va)) <= vb + (0,) * (n - len(vb))
 
 
+def _coreftp_build_lt(v, bound=727):
+    """CoreFTP CVE-2022-22836 va por número de BUILD, no por versión: 'v2.0 build 727' es el fix.
+    Extrae el build del texto capturado y lo compara como ENTERO (no por _ver_tuple, que truncaría
+    'v2.0 build 800' a (2,0,800) y lo daría SIEMPRE < 727 por el major). Sin un 'build N' explícito
+    no se puede afirmar que sea vulnerable → False (ausente ≠ vulnerable: no marcar cualquier
+    CoreFTP). Puro."""
+    m = re.search(r"build\s*(\d+)", v or "", re.I)
+    return bool(m) and int(m.group(1)) < bound
+
+
 # Cada entrada: nombre canónico → (regex del producto en el banner, función version→bool, CVE,
 # severidad palantir, descripción corta, comando/pista de siguiente paso). El regex del banner
 # captura la versión en el grupo 1. Nada ejecuta — se emite como recomendación.
@@ -5928,7 +5938,7 @@ _VERSION_CVES = [
      "searchsploit proftpd 1.3.5 ; msf > use exploit/unix/ftp/proftpd_modcopy_exec"),
     # CoreFTP <727 (Case #11/03-FTP/02)
     ("coreftp", re.compile(r"Core\s*FTP(?:\s*Server)?\s+v?([\d.]+(?:\s*build\s*\d+)?)", re.I),
-     lambda v: _ver_lt(v, "727"),   # build-number comparado como entero (truncado a 3 dígitos por _ver_tuple)
+     _coreftp_build_lt,   # la CVE va por BUILD (<727), no por versión; sin un 'build N' no se afirma
      "CVE-2022-22836", "alta",
      "CoreFTP Server build <727: path-traversal/RCE autenticada",
      "searchsploit coreftp 2022"),
@@ -5974,11 +5984,12 @@ _VERSION_CVES = [
      "CVE-2011-2523", "critica",
      "vsftpd 2.3.4: backdoor por smiley (:) en el USER) → shell root en 6200/tcp",
      "msf > use exploit/unix/ftp/vsftpd_234_backdoor   # o 'USER x:)' por nc y luego nc :6200"),
-    # Shellshock (bash CGI)
-    ("shellshock", re.compile(r"Apache[^\n]*cgi|CGI/1\.\d", re.I),
-     lambda _v: True,   # banner apunta a CGI → recomendar el test; el CVE no lee versión aquí
-     "CVE-2014-6271", "alta",
-     "Shellshock: CGI con bash → RCE pre-auth (prueba header User-Agent)",
+    # Shellshock (bash CGI) — SOLO con cgi-bin (no un 'CGI/1.x' de Python/Perl, que no es bash);
+    # aun así es un CANDIDATO (no sabemos si el script usa bash ni si está parcheado) → media.
+    ("shellshock", re.compile(r"cgi-bin", re.I),
+     lambda _v: True,   # señal = hay cgi-bin; el CVE no lee versión → recomendar la prueba, no afirmar
+     "CVE-2014-6271", "media",
+     "Shellshock: posible CGI con bash en cgi-bin → RCE pre-auth; candidato a probar (header User-Agent)",
      "curl -H 'User-Agent: () { :; }; echo; /bin/id' 'http://<ip>/cgi-bin/<script>'"),
 ]
 
@@ -16734,6 +16745,182 @@ def _load_prev_findings(base):
         return None
 
 
+# ───────────────────────── --diff entre escaneos (ROADMAP 3.3) ─────────────────────────
+# Compara el findings.json de un run anterior con el de uno nuevo y dice QUÉ CAMBIÓ: puertos/
+# servicios que aparecieron o se cerraron, servicios que cambiaron de producto/versión,
+# hallazgos nuevos/resueltos o con severidad distinta, y el delta de exposición. Read-only y
+# sin red: solo lee dos JSON de disco. Para re-tests ("¿cerré lo que reporté?") y campañas
+# (qué cambió en el objetivo desde la última vez). El núcleo (_diff_scans) es PURO → testeable.
+def _diff_port_sortkey(p):
+    """Orden estable de un puerto del JSON: por proto y número (tolerante a 'port' no-entero)."""
+    try:
+        port = int(p.get("port"))
+    except (TypeError, ValueError):
+        port = 0
+    return (p.get("proto") or "tcp", port)
+
+
+def _diff_port_key(p):
+    """Identidad normalizada de un puerto: (port_str, proto). El número se normaliza a str para
+    que venga como int (22) o str ('22') sea EL MISMO puerto — si no, al comparar dos JSON de
+    orígenes/versiones distintos el mismo puerto saldría a la vez como 'quitado' y 'añadido'."""
+    return (str(p.get("port")), p.get("proto") or "tcp")
+
+
+def _diff_port_desc(p):
+    """'445/tcp microsoft-ds (Windows Server 2019)' — etiqueta legible de un puerto del JSON."""
+    proto = p.get("proto") or "tcp"
+    name = p.get("name") or "?"
+    prod = " ".join(str(x) for x in (p.get("product"), p.get("version")) if x)
+    return f"{p.get('port')}/{proto} {name}" + (f" ({prod})" if prod else "")
+
+
+def _diff_scans(prev, cur):
+    """Compara dos findings.json YA CARGADOS (dicts) y devuelve qué cambió. PURO → testeable en
+    --selftest, sin red ni disco. Identidad de un puerto: (port, proto) normalizado; de un
+    hallazgo: su texto (el modelo de hallazgos usa el texto como clave única). TOLERA JSON
+    malformado/parcial sin reventar (clave 'ports'/'findings' a null, no-lista, o con entradas
+    que no son dicts; 'posture' sin score numérico) — justo el caso de comparar escaneos de
+    versiones/orígenes distintos, para el que existe este modo. Las listas salen ordenadas
+    (puertos por proto/número, hallazgos por severidad) para una salida estable y reproducible."""
+    prev = prev or {}
+    cur = cur or {}
+
+    def _ports(d):   # solo entradas que de verdad son dicts (un 'ports' null/str/escalar se ignora)
+        return [p for p in (d.get("ports") or []) if isinstance(p, dict)]
+
+    def _finds(d):   # {texto: sev} de las entradas dict CON texto (el resto se ignora, no rompe)
+        return {f.get("text"): f.get("sev") for f in (d.get("findings") or [])
+                if isinstance(f, dict) and f.get("text")}
+
+    pv_ports = {_diff_port_key(p): p for p in _ports(prev)}
+    cu_ports = {_diff_port_key(p): p for p in _ports(cur)}
+    ports_added = [cu_ports[k] for k in cu_ports if k not in pv_ports]
+    ports_removed = [pv_ports[k] for k in pv_ports if k not in cu_ports]
+    ports_changed = []
+    for k in cu_ports:
+        if k in pv_ports:
+            a, b = pv_ports[k], cu_ports[k]
+            if (a.get("name"), a.get("product"), a.get("version")) != \
+               (b.get("name"), b.get("product"), b.get("version")):
+                ports_changed.append((a, b))
+    # Hallazgos: clave = texto (el modelo (sev, texto) usa SOLO el texto como identidad).
+    pv_find = _finds(prev)
+    cu_find = _finds(cur)
+    find_added = [(cu_find[t], t) for t in cu_find if t not in pv_find]
+    find_removed = [(pv_find[t], t) for t in pv_find if t not in cu_find]
+    find_resev = [(t, pv_find[t], cu_find[t]) for t in cu_find
+                  if t in pv_find and pv_find[t] != cu_find[t]]
+
+    def _psc(d):   # score de exposición SOLO si es numérico de verdad (ni bool ni str); si no, None
+        p = d.get("posture")
+        s = p.get("score") if isinstance(p, dict) else None
+        return s if isinstance(s, (int, float)) and not isinstance(s, bool) else None
+
+    return {
+        "ports_added": sorted(ports_added, key=_diff_port_sortkey),
+        "ports_removed": sorted(ports_removed, key=_diff_port_sortkey),
+        "ports_changed": sorted(ports_changed, key=lambda c: _diff_port_sortkey(c[1])),
+        "findings_added": sorted(find_added, key=lambda f: SEV_ORDER.get(f[0], 9)),
+        "findings_removed": sorted(find_removed, key=lambda f: SEV_ORDER.get(f[0], 9)),
+        "findings_resev": sorted(find_resev, key=lambda c: SEV_ORDER.get(c[2], 9)),
+        "posture_prev": _psc(prev),
+        "posture_cur": _psc(cur),
+    }
+
+
+def _diff_is_empty(d):
+    """True si no hubo ningún cambio (puertos, servicios ni hallazgos)."""
+    return not any(d[k] for k in ("ports_added", "ports_removed", "ports_changed",
+                                  "findings_added", "findings_removed", "findings_resev"))
+
+
+def _diff_load(path):
+    """Carga un findings.json desde una ruta a FICHERO o a una CARPETA de objetivo
+    (<outdir>/<obj>/, donde busca findings.json). Devuelve (dict, ruta) si ok, o (None, motivo)."""
+    p = Path(path).expanduser()
+    if p.is_dir():
+        p = p / "findings.json"
+    if not p.is_file():
+        return None, f"no existe: {p}"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        return None, f"no pude leer {p}: {e}"
+    if not isinstance(data, dict):
+        return None, f"{p} no parece un findings.json (no es un objeto JSON)"
+    return data, str(p)
+
+
+def _run_diff(path_prev, path_cur):
+    """Modo standalone --diff: carga dos findings.json y imprime qué cambió. No escanea nada."""
+    print(BANNER)
+    prev, where_prev = _diff_load(path_prev)
+    if prev is None:
+        err(f"--diff (anterior): {where_prev}"); return 1
+    cur, where_cur = _diff_load(path_cur)
+    if cur is None:
+        err(f"--diff (nuevo): {where_cur}"); return 1
+    d = _diff_scans(prev, cur)
+    tp, tc = prev.get("target", "?"), cur.get("target", "?")
+    gp, gc = prev.get("generated", "?"), cur.get("generated", "?")
+    if tp != tc:
+        warn(f"los dos escaneos son de objetivos distintos: {tp} vs {tc} "
+             "(se comparan igual, pero quizá no era lo que querías).")
+    info(f"diff de escaneos:  ANTERIOR {tp} [{gp}]  →  NUEVO {tc} [{gc}]")
+    _sevcol = {"critica": C_RED + C_BOLD, "alta": C_RED, "media": C_YELLOW, "info": C_BLUE}
+
+    print()
+    print(f"{C_BOLD}Puertos / servicios{C_RESET}")
+    if not (d["ports_added"] or d["ports_removed"] or d["ports_changed"]):
+        print(f"  {C_GREY}· sin cambios{C_RESET}")
+    else:
+        for po in d["ports_added"]:
+            print(f"  {C_GREEN}+ {_diff_port_desc(po)}{C_RESET}")
+        for po in d["ports_removed"]:
+            print(f"  {C_GREY}- {_diff_port_desc(po)}  (ya no aparece){C_RESET}")
+        for a, b in d["ports_changed"]:
+            print(f"  {C_YELLOW}~ {_diff_port_desc(b)}{C_RESET}  "
+                  f"{C_GREY}(antes: {_diff_port_desc(a)}){C_RESET}")
+
+    print()
+    print(f"{C_BOLD}Hallazgos{C_RESET}")
+    if not (d["findings_added"] or d["findings_removed"] or d["findings_resev"]):
+        print(f"  {C_GREY}· sin cambios{C_RESET}")
+    else:
+        for sev, t in d["findings_added"]:
+            col = _sevcol.get(sev, C_GREY)
+            print(f"  {C_GREEN}+{C_RESET} {col}[{sev}]{C_RESET} {t}")
+        for t, old, new in d["findings_resev"]:
+            co, cn = _sevcol.get(old, C_GREY), _sevcol.get(new, C_GREY)
+            arrow = "↑sev" if SEV_ORDER.get(new, 9) < SEV_ORDER.get(old, 9) else "↓sev"
+            print(f"  {C_YELLOW}~{C_RESET} {co}[{old}]{C_RESET}→{cn}[{new}]{C_RESET} {arrow}  {t}")
+        for sev, t in d["findings_removed"]:
+            print(f"  {C_GREY}- [{sev}] {t}  (resuelto / ya no detectado){C_RESET}")
+
+    print()
+    sp, sc = d["posture_prev"], d["posture_cur"]
+    if sp is not None and sc is not None:
+        delta = sc - sp   # score alto = MENOS expuesto; subir es mejorar.
+        if delta > 0:
+            dcol, dtxt = C_GREEN, f"+{delta} (menos expuesto)"
+        elif delta < 0:
+            dcol, dtxt = C_RED, f"{delta} (más expuesto)"
+        else:
+            dcol, dtxt = C_GREY, "sin cambio"
+        print(f"{C_BOLD}Exposición{C_RESET}  {sp} → {sc}  {dcol}{dtxt}{C_RESET}  "
+              f"{C_GREY}(100 = menos expuesto){C_RESET}")
+
+    print()
+    if _diff_is_empty(d):
+        good("los dos escaneos son idénticos en puertos, servicios y hallazgos.")
+    else:
+        na, nr = len(d["ports_added"]), len(d["ports_removed"])
+        fa, fr, fc = len(d["findings_added"]), len(d["findings_removed"]), len(d["findings_resev"])
+        good(f"resumen: puertos +{na}/-{nr}, hallazgos +{fa}/-{fr}, {fc} con severidad distinta.")
+    return 0
+
+
 def _scan_outdir_targets(outdir):
     """Carpetas <outdir>/<folder>/ que corresponden a un objetivo ya escaneado (tienen
     findings.json, o error.log si petó antes del primer informe) — base de write_index
@@ -16989,6 +17176,14 @@ def selftest():
     _fp_noise = [("media", "GoodSync Server 2.1: 3 exploits en exploit-db (peor: media; EDB-123…) — verificar")]
     assert not any(e["tech"] == "msol" for e in _ad_attack_graph(_fp_noise, "10.0.0.5")["edges"])
     assert _ad_path_footprint(_fp_noise, "10.0.0.5", has_creds=True) is None
+    # Regresión FP: la arista Zerologon exige el texto real del hallazgo ("…VULNERABLE"), no el token
+    # suelto — un PRINCIPAL AD llamado "Zerologon" (p. ej. enumerado por kerbrute) NO debe fabricar un
+    # camino crítico anon→DA. El hallazgo real (que sí contiene VULNERABLE) sigue disparando la arista.
+    _zfp = [("alta", "Kerberos: 1 usuario(s) AD válidos por kerbrute (users.txt): Zerologon")]
+    assert not any(e["tech"] == "zerologon" for e in _ad_attack_graph(_zfp, "10.0.0.5")["edges"])
+    assert _ad_path_footprint(_zfp, "10.0.0.5", has_creds=False) is None
+    assert any(e["tech"] == "zerologon" for e in _ad_attack_graph(
+        [("critica", "SMB: Zerologon (CVE-2020-1472, CVSS 10.0) — el DC es VULNERABLE")], "10.0.0.5")["edges"])
     # El meta-footprint se renderiza por la vía normal (HTML).
     assert "Camino a Domain Admin" in build_html("10.0.0.5", [], {}, [_adf], [], [], {}, [], None, "2026-01-01 00:00")
     # Diagrama Mermaid del camino (solo report.md): el footprint adpath guarda la ruta en '_adpath'.
@@ -17001,6 +17196,77 @@ def selftest():
     _mdrep = build_markdown("10.0.0.5", [], {}, [_adf], [], [], {}, [], None, "2026-01-01 00:00")
     assert "```mermaid" in _mdrep and "Diagrama del camino a Domain Admin" in _mdrep
     assert "_adpath" not in _mdrep   # la clave interna no se filtra al texto del informe
+
+    # --- --diff entre escaneos (ROADMAP 3.3): núcleo puro _diff_scans / _diff_load ---
+    _prev_scan = {
+        "target": "10.0.0.9", "generated": "2026-01-01 00:00",
+        "ports": [
+            {"port": 22, "proto": "tcp", "name": "ssh", "product": "OpenSSH", "version": "8.9"},
+            {"port": 445, "proto": "tcp", "name": "microsoft-ds", "product": "Samba", "version": "4.15"},
+        ],
+        "findings": [
+            {"sev": "media", "text": "SMB: firma no obligatoria"},
+            {"sev": "alta", "text": "FTP: login anonimo permitido"},
+        ],
+        "posture": {"score": 70},
+    }
+    _cur_scan = {
+        "target": "10.0.0.9", "generated": "2026-02-01 00:00",
+        "ports": [
+            {"port": 22, "proto": "tcp", "name": "ssh", "product": "OpenSSH", "version": "9.6"},   # versión cambia
+            {"port": 445, "proto": "tcp", "name": "microsoft-ds", "product": "Samba", "version": "4.15"},  # igual
+            {"port": 8080, "proto": "tcp", "name": "http", "product": "nginx", "version": "1.25"},  # nuevo
+        ],
+        "findings": [
+            {"sev": "critica", "text": "SMB: firma no obligatoria"},   # misma clave, sev sube media→critica
+            {"sev": "info", "text": "HTTP 8080: cabecera X ausente"},  # nuevo
+        ],
+        "posture": {"score": 59},
+    }
+    _dc = _diff_scans(_prev_scan, _cur_scan)
+    assert [p["port"] for p in _dc["ports_added"]] == [8080]
+    assert _dc["ports_removed"] == []
+    assert [(a["port"], a["version"], b["version"]) for a, b in _dc["ports_changed"]] == [(22, "8.9", "9.6")]
+    assert ("info", "HTTP 8080: cabecera X ausente") in _dc["findings_added"]
+    assert ("alta", "FTP: login anonimo permitido") in _dc["findings_removed"]
+    assert ("SMB: firma no obligatoria", "media", "critica") in _dc["findings_resev"]
+    assert _dc["posture_prev"] == 70 and _dc["posture_cur"] == 59
+    assert not _diff_is_empty(_dc)
+    # Idéntico consigo mismo → sin cambios en nada.
+    assert _diff_is_empty(_diff_scans(_prev_scan, _prev_scan))
+    # Orden estable con VARIOS elementos (no un único elemento trivialmente igual): puertos por
+    # (proto, número) → tcp antes que udp, y dentro de tcp por número.
+    _multi = _diff_scans({"ports": [], "findings": []},
+                         {"ports": [{"port": 8080, "proto": "tcp"}, {"port": 22, "proto": "tcp"},
+                                    {"port": 53, "proto": "udp"}], "findings": []})
+    assert [(p["port"], p["proto"]) for p in _multi["ports_added"]] == [(22, "tcp"), (8080, "tcp"), (53, "udp")]
+    # Hallazgos añadidos ordenados por severidad (critica < media < info).
+    _mf = _diff_scans({"findings": []},
+                      {"findings": [{"sev": "info", "text": "i"}, {"sev": "critica", "text": "c"},
+                                    {"sev": "media", "text": "m"}]})
+    assert [t for _, t in _mf["findings_added"]] == ["c", "m", "i"]
+    # Un puerto que solo cambia en un campo NO comparado (banner) no se marca como cambiado.
+    assert _diff_scans(
+        {"ports": [{"port": 80, "proto": "tcp", "name": "http", "banner": "x"}]},
+        {"ports": [{"port": 80, "proto": "tcp", "name": "http", "banner": "y"}]})["ports_changed"] == []
+    # 22 (int) y '22' (str) son EL MISMO puerto: ni añadido ni quitado (regresión identidad int/str).
+    _idk = _diff_scans({"ports": [{"port": 22, "proto": "tcp", "name": "ssh"}]},
+                       {"ports": [{"port": "22", "proto": "tcp", "name": "ssh"}]})
+    assert _idk["ports_added"] == [] and _idk["ports_removed"] == []
+    # Robustez: cargador tolera ruta inexistente; dicts vacíos → sin cambios (no revienta).
+    _dl, _dmsg = _diff_load("/no/existe/findings.json")
+    assert _dl is None and "no existe" in _dmsg
+    assert _diff_is_empty(_diff_scans({}, {}))
+    # JSON malformado/parcial NO revienta (ports/findings a null, no-lista o con entradas no-dict;
+    # posture sin score numérico) — regresión del crash en los comprehensions/la resta sin guardas.
+    for _bad in ({"ports": None}, {"ports": [None]}, {"ports": ["22"]}, {"ports": "xy"},
+                 {"findings": None}, {"findings": [None]}, {"findings": "x"},
+                 {"posture": {"score": "70"}}, {"posture": []}, {"posture": {"score": True}}):
+        _bd = _diff_scans(_bad, {})
+        assert _diff_is_empty(_bd) and _bd["posture_prev"] is None
+    # Dos posture con score NO numérico → ambos None → --diff salta la línea en vez de restar strings.
+    _ds = _diff_scans({"posture": {"score": "70"}}, {"posture": {"score": "59"}})
+    assert _ds["posture_prev"] is None and _ds["posture_cur"] is None
 
     def fake(product="", version="", extrainfo="", name="http", port=80, tunnel="", banner="", **sc):
         return {"product": product, "version": version, "extrainfo": extrainfo,
@@ -21585,6 +21851,17 @@ def selftest():
     _vprtg = _banner_cves("PRTG Network Monitor (Version 18.1.37.13946)")
     assert _vprtg and _vprtg[0]["cve"] == "CVE-2018-9276"
     assert _banner_cves("Server: nginx/1.25.3") == []         # sin match → lista vacía (nunca lanza)
+    # CoreFTP: la CVE va por BUILD (<727), NO por versión — regresión (antes el major 2<727 marcaba
+    # SIEMPRE, incluso el build-fix 727 y un banner sin build). Solo <727 debe marcar.
+    _cft = [h["name"] for h in _banner_cves("220 Core FTP Server v1.0 build 500")]
+    assert "coreftp" in _cft                                   # build 500 < 727 → vulnerable
+    assert "coreftp" not in [h["name"] for h in _banner_cves("220 Core FTP Server v2.0 build 800")]  # parcheado
+    assert "coreftp" not in [h["name"] for h in _banner_cves("220 Core FTP Server v2.0 build 727")]  # 727 = el fix
+    assert "coreftp" not in [h["name"] for h in _banner_cves("220 Core FTP Server v2.0")]            # sin build → no se afirma
+    # Shellshock: SOLO con cgi-bin (candidato, severidad media), NO con un CGI/1.x de Python/Perl.
+    _shk = _banner_cves("Apache/2.4.7 (Ubuntu), Title[cgi-bin index]")
+    assert any(h["name"] == "shellshock" and h["severity"] == "media" for h in _shk)
+    assert "shellshock" not in [h["name"] for h in _banner_cves("Server: SimpleHTTP/0.6 Python/3.9.2 CGI/1.1")]
     # _ver_lt: comparación componente-a-componente con longitudes distintas
     assert _ver_lt("1.3.5", "1.3.6") and not _ver_lt("1.3.6", "1.3.5")
     assert _ver_lt("7.4p1", "7.8") and not _ver_lt("7.8", "7.4p1")
@@ -26379,11 +26656,21 @@ def main():
                          "el --verbose interno que palantir ya le fuerza siempre a nxc.")
     g_informe.add_argument("--selftest", action="store_true",
                     help="Ejecuta las pruebas internas (sin tocar la red) y sale.")
+    g_informe.add_argument("--diff", nargs=2, metavar=("ANTERIOR", "NUEVO"),
+                    help="Compara dos escaneos y muestra QUÉ CAMBIÓ (puertos/servicios que "
+                         "aparecieron, se cerraron o cambiaron de versión; hallazgos nuevos, "
+                         "resueltos o con severidad distinta; y el delta de exposición) SIN "
+                         "escanear nada. Cada argumento es una ruta a un findings.json o a la "
+                         "carpeta <outdir>/<objetivo>/ de un run. Para re-tests y campañas: ver "
+                         "qué apareció o se cerró desde el run anterior.")
     rc_args = _load_rc_args()
     args = ap.parse_args(rc_args + sys.argv[1:])   # ~/.palantirrc primero → la CLI gana
 
     if args.selftest:
         selftest(); return 0
+
+    if args.diff:
+        return _run_diff(args.diff[0], args.diff[1])
 
     if args.default_creds and args.no_creds:
         ap.error("--default-creds y --no-creds son incompatibles: --default-creds pide ejecutar "

@@ -77,6 +77,7 @@ The flags you'll actually reach for day to day (full table in [Flags](#flags)):
 | `--jobs N` | Multiple targets in parallel (a `/24`, a large list). |
 | `-o DIR` | Output folder (default `~/htb`). |
 | `--selftest` | Runs the tool's own test suite without touching the network. |
+| `--diff OLD NEW` | Compares two scans (each a `findings.json` or a target folder) and prints what changed — ports/services and findings added, removed or re-rated, plus the exposure delta. No scanning. |
 
 More copy-paste examples in [Usage](#usage).
 
@@ -626,6 +627,7 @@ sudo ./palantir.py 10.129.21.27 --resume -u Administrator -H 31d6cfe0d16ae931b73
 | `--no-scripts` / `--no-banner` / `--no-footprint` / `--no-searchsploit` / `--no-fuzz` / `--no-html` | Skip that phase. |
 | `-o DIR` / `--outdir DIR` | Base output folder (default `~/htb`). |
 | `--selftest` | Runs the internal test suite (parsers + HTML/Markdown generator, no network) and exits. |
+| `--diff OLD NEW` | Compares two scans and prints what changed — ports/services that appeared, closed or changed version; findings added, resolved or with a different severity; and the exposure delta — then exits, without scanning anything. Each argument is a path to a `findings.json` or to a run's `<outdir>/<target>/` folder. For re-tests and campaigns: see what showed up or got closed since the previous run. |
 
 ## Pivoting / tunneling
 

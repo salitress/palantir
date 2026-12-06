@@ -44,6 +44,7 @@ Las flags que más se usan en el día a día (la tabla completa está en [Flags]
 | `--jobs N` | Varios objetivos en paralelo (un `/24`, una lista grande). |
 | `-o DIR` | Carpeta de resultados (def. `~/htb`). |
 | `--selftest` | Prueba el propio script sin tocar la red — útil para comprobar que todo sigue intacto. |
+| `--diff ANTERIOR NUEVO` | Compara dos escaneos (cada uno un `findings.json` o la carpeta de un objetivo) y muestra qué cambió — puertos/servicios y hallazgos añadidos, quitados o con otra severidad, y el delta de exposición. Sin escanear. |
 
 Más ejemplos copia-pega en [Uso](#uso).
 
@@ -275,6 +276,7 @@ sudo ./palantir.py 10.129.21.27 --resume -u Administrator -H 31d6cfe0d16ae931b73
 | `--no-scripts` / `--no-banner` / `--no-footprint` / `--no-searchsploit` / `--no-fuzz` / `--no-html` | Salta esa fase. |
 | `-o DIR` / `--outdir DIR` | Carpeta base de resultados (def. `~/htb`). |
 | `--selftest` | Ejecuta las pruebas internas y sale. |
+| `--diff ANTERIOR NUEVO` | Compara dos escaneos y muestra QUÉ CAMBIÓ — puertos/servicios que aparecieron, se cerraron o cambiaron de versión; hallazgos nuevos, resueltos o con severidad distinta; y el delta de exposición — y sale, sin escanear nada. Cada argumento es una ruta a un `findings.json` o a la carpeta `<outdir>/<objetivo>/` de un run. Para re-tests y campañas: ver qué apareció o se cerró desde el run anterior. |
 
 ## Notas
 

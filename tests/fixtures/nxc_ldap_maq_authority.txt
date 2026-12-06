@@ -1,0 +1,4 @@
+SMB         10.10.11.222    445    AUTHORITY        [*] Windows 10.0 Build 17763 x64 (name:AUTHORITY) (domain:authority.htb) (signing:True) (SMBv1:False)
+LDAPS       10.10.11.222    636    AUTHORITY        [+] authority.htb\svc_ldap:lDaP_1n_th3_cle4r!
+MAQ         10.10.11.222    389    AUTHORITY        [*] Getting the MachineAccountQuota
+MAQ         10.10.11.222    389    AUTHORITY        MachineAccountQuota: 10

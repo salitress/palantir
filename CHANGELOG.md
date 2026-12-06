@@ -6,6 +6,55 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.13.0] - 2026-12-06
+
+Phase 3 of ROADMAP_10 — verifiable reliability: palantir stops relying only on
+synthetic self-tests, proves its parsers against **real tool output**, hardens
+against false positives, and can compare scans over time.
+
+### Added
+
+- **`--diff OLD NEW` — compare two scans** (Phase 3.3). Standalone, read-only
+  mode: give it two `findings.json` files (or two run folders
+  `<outdir>/<target>/`) and it prints what changed — ports/services that
+  appeared, closed or changed version; findings added, resolved or re-rated to a
+  different severity; and the exposure-score delta — without scanning anything.
+  For re-tests ("did I actually close what I reported?") and campaigns. The core
+  (`_diff_scans`) is pure and deterministic and tolerates malformed, partial or
+  cross-version `findings.json` without crashing. Documented in both READMEs.
+- **Real-output golden corpus** (`tests/`, Phase 3.1). Verbatim output from
+  `netexec` / `crackmapexec` / `certipy` (captured from public HTB write-ups,
+  credited in `tests/fixtures/PROVENANCE.md`) is replayed through palantir's real
+  parsers by `tests/test_golden.py` — proving the regexes match what the tools
+  actually print, not just synthetic fixtures. The runner is external on purpose,
+  so the corpus can grow without bloating the single-file tool.
+
+### Fixed — false-positive reduction pass (Phase 3.2)
+
+- **CoreFTP (CVE-2022-22836) flagged every build as vulnerable.** The check
+  compared the version tuple, so `v2.0 build 800` became `(2, 0, 800)` and the
+  major `2 < 727` was always true — even the fixed build 727, and a banner with
+  no build number at all, were reported as `alta`. The build number is now parsed
+  and compared as an integer (`_coreftp_build_lt`); without an explicit `build N`
+  nothing is claimed (absent ≠ vulnerable).
+- **Shellshock over-fired.** The rule matched any `CGI/1.x` banner — including
+  Python/Perl CGI, which is not bash — and rated it `alta`. It now requires a
+  `cgi-bin` signal and is a `media` candidate-to-test, not a confirmed high.
+- **AD attack-path reasoner: Zerologon edge hardened.** The edge rule matched the
+  bare token `Zerologon`, so an enumerated AD principal literally named
+  "Zerologon" could fabricate a CRITICAL anon→Domain-Admin path. It now requires
+  the real finding text (`Zerologon…VULNERABLE`); the genuine detection still
+  fires.
+
+### Internal
+
+- Green gate extended with the golden runner:
+  `py_compile + --selftest + tests/test_golden.py + ruff + mypy + --version`.
+- New self-tests lock every fix above (CoreFTP build logic, Shellshock cgi-bin
+  gating, the Zerologon anchor) and the `--diff` core (malformed-input
+  robustness, int/str port identity, multi-element ordering, non-numeric posture
+  scores).
+
 ## [2.12.1] - 2026-12-06
 
 Patch release: two correctness fixes in the v2.12.0 AD attack-path reasoner,
