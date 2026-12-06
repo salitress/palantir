@@ -6,6 +6,61 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.13.2] - 2026-12-06
+
+Audit pass over the v2.9.0–v2.10.0 batch: two real, verified false-negative
+bugs in production code (not in the fixes already shipped in 2.10.0/2.12.1/
+2.13.0), plus closing a large documentation gap — most of v2.9.0/v2.10.0's
+breadth and all of v2.12.0's AD attack-path reasoner had shipped with zero
+README coverage.
+
+### Fixed
+
+- **`_jwt_findings` silently dropped distinct JWTs sharing the same header.**
+  It deduplicated by the JWT's decoded header (`{"alg":...}`), not by the full
+  token — but nearly all tokens issued by the same backend share an identical
+  header (the common case, not the rare one), so a second, possibly more
+  sensitive token (e.g. an admin token found after a regular user token) was
+  lost without warning. Now deduplicates by the full token.
+- **MITRE ATT&CK rule T1557 never matched the standalone "SMB signing not
+  required" finding** (`fp_smb`'s real text is `"SMB: signing NO
+  requerido..."` — colon right after `SMB`), only the rarer combined-critical
+  reflexive-relay finding (different wording). The ATT&CK appendix was
+  silently missing T1557 on the single most common SMB-without-signing case.
+  Regex widened to match the real wording; both cases now tag correctly.
+- **`_attach_cmd` could lose a JWT finding's command.** Two distinct JWTs
+  sharing the same `alg` (the common case — most backends sign every token
+  the same way) produced identical finding text, because the shown preview
+  was only the token's first 20 characters — always inside the base64
+  header, which is identical for same-`alg` tokens. `_attach_cmd` keys its
+  command map by finding text, so the second token's command silently
+  overwrote the first's. The preview now mixes the start AND the end of the
+  token, so distinct tokens produce distinct finding text.
+- **`_parse_badpwd_from_users`' SMB regex never matched real `nxc smb
+  --users` output**, only its own hand-written (and wrong) test fixture. The
+  real column order is username → **date** → badPwdCount (confirmed against
+  the same real fixture `_parse_nxc_userlist` already uses); the old regex
+  expected badPwdCount right after the username, so it matched nothing —
+  the Safe-Spray Planner silently treated every account as "0 bad
+  passwords, full budget" over SMB, exactly the lockout risk the feature
+  exists to prevent. Regex now anchors on the real date field (and no
+  longer risks matching a digit from an unrelated banner line, e.g. "Windows
+  10", the way a naive "any digit after the username" fix would).
+
+### Docs
+
+- `--cms-scan`'s help text and the `CMS_SCAN` comment still said
+  "WordPress/Joomla" — Drupal/`droopescan` support shipped in 2.10.0 under
+  the same flag.
+- README.md/README.es.md now document: the v2.12.0 AD attack-path reasoner
+  (graph/Dijkstra/Mermaid diagram) — previously undocumented entirely; the
+  version→CVE banner matcher (`_banner_cves`); niche services (Cassandra,
+  distccd, SIP/VoIP); Drupal/droopescan under `--cms-scan`; the `fp_web_fast`
+  extras (OpenAPI/Swagger, VCS exposure, CORS, favicon hash, GraphQL, passive
+  JWT); the `--crawl` extras (SSTI/SSRF candidates, arjun/paramspider, cache
+  poisoning/smuggling/CSWSH hints); DMARC spoofability; and SSH
+  Terrapin/weak-algos + NIS/NFSv4 + SSH post-foothold recs.
+
 ## [2.13.1] - 2026-12-06
 
 Validation-only release (no change to scanning behaviour or flags). Continues

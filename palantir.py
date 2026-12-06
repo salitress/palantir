@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.13.1"
+__version__ = "2.13.2"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1398,7 +1398,7 @@ CONNECT = False  # --tcp-connect (o auto-fallback): fuerza connect scan -sT aunq
 TUNNEL = False   # --tunnel/--pivoting: timing de nmap apto para túnel/pivot (ligolo-ng, chisel, SOCKS…)
 RESUME = False   # --resume: reutiliza los XML de nmap ya existentes en vez de re-escanear
 NIKTO = False    # --nikto: corre nikto de verdad contra cada web (opt-in, lento — si no, solo se sugiere)
-CMS_SCAN = False  # --cms-scan: wpscan/joomscan si whatweb detecta WordPress/Joomla (opt-in, lento)
+CMS_SCAN = False  # --cms-scan: wpscan/joomscan/droopescan si whatweb detecta WordPress/Joomla/Drupal (opt-in, lento)
 CRAWL = False    # --crawl: katana (crawling real: sigue enlaces/JS/formularios, no adivina) (opt-in)
 NUCLEI = False   # --nuclei: plantillas de nuclei (CVEs/exposiciones/misconfig) contra cada web (opt-in)
 SPIDER = False   # --spider: spidering de CONTENIDO de shares SMB con nxc (--spider --content), busca secretos dentro de los ficheros (opt-in, lento)
@@ -6124,7 +6124,9 @@ _MITRE_RULES = [
     (re.compile(r"AS-?REP", re.I), "T1558.004", "Steal or Forge Kerberos Tickets: AS-REP Roasting"),
     (re.compile(r"[Kk]erberoast|GetUserSPNs|krb5tgs", re.I), "T1558.003", "Steal or Forge Kerberos Tickets: Kerberoasting"),
     (re.compile(r"\bLLMNR\b|NBT-?NS|\bmDNS\b|Responder", re.I), "T1557.001", "Adversary-in-the-Middle: LLMNR/NBT-NS Poisoning and SMB Relay"),
-    (re.compile(r"NTLMv1|firma SMB (?:deshabilitada|desactivada)|SMB signing[: ]+(?:disabled|false|no)", re.I), "T1557", "Adversary-in-the-Middle (NTLM downgrade / SMB relay)"),
+    (re.compile(r"NTLMv1|firma SMB (?:deshabilitada|desactivada)|SMB:?\s*signing\s+NO\s+requerido"
+                r"|SMB signing[: ]+(?:disabled|false|no)", re.I),
+     "T1557", "Adversary-in-the-Middle (NTLM downgrade / SMB relay)"),
     (re.compile(r"LDAP an[óo]nim|anonymous bind", re.I), "T1087.002", "Account Discovery: Domain Account (LDAP anónimo)"),
     (re.compile(r"an[óo]nim|anonymous|null session|sesi[óo]n nula|RID cycl", re.I), "T1087", "Account Discovery"),
     (re.compile(r"password spray|spraying|\bspray\b", re.I), "T1110.003", "Brute Force: Password Spraying"),
@@ -6798,15 +6800,19 @@ def _jwt_findings(text):
     out = []
     seen = set()
     for tok in _JWT_RX.findall(text or ""):
-        head = tok.split(".", 1)[0]
-        if head in seen:
-            continue
-        seen.add(head)
+        if tok in seen:   # dedup por el TOKEN completo, no por el header — casi todos los JWT
+            continue       # de un mismo backend comparten header idéntico (mismo alg), así que
+        seen.add(tok)       # deduplicar por header perdía en silencio cualquier segundo token
+        head = tok.split(".", 1)[0]   # (p. ej. uno de admin) con el mismo alg que el primero visto.
         hdr = _b64url_json(head)
         if not hdr:
             continue
         alg = str(hdr.get("alg", "") or "")
-        preview = tok[:20] + "…"
+        # El preview mezcla inicio Y final del token (no solo el header, que es casi siempre
+        # IDÉNTICO entre tokens del mismo backend/alg): dos JWTs distintos con el mismo alg deben
+        # producir un texto de hallazgo distinto, o _attach_cmd (que vincula por texto) sobreescribe
+        # el comando del primero con el del segundo — mismo bug de raíz que el dedup de arriba.
+        preview = tok[:12] + "…" + tok[-14:]
         if alg.lower() == "none":
             out.append(("alta", f"JWT con alg:none ({preview}) — la firma no se verifica: forja el token a voluntad",
                         f"jwt_tool '{tok}' -X a   # alg:none: refirma el token sin verificación con cualquier claim (p.ej. admin)"))
@@ -7245,12 +7251,17 @@ def _ipmi_vendor_tips(ip, vendor_key):
 
 # A#1 Safe-Spray Planner (badpwdcount-aware) — plan por usuario+ventana. palantir YA parsea la
 # lockout-policy (_parse_pass_pol) y YA hace --spray --safe; lo que faltaba era combinarlo con
-# el badpwdcount per-usuario que `nxc smb <ip> -u X -p '' --users` expone. Resultado: por cuenta,
+# el badpwdcount per-usuario que `nxc smb <ip> --users` expone. Resultado: por cuenta,
 # "cuántos intentos quedan ANTES de bloquear" en la ventana de reset actual.
-# Formato real de `nxc ldap/smb --users --brute-forcable` / `--users` con attribute flag:
-#   "SMB  …  user1               0       <timestamp>"
+# Formato real de `nxc smb --users` (confirmado contra el fixture real de _parse_nxc_userlist):
+#   "SMB … DC01  Administrator                 2025-04-28 14 Built-in admin"
+#    (usuario, luego la fecha de -Last PW Set-, LUEGO el -BadPW-, luego descripción opcional)
+# — exige la fecha real entre usuario y badpwdcount; SIN ese anclaje, "SMB … [*] Windows 10 …"
+# (línea de banner, no de usuario) también matcheaba "10" como si fuera un badpwdcount (bug real,
+# confirmado: el regex viejo sin la fecha no encontraba NINGÚN usuario real, 0/0 falsos negativos).
 #   "LDAP …  user: svc_sql  badPwdCount: 2  badPasswordTime: 2024-03-15 14:22:00"
-_BADPWD_SMB_RX = re.compile(r"^\s*SMB\s+\S+\s+\S+\s+\S+\s+(\S+)\s+(\d+)\s+", re.M)
+_BADPWD_SMB_RX = re.compile(
+    r"^\s*SMB\s+\S+\s+\S+\s+\S+\s+(\S+)\s+\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}:\d{2})?\s+(\d+)(?:\s|$)", re.M)
 _BADPWD_LDAP_RX = re.compile(r"user[:\s]+(\S+?)\b[^\n]*?badPwdCount[:\s]+(\d+)", re.I)
 
 
@@ -22033,11 +22044,18 @@ def selftest():
     assert "\\`code\\`" in _me and "\\|" in _me and "\n" not in _me   # backtick/pipe escapados, salto aplanado
 
     # A#1 Safe-Spray Planner (badpwdcount-aware)
-    _bp_out = ("SMB  10.0.0.1  445  DC  alice       0  2024-01-01 12:00\n"
-                "SMB  10.0.0.1  445  DC  bob         3  2024-01-01 12:00\n"
-                "SMB  10.0.0.1  445  DC  carol       4  2024-01-01 12:00\n")
+    # Bug real: el fixture original tenía el orden INVENTADO "usuario BADPW fecha"; el formato
+    # REAL de `nxc smb --users` (confirmado contra el mismo fixture que usa _parse_nxc_userlist,
+    # arriba) es "usuario FECHA BADPW [descripción]" — con el orden viejo, el regex nunca casaba
+    # contra una salida real y _parse_badpwd_from_users devolvía SIEMPRE {} por SMB (0/0 falsos
+    # negativos silenciosos). También confirma que una línea de banner con un número ([*] Windows
+    # 10 …) NO se confunde con un badpwdcount.
+    _bp_out = ("SMB  10.0.0.1 445 DC01  [*] Windows 10 (name:DC01) (Null Auth:True)\n"
+               "SMB  10.0.0.1  445  DC  alice       2024-01-01 0\n"
+               "SMB  10.0.0.1  445  DC  bob         2024-01-01 3\n"
+               "SMB  10.0.0.1  445  DC  carol       2024-01-01 4 Built-in admin\n")
     _bp = _parse_badpwd_from_users(_bp_out)
-    assert _bp == {"alice": 0, "bob": 3, "carol": 4}
+    assert _bp == {"alice": 0, "bob": 3, "carol": 4}, f"regex no casa el formato real: {_bp}"
     _pol = {"lockout_threshold": "5", "lockout_reset": "30 minutes"}
     _plan = _safe_spray_plan(_pol, _bp, ["alice", "bob", "carol", "dave"])
     assert _plan["threshold"] == 5 and _plan["per_user"]["alice"] == 4   # 5-1-0=4 presupuesto
@@ -24492,6 +24510,16 @@ def selftest():
     _mids = {t["id"] for t in _mt}
     assert "T1558.004" in _mids and "T1558.003" in _mids and "T1557.001" in _mids
     assert all(t["n"] >= 1 for t in _mt)
+    # Bug real: la regla T1557 nunca casaba con el hallazgo 'media' standalone que SÍ debía cubrir
+    # (el más común: cualquier SMB sin signing, no solo el crítico de relay reflexivo) — el texto
+    # real de fp_smb es "SMB: signing NO requerido" (dos puntos tras SMB), y el regex exigía el
+    # literal "SMB signing" sin ':' en medio.
+    _t1557_media = _mitre_tags([("media", "SMB: signing NO requerido — superficie de NTLM relay: "
+                                          "si además hay un primitivo de coacción expuesto...")])
+    assert {t["id"] for t in _t1557_media} == {"T1557"}
+    _t1557_crit = _mitre_tags([("critica", "SMB+MSRPC: relay REFLEXIVO viable — MS-RPRN/PrinterBug "
+                                           "expuesto (MSRPC) + SMB signing no requerido (arriba): ...")])
+    assert {t["id"] for t in _t1557_crit} == {"T1557"}
     assert _mitre_tags([("info", "puerto 80 abierto, nada relevante")]) == []   # sin firma → sin técnica
     # dedup: dos hallazgos de la misma técnica → una entrada con n=2
     _mt2 = _mitre_tags([("alta", "spray seguro"), ("alta", "password spraying planificado")])
@@ -24633,6 +24661,31 @@ def selftest():
     assert _jwt_findings(_mkjwt("HS256"))[0][0] == "media" and "-C -d" in _jwt_findings(_mkjwt("HS256"))[0][2]
     assert _jwt_findings(_mkjwt("RS256"))[0][0] == "info" and "-X k" in _jwt_findings(_mkjwt("RS256"))[0][2]
     assert _jwt_findings("aquí no hay ningún token, solo texto plano") == []
+    # Bug real: deduplicaba por el HEADER decodificado (casi siempre idéntico entre tokens del
+    # mismo backend, mismo alg), no por el token completo — un segundo token distinto (p. ej. de
+    # admin) con el MISMO alg que el primero visto se perdía en silencio. Dos tokens HS256 con
+    # payload distinto (header idéntico) deben reportarse los DOS, no solo el primero.
+    def _mkjwt2(alg, sub):
+        _hd2 = _b64t.urlsafe_b64encode(json.dumps({"alg": alg, "typ": "JWT"}).encode()).rstrip(b"=").decode()
+        _bd2 = _b64t.urlsafe_b64encode(json.dumps({"sub": sub}).encode()).rstrip(b"=").decode()
+        return f"{_hd2}.{_bd2}.sig{sub}"
+    _tok_user, _tok_admin = _mkjwt2("HS256", "user1"), _mkjwt2("HS256", "admin")
+    _jboth = _jwt_findings(f"{_tok_user} ... más adelante ... {_tok_admin}")
+    assert len(_jboth) == 2, f"deduplicó por header en vez de por token completo: {_jboth}"
+    assert _tok_user in _jboth[0][2] and _tok_admin in _jboth[1][2]
+    # Bug real relacionado: el preview (antes solo los 20 primeros chars = el header, idéntico
+    # entre tokens del mismo alg) hacía que el TEXTO del hallazgo fuera idéntico para dos tokens
+    # distintos → _attach_cmd (que vincula por texto) sobreescribía el comando del primero con el
+    # del segundo. Los dos textos deben ser DISTINTOS para que ninguno se pise.
+    assert _jboth[0][1] != _jboth[1][1], f"preview colisiona, _attach_cmd perdería un comando: {_jboth}"
+    _res_jwt = _fp("web", "Web", [80])
+    for _jsev, _jtxt, _jcmd in _jboth:
+        _jft = f"Web 80: {_jtxt}"
+        _res_jwt["findings"].append((_jsev, _jft))
+        _attach_cmd(_res_jwt, _jft, [_jcmd])
+    assert len(_res_jwt["_cmd_for"]) == 2, f"colisión real en _cmd_for: {_res_jwt['_cmd_for']}"
+    assert any(_tok_user in v[0] for v in _res_jwt["_cmd_for"].values())
+    assert any(_tok_admin in v[0] for v in _res_jwt["_cmd_for"].values())
 
     # W8 SSTI/SSRF candidates
     _sst = _ssti_candidates(["http://x/p?name=bob&id=1"], [{"action": "/c", "parameters": ["template", "z"]}])
@@ -26636,9 +26689,10 @@ def main():
                          "OFF por defecto: es un escaneo completo de vulnerabilidades/config conocidas, "
                          "lento (varios minutos por servicio web) y ruidoso — opt-in a propósito.")
     g_lentas.add_argument("--cms-scan", action="store_true",
-                    help="Si whatweb detecta WordPress/Joomla, lanza el escáner dedicado (wpscan/joomscan: "
-                         "plugins, temas, usuarios, vulnerabilidades conocidas). OFF por defecto: lento "
-                         "(varios minutos) y más ruidoso que el fingerprint normal — opt-in a propósito.")
+                    help="Si whatweb detecta WordPress/Joomla/Drupal, lanza el escáner dedicado "
+                         "(wpscan/joomscan/droopescan: plugins, temas/módulos, usuarios, vulnerabilidades "
+                         "conocidas). OFF por defecto: lento (varios minutos) y más ruidoso que el "
+                         "fingerprint normal — opt-in a propósito.")
     g_lentas.add_argument("--crawl", action="store_true",
                     help="Crawling real con katana contra cada servicio web: sigue enlaces/JS/formularios "
                          "DE VERDAD (no adivina rutas como el diccionario de ffuf). Acotado (profundidad 2, "
