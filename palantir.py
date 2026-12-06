@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.12.0"
+__version__ = "2.12.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1244,7 +1244,7 @@ def _ad_edge_rules(ip):
         (re.compile(r"relay REFLEXIVO viable"), "authed", "DA", "relay_reflexivo", 3,
          "Relay reflexivo (SMB signing off + coerción): sesión como la cuenta de MÁQUINA del equipo (Domain Admin si es un DC)",
          [f"impacket-ntlmrelayx -t smb://{ip} -smb2support   # + coerción del propio equipo"]),
-        (re.compile(r"Sync Server|MSOL/Entra"), "authed", "DA", "msol", 1,
+        (re.compile(r"MSOL/Entra"), "authed", "DA", "msol", 1,
          "Credencial MSOL_/AADConnect en claro → esa cuenta tiene derechos de DCSync → compromiso total",
          [f"impacket-secretsdump '<DOMINIO>/MSOL_xxxx:<pass>'@{ip} -just-dc"]),
         (re.compile(r"AS-REP roastables|hash\(es\) de AS-REP|AS-REP ya volcados"), "anon", "authed", "asrep", 2,
@@ -1290,7 +1290,7 @@ def _ad_shortest_path(graph, starts):
         adj.setdefault(e["src"], []).append(e)
     dist = {}
     prev = {}
-    for s in starts:
+    for s in sorted(starts):                 # sorted: el orden de un set no es estable entre procesos
         if s in graph["nodes"]:
             dist[s] = 0
     visited = set()
@@ -1298,7 +1298,11 @@ def _ad_shortest_path(graph, starts):
         cur = None
         curd = None
         for n, d in dist.items():
-            if n not in visited and (curd is None or d < curd):
+            # desempate por NOMBRE de nodo (no por orden de inserción del dict, que depende del
+            # orden del set `starts` y de la aleatorización de hash): si no, con dos caminos de
+            # IGUAL coste desde orígenes distintos (p.ej. Zerologon anon→DA y MSOL authed→DA, ambos
+            # coste 1) el informe podría elegir uno distinto en cada run y romper el drift-lock.
+            if n not in visited and (cur is None or (d, n) < (curd, cur)):
                 cur, curd = n, d
         if cur is None:
             break
@@ -16970,6 +16974,21 @@ def selftest():
     # Determinismo (drift-lock): dos llamadas idénticas dan el mismo camino.
     assert [e["tech"] for e in _ad_shortest_path(_ad_attack_graph(_both, "10.0.0.5"), {"anon", "authed"})] == \
            [e["tech"] for e in _ad_shortest_path(_ad_attack_graph(_both, "10.0.0.5"), {"anon", "authed"})]
+    # Determinismo ENTRE PROCESOS (desempate por nombre de nodo, no por orden del set): dos caminos
+    # de IGUAL coste desde orígenes distintos — Zerologon (anon→DA, coste 1) y MSOL (authed→DA,
+    # coste 1) — deben resolverse SIEMPRE al origen 'anon' (a < au), sin depender del orden del set
+    # `starts` ni de la aleatorización de hash. Antes el empate lo decidía el orden de inserción.
+    _tie = [("critica", "SMB: Zerologon ... VULNERABLE"),
+            ("critica", "MSOL/Entra ID Sync: credencial en claro extraída del localDB del Sync Server — «MSOL_a1b2»")]
+    _ptie = _ad_shortest_path(_ad_attack_graph(_tie, "10.0.0.5"), {"anon", "authed"})
+    assert _ptie and _ptie[0]["src"] == "anon" and [e["tech"] for e in _ptie] == ["zerologon"]
+    # Anti-falso-positivo (BUG encontrado en revisión v2.12.0): un resumen de searchsploit sobre un
+    # producto cuyo nombre contiene "Sync Server" (p. ej. «GoodSync Server») NO debe fabricar una
+    # arista msol ni un "Camino a Domain Admin" crítico. (El reasoner además solo recibe hallazgos de
+    # footprints, no resúmenes de searchsploit/NSE — ver el call site; esto fija la regla en sí.)
+    _fp_noise = [("media", "GoodSync Server 2.1: 3 exploits en exploit-db (peor: media; EDB-123…) — verificar")]
+    assert not any(e["tech"] == "msol" for e in _ad_attack_graph(_fp_noise, "10.0.0.5")["edges"])
+    assert _ad_path_footprint(_fp_noise, "10.0.0.5", has_creds=True) is None
     # El meta-footprint se renderiza por la vía normal (HTML).
     assert "Camino a Domain Admin" in build_html("10.0.0.5", [], {}, [_adf], [], [], {}, [], None, "2026-01-01 00:00")
     # Diagrama Mermaid del camino (solo report.md): el footprint adpath guarda la ruta en '_adpath'.
@@ -25726,7 +25745,14 @@ def run_one(ip, name, args, folder=None):
     # foothold actual. Recommend-only. Otro footprint meta; antes del ledger para que la ruta salga
     # ANTES del "qué no se comprobó". Se deriva de _all_findings con los footprints ya recogidos.
     try:
-        _adp_fp = _ad_path_footprint(_all_findings(services, host, footprints, vulns), ip,
+        # El reasoner razona SOLO sobre los hallazgos de los footprints (AD y demás), NO sobre los
+        # añadidos de _all_findings: los resúmenes de searchsploit ("<prod> <ver>: N exploits en
+        # exploit-db … — verificar") y los destacados NSE ("NSE marca VULNERABLE: …") NO son abusos
+        # AD y sus textos podían chocar por azar con una regla amplia (un producto llamado p. ej.
+        # "GoodSync Server" disparaba un 'Camino a Domain Admin' CRÍTICO inventado). Todas las aristas
+        # AD reales nacen de footprints, así que restringir la entrada no pierde ninguna.
+        _ad_findings = [f for fp in footprints for f in fp["findings"]]
+        _adp_fp = _ad_path_footprint(_ad_findings, ip,
                                      has_creds=bool(args.user or args.user_list or args.creds_file))
         if _adp_fp:
             footprints.append(_adp_fp)

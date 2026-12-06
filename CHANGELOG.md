@@ -6,6 +6,32 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.12.1] - 2026-12-06
+
+Patch release: two correctness fixes in the v2.12.0 AD attack-path reasoner,
+each locked with a regression selftest. No behavioural change outside the
+reasoner.
+
+### Fixed
+
+- **Non-deterministic shortest path.** `_ad_shortest_path` iterated the
+  frontier as a `set` and broke ties by dict insertion order, so when two
+  footholds reached Domain Admin at equal cost (e.g. anonymous vs.
+  authenticated) the chosen path — and the rendered Mermaid diagram — could
+  differ between runs. It now iterates `sorted(starts)` and breaks ties by
+  `(distance, node)`, making the path reproducible across processes.
+- **False-positive "path to Domain Admin" from non-AD findings.** The reasoner
+  consumed the full finding set (including searchsploit summaries and NSE
+  `highlight()` output); the MSOL edge rule matched the over-broad `Sync
+  Server`, so a line like `GoodSync Server 2.1: 3 exploits...` fabricated a
+  CRITICAL path to DA. The reasoner now consumes footprint-only findings, and
+  the edge rule is tightened to `MSOL/Entra`.
+
+### Internal
+
+- `--selftest` gains a cross-process determinism lock and a false-positive
+  regression check covering the two fixes above.
+
 ## [2.12.0] - 2026-12-06
 
 Attack-path reasoning milestone (ROADMAP_10 · phase 2): palantir stops at "I
