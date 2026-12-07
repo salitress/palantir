@@ -6,6 +6,44 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.13.3] - 2026-12-07
+
+Closes out the full `_parse_*` audit: every parser without a real-output
+("golden") fixture — 74 of 88 — has now been individually checked against
+its real tool's output format, across this release and the prior one.
+Three more real, verified bugs found this round (one CIDR safety guard,
+two parsers that silently returned nothing/wrong data on real input).
+
+### Fixed
+
+- **`expand_targets` had no upper bound on a CIDR's size.** A mistyped mask
+  (e.g. `/8` where `/28` was meant, or `/0`) made `list(net.hosts())`
+  materialize the whole host list in memory before any scanning started —
+  for `/0` that's ~4 billion IPv4 addresses (OOM/hang with no feedback), and
+  even a `/16` (65 534 hosts) is already far past what this tool was ever
+  meant to sweep in one run. `net.num_addresses` is checked (O(1), no
+  materialization) before touching `.hosts()`; a spec expanding past 65 536
+  hosts is now rejected with a warning, the same way any other malformed
+  target is.
+- **`_parse_rdcman` always returned `[]`, silently losing saved RDP
+  credentials (a critical finding).** It assumed `profileName=P server=S
+  username=U password=P` all on one line, unlike its three dploot siblings
+  (`_parse_mremoteng`/`_parse_winscp`/`_parse_putty_sessions`), which all
+  print one `log.highlight()` line per field — and all three have a real
+  test to prove it. `_parse_rdcman` had none. Rewritten to the same
+  per-line state machine as its siblings (`Server:`/`Username:`/
+  `Password:`, one per line), with a regression test.
+- **`_parse_mail_ssl_cert` never matched a certificate's CN.** It looked
+  for the short form `CN=`, but nmap's real `ssl-cert` NSE script prints
+  the long X.509 attribute name (`commonName=`) — the same long-name
+  convention this same function already handled correctly for
+  `emailAddress=`, just not for the CN. The existing test fixture used
+  `CN=` and passed anyway, because the same hostname also showed up via
+  the certificate's SAN; a cert with only a `commonName` and no SAN
+  (common for self-signed mail-server certs in labs) lost that hostname
+  silently. Now matches both `commonName=` (the real one) and `CN=`; the
+  fixture and a CN-only (no SAN) regression test were added/fixed.
+
 ## [2.13.2] - 2026-12-06
 
 Audit pass over the v2.9.0–v2.10.0 batch: two real, verified false-negative

@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.13.2"
+__version__ = "2.13.3"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -7128,7 +7128,16 @@ def _nfs_sensitive_files_from_ls(nfs_ls_output):
 # parsea: CN del cert → vhost/hostname a añadir a /etc/hosts; emailAddress → identidad; caps
 # notables (LOGINDISABLED, STLS, AUTH=PLAIN sin TLS).
 _SSL_CERT_CN_RX = re.compile(r"(?mi)^(?:\s*)?(?:Subject(?:\s*Alternative\s*Name)?|SAN):?\s*(.+)$")
-_SSL_CERT_CN_FIELD_RX = re.compile(r"\bCN=([^,\s/]+)", re.I)
+# BUG real (confirmado): nmap ssl-cert.nse imprime el Subject con los nombres LARGOS de los
+# atributos X.509 ('commonName=', 'organizationName=', 'countryName=', 'emailAddress=' —
+# este último YA se trataba en largo en _SSL_CERT_EMAIL_RX más abajo, inconsistencia que
+# delataba el bug), NUNCA la forma corta 'CN=' (esa es de `openssl x509 -subject`, otra
+# herramienta). El fixture de --selftest con 'CN=' nunca se comparó contra una salida NSE
+# real, y el bug quedaba enmascarado porque el mismo hostname también aparecía en el SAN
+# (DNS:) — un cert SOLO con commonName y SIN SAN (frecuente en autofirmados de mail server
+# en labs) perdía el hostname en silencio. Se acepta 'commonName=' (el real) y 'CN=' (por si
+# algún día se reusa este regex contra una salida -subject de openssl).
+_SSL_CERT_CN_FIELD_RX = re.compile(r"\b(?:commonName|CN)=([^,\s/]+)", re.I)
 _SSL_CERT_EMAIL_RX = re.compile(r"(?:emailAddress|E)=([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})", re.I)
 _SSL_CERT_SAN_DNS_RX = re.compile(r"DNS:([A-Za-z0-9._\-]+)", re.I)
 _IMAP_CAP_RX = re.compile(r"(?mi)capabilities?:\s*(.+?)$")
@@ -11697,7 +11706,10 @@ def _parse_veeam(out):
     reflejado en la 'descripción'."""
     creds = []
     for payload in _nxc_payload_lines(out):
-        # 'Description: user:pass' o 'Description :: user : password' — tolerante
+        # Tolerante a espacios/colons extra ANTES del par user:pass ('Description: user:pass',
+        # 'Description :: user:pass', 'Description:user:pass') — pero el colon INTERNO que
+        # separa user de pass debe ir pegado a ambos lados (sin espacios), que es justo el
+        # formato real del f-string de nxc ('{UserName}:{Password}', sin espacio alguno).
         m = re.match(r"^(.+?)[:\s]+(\S+?):(\S+)$", payload)
         if m:
             creds.append((m.group(2).strip(), m.group(3).strip(), m.group(1).strip()))
@@ -11721,17 +11733,25 @@ def _parse_mremoteng(out):
 
 
 def _parse_rdcman(out):
-    """rdcman imprime con context.log.success('Looting RDCMan secrets') seguido de highlights
-    por entrada — confirmado en nxc/modules/rdcman.py. Formato típico (tras masterkeys):
-    'profileName=P server=S username=U password=P'. Devuelve [(user, password, server)]."""
+    """BUG real (confirmado por inconsistencia + ausencia total de test): la versión anterior
+    asumía 'profileName=P server=S username=U password=P' los TRES campos en una sola línea —
+    pero rdcman.py es, como mremoteng/winscp/putty (sus 3 hermanos dploot, todos con el MISMO
+    patrón confirmado y con fixture real en --selftest), un módulo que imprime con
+    context.log.highlight() UNA LÍNEA POR CAMPO ('Server:' / 'Username:' / 'Password:'), no
+    los tres juntos. Con el formato real multi-línea, la versión anterior nunca encontraba los
+    3 campos en la MISMA línea → devolvía [] siempre, perdiendo en silencio una credencial RDP
+    guardada marcada como hallazgo crítico. Ningún test (ni siquiera sintético) lo cubría, a
+    diferencia de sus hermanos — la misma señal que delató _parse_badpwd_from_users esta
+    sesión. Devuelve [(user, password, server)]."""
     creds = []
+    user = pwd = server = None
     for payload in _nxc_payload_lines(out):
-        # Dploot-style key=value sequence (toleramos tanto 'Username:' como 'username =')
-        um = re.search(r"(?:username|user)[\s:=]+(\S+)", payload, re.I)
-        pm = re.search(r"(?:password|pass)[\s:=]+(\S+)", payload, re.I)
-        sm = re.search(r"(?:server|host|hostname)[\s:=]+(\S+)", payload, re.I)
-        if um and pm:
-            creds.append((um.group(1), pm.group(1), sm.group(1) if sm else ""))
+        m = re.match(r"^(?:Server|Host|Hostname):\s*(.+)$", payload, re.I); server = m.group(1).strip() if m else server
+        m = re.match(r"^(?:User|Username):\s*(.+)$", payload, re.I); user = m.group(1).strip() if m else user
+        m = re.match(r"^Password:\s*(.+)$", payload, re.I); pwd = m.group(1).strip() if m else pwd
+        if user and pwd:
+            creds.append((user, pwd, server or ""))
+            user = pwd = server = None
     return creds
 
 
@@ -22008,13 +22028,19 @@ def selftest():
     assert "id_rsa" in _names   # fichero sensible
     assert any("UID=0 (root)" in s["reasons"] for s in _sens if s["name"].endswith("shadow"))
 
-    # A#25 mail ssl-cert: parse CN/emailAddress + capabilities
+    # A#25 mail ssl-cert: parse CN/emailAddress + capabilities. Formato REAL de ssl-cert.nse:
+    # nombres LARGOS de atributo ('commonName=', no 'CN='); el fixture viejo usaba 'CN=' y el
+    # bug quedaba enmascarado porque el mismo host repetía en el SAN — este primer caso NO
+    # tiene SAN, así que si el regex de CN vuelve a romperse, este assert sí lo pilla.
     _crt = _parse_mail_ssl_cert(
-        "Subject: C=US, O=Mycorp, CN=mail1.inlanefreight.htb, emailAddress=cry0l1t3@inlanefreight.htb\n"
-        "Subject Alternative Name: DNS:mail1.inlanefreight.htb DNS:imap.inlanefreight.htb")
-    assert "mail1.inlanefreight.htb" in _crt["hostnames"]
-    assert "imap.inlanefreight.htb" in _crt["hostnames"]
+        "Subject: C=US, O=Mycorp, commonName=mail1.inlanefreight.htb, emailAddress=cry0l1t3@inlanefreight.htb")
+    assert _crt["hostnames"] == ["mail1.inlanefreight.htb"]
     assert "cry0l1t3@inlanefreight.htb" in _crt["emails"]
+    _crt2 = _parse_mail_ssl_cert(
+        "Subject: C=US, O=Mycorp, commonName=mail1.inlanefreight.htb, emailAddress=cry0l1t3@inlanefreight.htb\n"
+        "Subject Alternative Name: DNS:mail1.inlanefreight.htb DNS:imap.inlanefreight.htb")
+    assert "mail1.inlanefreight.htb" in _crt2["hostnames"]
+    assert "imap.inlanefreight.htb" in _crt2["hostnames"]
     _caps = _parse_mail_capabilities("Capabilities: STLS LOGINDISABLED AUTH=PLAIN")
     assert _caps["starttls"] and _caps["login_disabled"] and _caps["auth_plain"]
 
@@ -23029,6 +23055,13 @@ def selftest():
     assert expand_targets(["172.50"]) == []
     assert expand_targets(["0x32"]) == []
     assert expand_targets(["172.16.6.3,50".split(",")[1]]) == []   # el caso real exacto
+    # BUG real (confirmado): un CIDR enorme por error de tecleo (p. ej. '/0' en vez de una
+    # máscara real) hacía que list(net.hosts()) intentara materializar ~4e9 direcciones IPv4
+    # en memoria antes de escanear nada — sin guard, esto cuelga/OOM-ea el proceso en vez de
+    # avisar y descartar el spec como inválido (igual que cualquier otro target mal formado).
+    assert expand_targets(["0.0.0.0/0"]) == []
+    assert expand_targets(["10.0.0.0/8"]) == []          # 16M hosts: también por encima del tope
+    assert len(expand_targets(["10.0.0.0/16"])) == 65534   # /16 (65 534 hosts): justo en el tope, SÍ se expande
     # Fase 0 (ping-sweep): qué specs son "multi-host" (podables) y qué IPs salen de ellos.
     assert _is_multihost_spec("10.0.0.0/24") is True
     assert _is_multihost_spec("10.0.0.1-5") is True
@@ -24263,6 +24296,24 @@ def selftest():
                 "winscp     1.1.1.1 445 H Password: Welcome1\n")
     _ws = _parse_winscp(_wsc_out)
     assert _ws == [("prod-ftp", "ftp.corp.local", "svc_backup", "Welcome1")]
+
+    # rdcman: BUG real — asumía los 3 campos en UNA línea; el formato real (como sus hermanos
+    # dploot winscp/mremoteng/putty) es UNA línea highlight() por campo.
+    _rdc_out = ("rdcman     1.1.1.1 445 H Server: srv-rdp.corp.local\n"
+                "rdcman     1.1.1.1 445 H Username: svc_rdp\n"
+                "rdcman     1.1.1.1 445 H Password: P@ssw0rd!\n")
+    assert _parse_rdcman(_rdc_out) == [("svc_rdp", "P@ssw0rd!", "srv-rdp.corp.local")]
+    assert _parse_rdcman("rdcman 1.1 445 H profileName=P server=S username=U password=P") == []  # formato viejo (incorrecto), ya no debe matchear nada
+
+    # veeam: sin ningún test previo (hueco de cobertura cerrado, sin bug encontrado) — formato
+    # real citado: log.highlight(f'{Description}: {UserName}:{Password}'), sin espacios en
+    # torno al colon interno que separa user de pass.
+    _veeam_out = ("veeam      1.1.1.1 445 H VeeamBackupSvc: svc_backup:Welcome1\n"
+                  "veeam      1.1.1.1 445 H MS SQL Server (DESKTOP-ABC\\SQLEXPRESS): sa:toor\n")
+    assert _parse_veeam(_veeam_out) == [
+        ("svc_backup", "Welcome1", "VeeamBackupSvc"),
+        ("sa", "toor", "MS SQL Server (DESKTOP-ABC\\SQLEXPRESS)"),
+    ]
 
     # keepass_discover: procesos + ficheros
     _kp_out = ('keepass_... 1.1.1.1 445 H Found process "KeePass.exe" with PID 1234 (user alice)\n'
@@ -25546,6 +25597,11 @@ def _suggest_brutespray(footprints, ip):
     return res
 
 
+_MAX_CIDR_HOSTS = 65536   # tope de expand_targets para un CIDR: un /16 (65 534 hosts) ya es el
+# límite superior realista para un lab/CPTS; evita que un /0 u /8 por error de tecleo intente
+# materializar millones/miles de millones de IPs en memoria antes de escanear nada.
+
+
 def expand_targets(specs):
     """Expande especificaciones a una lista de (ip, nombre): IP, CIDR (a.b.c.d/n),
     rango (a.b.c.d-e), o hostname (se resuelve a IP, conservando el nombre). Dedupe
@@ -25561,6 +25617,18 @@ def expand_targets(specs):
         try:                                       # IP sola o CIDR
             net = ipaddress.ip_network(s, strict=False)
             if "/" in s:
+                # BUG real (confirmado): un CIDR enorme por error de tecleo (p. ej. '/0' en vez
+                # de '/0'... o un '10.0.0.0/8' donde se quería '/28') hace que list(net.hosts())
+                # materialice TODA la lista en memoria antes de escanear nada — para /0 son ~4e9
+                # direcciones IPv4 (OOM/colgado sin feedback), y aun un /16 ya son 65 534 hosts que
+                # este tool (pensado para una box o un /24 de lab) nunca pretendió escanear de
+                # golpe. net.num_addresses es O(1) (no materializa nada), así que se comprueba
+                # ANTES de tocar .hosts() y se descarta como spec inválida, igual que cualquier
+                # otro target mal formado — más seguro que colgarse o escanear medio Internet.
+                if net.num_addresses > _MAX_CIDR_HOSTS:
+                    warn(f"'{s}' expande a {net.num_addresses} hosts (máx. {_MAX_CIDR_HOSTS}), lo ignoro — "
+                         f"¿máscara equivocada? usa un CIDR más pequeño o una lista de IPs/rango.")
+                    continue
                 hs = list(net.hosts()) or [net.network_address]
                 out += [(str(h), "") for h in hs]
             else:
