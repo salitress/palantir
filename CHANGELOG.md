@@ -6,6 +6,62 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.13.4] - 2026-12-07
+
+Five real bugs found and fixed against a live HTB Forest run (first machine
+tested under the "operator reports, I verify against source" workflow) —
+each traced to its exact line before being touched, each with a regression
+test. Plus one new recommendation mined from the same session.
+
+### Fixed
+
+- **Quick Wins could show the same educational tip twice.** `_tip_for`
+  matches a tip paragraph against each finding's text independently, with
+  no cross-finding dedup — two findings describing the same underlying fact
+  (the raw Zerologon finding and the reasoner's "path to Domain Admin via
+  Zerologon") both matched the same Zerologon tip. `quick_wins()` now keeps
+  a tip only on the first (highest-severity) finding that earns it and
+  clears it from the rest.
+- **`<DOMINIO>` (bracketed) placeholders were never filled in.** Two
+  conventions exist for "fill this in" placeholders in generated commands:
+  bare `DOMINIO`/`NETBIOS-DEL-DC` (auto-filled by
+  `_fill_domain_placeholder`/`_fill_netbios_placeholder`) and bracketed
+  `<DOMINIO>`/`<DC-NETBIOS>` ("fill by hand" style). A blind
+  `str.replace("DOMINIO", domain)` doesn't know to strip the brackets,
+  leaving an invalid `<htb.local>` in the Zerologon follow-up command; a
+  stray `<DC-NETBIOS>` spelling (vs. the real `NETBIOS-DEL-DC` placeholder)
+  meant that command's NetBIOS name never got filled at all. Both
+  placeholders are now spelled/filled consistently; regression tests added
+  for both.
+- **`_rpc_enum_groups` emitted one near-duplicate "alta" finding per
+  admin group.** Domain Admins, Enterprise Admins, Schema Admins and Group
+  Policy Creator Owners commonly share identical (often default/trivial)
+  membership on a freshly-installed AD — this showed up as 4 almost
+  identical "alta" findings instead of 1. Groups whose membership is
+  byte-for-byte identical are now consolidated into a single finding naming
+  all of them; groups with differing membership are unaffected.
+- **`_cmds_for` could attach another finding's command when none of its
+  own matched.** When a finding's text matched a strong keyword (a CVE
+  name, "Domain Admins", …) but no next-step in the pool mentioned that
+  same keyword, it fell through to "first N of the pool" — attaching an
+  unrelated command (e.g. the AS-REP roast meant for a different finding in
+  the same footprint) to a finding with no dedicated action of its own
+  (e.g. `AD grupo 'Domain Admins': 1 miembro(s) — Administrator`). It now
+  shows no command rather than a misleading one.
+- **`fuzz_subdomains` and `_dns_axfr_against` flooded the live terminal.**
+  Their internal `dig` calls (one per wordlist candidate, run in parallel)
+  were missing `quiet=True` — exactly the "called very many times" case
+  `run_capture`'s own docstring describes as needing it. Both now pass it.
+
+### Added
+
+- **`fp_kerberos` now suggests syncing the clock with the DC first.**
+  `sudo ntpdate -u <DC_IP>` is now the first Kerberos next-step, ahead of
+  kerbrute/GetNPUsers/GetUserSPNs — clock skew past Kerberos's default
+  5-minute tolerance (`KRB_AP_ERR_SKEW`) makes every one of those commands
+  fail even when the attack itself is correct, and it's cheap to rule out
+  first.
+
 ## [2.13.3] - 2026-12-07
 
 Closes out the full `_parse_*` audit: every parser without a real-output

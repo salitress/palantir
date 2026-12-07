@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.13.3"
+__version__ = "2.13.4"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1214,7 +1214,7 @@ def _ad_edge_rules(ip):
         (re.compile(r"Zerologon.*VULNERABLE"), "anon", "DA", "zerologon", 1,
          "Zerologon: resetea la contraseña de máquina del DC → DCSync → Domain Admin",
          [f"nxc smb {ip} -u '' -p '' -M zerologon",
-          f"# exploit (manual) cve-2020-1472 <DC-NETBIOS> {ip} → luego: impacket-secretsdump -just-dc '<DOMINIO>/<DC$>'@{ip}"]),
+          f"# exploit (manual) cve-2020-1472 NETBIOS-DEL-DC {ip} → luego: impacket-secretsdump -just-dc '<DOMINIO>/<DC$>'@{ip}"]),
         (re.compile(r"Web Enrollment por HTTP \(ESC8\)"), "anon", "DA", "adcs_esc8", 2,
          "AD CS ESC8: coacciona al DC y relay NTLM contra Web Enrollment → certificado de la cuenta de máquina del DC → Domain Admin",
          ["impacket-ntlmrelayx -t http://<CA>/certsrv/certfnsh.asp -smb2support --adcs --template DomainController",
@@ -2111,7 +2111,11 @@ def fuzz_subdomains(domain, wordlist, server=None, max_workers=20):
         cmd = ["dig", "+short", "+tries=1", "+time=3", "a", name]
         if server:
             cmd.append(f"@{server}")
-        rc, out = run_capture(cmd, timeout=8)
+        # quiet=True: este dig se repite una vez por cada palabra de la wordlist (cientos/miles,
+        # en paralelo por ThreadPoolExecutor) — sin esto, cada candidato imprimía su '$ dig ...'
+        # en vivo y el terminal se inundaba durante toda la Fase 5 (reportado en vivo contra HTB
+        # Forest). run_capture ya documenta este caso exacto como el motivo de quiet=True.
+        rc, out = run_capture(cmd, timeout=8, quiet=True)
         return rc, frozenset(_dig_a_ips(out))
 
     crc, cips = _resolve(f"{os.urandom(6).hex()}.{domain}")
@@ -3240,6 +3244,7 @@ def _rpc_enum_groups(res, ip, composite_out, max_custom=12):
         res["next"].append(
             f'rpcclient -U "" -N {ip} -c "querygroupmem <rid>"   # +{extra} grupo(s) personalizado(s) '
             "más sin expandir (acota a mano los que te interesen)")
+    admin_groups = {}   # tuple(nombres de miembro) -> [nombre(s) de grupo admin con ESA membresía]
     for name, rid in todo:
         rc, gout = run_capture(["rpcclient", "-U", "", "-N", ip, "-c", f"querygroupmem {rid}"], timeout=30)
         member_rids = _parse_rpcclient_group_members(gout)
@@ -3248,10 +3253,26 @@ def _rpc_enum_groups(res, ip, composite_out, max_custom=12):
         if not member_rids:
             continue
         names = [name_by_rid.get(mr, f"RID {mr}") for mr in member_rids]
-        is_admin = rid in _RPC_ADMIN_GROUP_RIDS
-        res["findings"].append(("alta" if is_admin else "info",
-            f"AD grupo '{name}'{' (ADMINS DEL DOMINIO)' if is_admin else ''}: {len(names)} "
-            f"miembro(s) — " + ", ".join(names[:15]) + (" …" if len(names) > 15 else "")))
+        if rid in _RPC_ADMIN_GROUP_RIDS:
+            admin_groups.setdefault(tuple(names), []).append(name)
+        else:
+            res["findings"].append(("info",
+                f"AD grupo '{name}': {len(names)} miembro(s) — " + ", ".join(names[:15])
+                + (" …" if len(names) > 15 else "")))
+    # Varios grupos admin (Domain/Enterprise/Schema Admins, GPO Creator Owners…) con la MISMA
+    # membresía exacta — típicamente solo 'Administrator', el estado por defecto de cualquier
+    # AD recién instalado — se consolidan en UN solo hallazgo alta en vez de uno por grupo: antes
+    # salían 4 altas casi idénticas (ruido reportado en vivo contra HTB Forest, los 4 grupos de
+    # alto valor con el único miembro Administrator). Si la membresía difiere entre grupos
+    # (p. ej. Domain Admins con más gente que Schema Admins), cada una sigue siendo su propio
+    # hallazgo — no se pierde la distinción, solo el ECO cuando es IDÉNTICA.
+    for member_names, grp_names in admin_groups.items():
+        disp = ", ".join(member_names[:15]) + (" …" if len(member_names) > 15 else "")
+        if len(grp_names) > 1:
+            label = f"{len(grp_names)} grupos admin del dominio con la MISMA membresía ({', '.join(grp_names)})"
+        else:
+            label = f"AD grupo '{grp_names[0]}' (ADMINS DEL DOMINIO)"
+        res["findings"].append(("alta", f"{label}: {len(member_names)} miembro(s) — {disp}"))
 
 
 def _format_pass_pol_finding(pol, prefix="AD"):
@@ -4237,7 +4258,11 @@ def _dns_axfr_against(res, dom, server, domains):
         + [d for d in domains if d != dom and d.endswith("." + dom)]))
     subzones = []
     for cand in cands:
-        rcs, so = run_capture(["dig", "+short", "+tries=1", "+time=3", "soa", cand, f"@{server}"], timeout=8)
+        # quiet=True: una sonda SOA por cada candidata de _DNS_SUBDOMAINS (+ lo ya hallado por
+        # crt.sh) — mismo patrón de "se repite muchísimas veces" que fuzz_subdomains; sin esto
+        # también inundaba el terminal en vivo, solo que con 'soa' en vez de 'a' (hermano del
+        # bug reportado contra HTB Forest, mismo run_capture sin quiet).
+        rcs, so = run_capture(["dig", "+short", "+tries=1", "+time=3", "soa", cand, f"@{server}"], timeout=8, quiet=True)
         so = so.strip()
         if rcs != 0 or not so or ";;" in so:
             continue   # NXDOMAIN / sin SOA en ANSWER / error → no es apex de zona delegada
@@ -9219,6 +9244,13 @@ def fp_kerberos(ip, ports, services, host, deep, domain=None, base=None, has_cre
          tirado en el caso común de que la Fase 5d sí funcione."""
     res = _fp("kerberos", "Kerberos", [p["port"] for p in ports])
     res["findings"].append(("info", "Kerberos (88) abierto — corrobora que es un Domain Controller"))
+    # Reloj desincronizado con el DC es la causa nº1 de que CUALQUIER comando Kerberos de aquí
+    # abajo (kerbrute, GetNPUsers, GetUserSPNs, secretsdump -k…) falle con KRB_AP_ERR_SKEW,
+    # aunque las credenciales/el ataque sean correctos — Kerberos rechaza tickets con más de
+    # 5 min de diferencia (MaxClockSkew por defecto). Se sugiere UNA vez, primero, como
+    # prerrequisito de todo el bloque (pedido en vivo contra HTB Forest).
+    res["next"].append(
+        f"sudo ntpdate -u {ip}   # sincroniza tu reloj con el del DC ANTES de lo de abajo — Kerberos rechaza tickets si hay >5min de diferencia (MaxClockSkew por defecto)")
     asrep_ya_sugerido = False
     if domain:
         _known_users = _read_ad_users(base) if base else []
@@ -15601,12 +15633,17 @@ def _cmds_for(finding_text, next_steps, n=3):
     kws = {m.group(0).lower() for m in _STRONG_KW_RE.finditer(finding_text)}
     if kws:
         matched = [c for c in next_steps if any(k in c.lower() for k in kws)]
-        if matched:
-            # SOLO lo que casa con el CVE/nombre de ataque del hallazgo — NO rellenar con el
-            # resto de next-steps del protocolo. Bug real (reportado en vivo): el quick win de
-            # Zerologon enseñaba su exploit y, debajo, un 'GetNPUsers … AS-REP roast' sin ninguna
-            # relación, solo porque estaba en el mismo footprint — confundía más que ayudaba.
-            return matched[:n]
+        # SOLO lo que casa con el CVE/nombre de ataque del hallazgo — NO rellenar con el
+        # resto de next-steps del protocolo. Bug real (reportado en vivo): el quick win de
+        # Zerologon enseñaba su exploit y, debajo, un 'GetNPUsers … AS-REP roast' sin ninguna
+        # relación, solo porque estaba en el mismo footprint — confundía más que ayudaba.
+        # Si NINGÚN next-step casa con el nombre de ataque/CVE (p. ej. "AD grupo 'Domain
+        # Admins': 1 miembro(s) — Administrator", que no tiene un paso propio), caer al
+        # genérico de antes colaba el command de OTRO hallazgo del mismo protocolo (p. ej. el
+        # AS-REP roast de 'Usuarios por RPC null-session') como si fuera el paso de ESTE —
+        # bug real reportado en vivo contra HTB Forest. Mejor sin comando que uno engañoso:
+        # el hallazgo se sigue viendo en Quick Wins, solo que sin un "$ ..." que no es suyo.
+        return matched[:n]
     return list(next_steps[:n])
 
 
@@ -15697,6 +15734,22 @@ def quick_wins(footprints, vulns=None):
             seen_cmds.add(key)
             kept.append(c)
         w["cmds"] = kept
+    # Dedup de tips: el mismo párrafo educativo (p. ej. el de Zerologon) casa por regex con
+    # DOS quick wins distintos que hablan del MISMO hecho (el hallazgo crudo de Zerologon Y
+    # el camino del reasoner que lo usa, "Camino a Domain Admin ... Zerologon") — _tip_for
+    # mira el texto de CADA hallazgo por separado, sin saber que ya se mostró el mismo tip
+    # arriba. Mostrarlo dos veces seguidas en Quick Wins es ruido, no refuerzo (bug real
+    # reportado en vivo contra HTB Forest). Se queda solo en el primero — de mayor severidad,
+    # por el sort de arriba — y se quita del resto.
+    seen_tips = set()
+    for w in wins:
+        tip = w.get("tip")
+        if tip is None:
+            continue
+        if tip in seen_tips:
+            w["tip"] = None
+        else:
+            seen_tips.add(tip)
     # Sin NINGÚN hallazgo crítico/alto (operator-asked: "si no hay vector claro de entrada que
     # recomiende fuerza bruta") la caja de Quick Wins se queda VACÍA y ni se imprime (ver
     # render_quick_wins: 'if not wins: return') — el operador se queda sin "por dónde empezar"
@@ -18660,6 +18713,25 @@ def selftest():
     assert any(s == "info" and "3 grupos de dominio" in t and "Interns" in t for s, t in _rpcg_f)
     assert any(s == "alta" and "Domain Admins" in t and "ADMINS DEL DOMINIO" in t and "administrator" in t for s, t in _rpcg_f)
     assert any(s == "info" and "'Interns'" in t and "2 miembro(s)" in t and "RID 0x771" in t for s, t in _rpcg_f)
+    # Consolidación de grupos admin con membresía IDÉNTICA (bug real reportado en vivo contra
+    # HTB Forest: Domain/Enterprise/Schema Admins + GPO Creator Owners, los 4 con el único
+    # miembro 'Administrator', salían como 4 'alta' casi idénticas) → ahora UN solo hallazgo
+    # 'alta' que nombra los 4 grupos. Fixture con Domain Admins + Enterprise Admins, mismo
+    # miembro (RID 0x1f4, en el mapa).
+    _rpc_comp2 = ("user:[administrator] rid:[0x1f4]\ngroup:[Domain Admins] rid:[0x200]\n"
+                  "group:[Enterprise Admins] rid:[0x207]\n")
+    def _fake_rpc_gm2(cmd, timeout=None, **kw):
+        return 0, "\trid:[0x1f4] attr:[0x7]\n"
+    globals()["run_capture"] = _fake_rpc_gm2
+    try:
+        _rpcg3 = _fp("smb", "x", [445])
+        _rpc_enum_groups(_rpcg3, "10.0.0.1", _rpc_comp2)
+    finally:
+        globals()["run_capture"] = _real_rc_rpc
+    _alta3 = [t for s, t in _rpcg3["findings"] if s == "alta"]
+    assert len(_alta3) == 1, _alta3   # UNA sola 'alta', no 2
+    assert "Domain Admins" in _alta3[0] and "Enterprise Admins" in _alta3[0] and "administrator" in _alta3[0], _alta3
+    assert "MISMA membresía" in _alta3[0] and "2 grupos" in _alta3[0], _alta3
     _rpcg2 = _fp("smb", "x", [445])
     _rpc_enum_groups(_rpcg2, "10.0.0.1", "nada reconocible\n")   # sin grupos (RestrictAnonymous): no hace nada
     assert _rpcg2["findings"] == [] and _rpcg2["steps"] == []
@@ -22332,7 +22404,7 @@ def selftest():
     try:
         # caso normal: 'admin' resuelve, el resto (y el control aleatorio) da NXDOMAIN — ni
         # rastro de wildcard, así que 'admin' es un hallazgo real.
-        def _fake_rc_ok(cmd, timeout=None):
+        def _fake_rc_ok(cmd, timeout=None, **kw):
             name = cmd[5]
             return (0, "10.0.0.5\n") if name.startswith("admin.") else (0, "")
         globals()["run_capture"] = _fake_rc_ok
@@ -22341,12 +22413,12 @@ def selftest():
 
         # wildcard DNS: TODO resuelve a la misma IP (incluido el control) → _drop_catchall
         # tira hasta 'admin', que si no sería un falso positivo.
-        globals()["run_capture"] = lambda cmd, timeout=None: (0, "10.0.0.9\n")
+        globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, "10.0.0.9\n")
         assert fuzz_subdomains("x.test", str(_tmp_dnswl)) == []
 
         # DNS inalcanzable: el propio control falla (rc != 0) → ni se intenta barrer la
         # wordlist entera (todas fallarían igual; sería tiempo tirado) y devuelve [].
-        globals()["run_capture"] = lambda cmd, timeout=None: (1, "")
+        globals()["run_capture"] = lambda cmd, timeout=None, **kw: (1, "")
         assert fuzz_subdomains("x.test", str(_tmp_dnswl)) == []
     finally:
         globals()["run_capture"] = _real_rc_dns
@@ -22358,7 +22430,7 @@ def selftest():
     _real_have_dns, _real_rc_dns2 = have, run_capture
     globals()["have"] = lambda name: True
 
-    def _fake_rc_active(cmd, timeout=None):
+    def _fake_rc_active(cmd, timeout=None, **kw):
         if cmd[:2] == ["dig", "NS"]:
             return 0, "ns1.x.test.\n"   # el resolutor del sistema SÍ conoce el dominio
         name = cmd[5]
@@ -22664,6 +22736,15 @@ def selftest():
                      ["impacket-GetNPUsers … # AS-REP",
                       "bloodyAD … add groupMember 'Domain Admins' CT059"]) \
         == ["bloodyAD … add groupMember 'Domain Admins' CT059"]
+    # Bug real (reportado en vivo contra HTB Forest): el hallazgo SÍ casa un keyword fuerte
+    # ("Domain Admins") pero NINGÚN next-step del pool lo menciona — p. ej. "AD grupo 'Domain
+    # Admins': 1 miembro(s) — Administrator" (_rpc_enum_groups), que no tiene un paso propio.
+    # Antes caía al fallback genérico "primeros N del pool" y colaba el GetNPUsers de OTRO
+    # hallazgo del mismo footprint (el AS-REP roast de 'Usuarios por RPC null-session') como si
+    # fuera el suyo. Mejor sin comando que uno engañoso.
+    assert _cmds_for("AD grupo 'Domain Admins' (ADMINS DEL DOMINIO): 1 miembro(s) — administrator",
+                     ["impacket-GetNPUsers dom/ -usersfile users.txt -no-pass -dc-ip 1.2.3.4   # AS-REP roast",
+                      "nxc smb 1.2.3.4 --shares"]) == []
     # Dedup de quick_wins compara el comando SIN su comentario inline ('cmd   # nota'): el MISMO
     # comando emitido por dos footprints con comentarios distintos (GetNPUsers desde SMB y desde
     # LDAP) ya no sale DUPLICADO (bug #68).
@@ -22832,6 +22913,15 @@ def selftest():
     _fill_domain_placeholder(_dom_fprs, "nexura.htb")
     assert _dom_fprs[0]["next"] == ["GetNPUsers.py nexura.htb/ -no-pass"]       # con dominio: lo rellena
     assert _dom_fprs[0]["steps"][0]["cmd"] == "echo DOMINIO"                    # steps (ejecutados) intactos
+
+    # "<DOMINIO>" con corchetes (convención "rellena a mano" de _ad_edge_rules, p. ej. el exploit
+    # de Zerologon) — un str.replace ingenuo de "DOMINIO" no sabe quitar los corchetes y deja un
+    # '<htb.local>' inválido en vez de 'htb.local' (bug real reportado en vivo contra HTB Forest).
+    # _fill_domain_placeholder debe limpiar AMBAS convenciones.
+    _dom_fprs3 = [{"proto": "smb", "title": "x", "ports": [445], "steps": [], "findings": [],
+                   "next": ["impacket-secretsdump -just-dc '<DOMINIO>/<DC$>'@10.0.0.1"], "missing": []}]
+    _fill_domain_placeholder(_dom_fprs3, "htb.local")
+    assert _dom_fprs3[0]["next"] == ["impacket-secretsdump -just-dc 'htb.local/<DC$>'@10.0.0.1"], _dom_fprs3
 
     # netbios_computer_name: el mismo nombre que un operador tendría que ir a buscar a mano
     # para sustituir el placeholder NETBIOS-DEL-DC de Zerologon — ya lo capturan rdp-ntlm-info
@@ -25395,11 +25485,20 @@ def _fill_domain_placeholder(footprints, domain):
     genera (fp_kerberos) corre ANTES de que discover_domains() tenga uno — se rellena aquí
     una vez conocido, en vez de dejarlo para que el operador lo sustituya a mano. Centralizado
     (un solo punto, en vez de enhebrar el dominio por cada función de footprint): cualquier
-    next-step futuro que use el mismo placeholder se beneficia igual, sin tocarlo."""
+    next-step futuro que use el mismo placeholder se beneficia igual, sin tocarlo.
+
+    Dos formas del MISMO placeholder conviven en el fichero: "DOMINIO" a secas (p. ej.
+    'DOMINIO/USER:PASS') y "<DOMINIO>" entre corchetes angulares (p. ej. '<DOMINIO>/' en
+    _smb_ad_enum, o dentro de las plantillas del reasoner de caminos AD) — los corchetes son
+    la misma convención visual que '<user>'/'<pass>'/'<SID>' para "sin rellenar todavía". Un
+    reemplazo ciego de solo "DOMINIO" dejaba '<DOMINIO>' convertido en '<htb.local>' (corchetes
+    y todo: comando inválido si se pega tal cual — bug real reportado en vivo contra HTB
+    Forest). Se resuelve primero la forma CON corchetes (consumiéndolos) y luego la forma
+    suelta, para que ambas acaben igual de limpias."""
     if not domain:
         return
     for fpr in footprints:
-        fpr["next"] = [n.replace("DOMINIO", domain) for n in fpr["next"]]
+        fpr["next"] = [n.replace("<DOMINIO>", domain).replace("DOMINIO", domain) for n in fpr["next"]]
 
 
 def _fill_netbios_placeholder(footprints, name):
