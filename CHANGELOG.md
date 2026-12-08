@@ -6,6 +6,21 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.21.2] - 2026-12-08
+
+### Fixed
+
+- **`fp_kerberos` still defaulted to the giant xato-10M breach-corpus wordlist
+  when the AD domain wasn't resolved yet.** P6 (released in an earlier
+  version) demoted `xato-net-10-million-usernames-dup.txt` (~624k entries,
+  20-30 min) from the kerbrute userenum default to an explicit, labeled
+  opt-in — but only inside `_kerbrute_userenum`, the path taken once a domain
+  is known. The `domain`-not-yet-resolved branch of `fp_kerberos` still built
+  its `kerbrute userenum` suggestion straight from the xato list. It now
+  defaults to the same curated `jsmith.txt` shortlist, with the xato list kept
+  as a separate, clearly-labeled opt-in suggestion — consistent with
+  `_kerbrute_userenum`.
+
 ## [2.21.1] - 2026-12-08
 
 ### Fixed

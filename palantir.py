@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.21.1"
+__version__ = "2.21.2"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -9542,7 +9542,16 @@ def fp_kerberos(ip, ports, services, host, deep, domain=None, base=None, has_cre
         else:
             asrep_ya_sugerido = _kerbrute_userenum(res, ip, domain, base)
     else:
-        res["next"].append(f"kerbrute userenum -d DOMINIO --dc {ip} /usr/share/seclists/Usernames/xato-net-10-million-usernames-dup.txt   # enum de usuarios por Kerberos (NO bloquea cuentas) — dominio aún no resuelto en este punto")
+        # Dominio aún sin resolver: shortlist curada por defecto (rápida, patrones de nombre).
+        res["next"].append(
+            f"kerbrute userenum -d DOMINIO --dc {ip} jsmith.txt"
+            "   # enum de usuarios por Kerberos (NO bloquea cuentas) — dominio aún no resuelto; nombres realistas: "
+            "https://raw.githubusercontent.com/insidetrust/statistically-likely-usernames/master/jsmith.txt")
+        # P6: la xato-10M NO por defecto; solo como opt-in explícito y etiquetado (igual que en _kerbrute_userenum).
+        res["next"].append(
+            f"kerbrute userenum -d DOMINIO --dc {ip} /usr/share/seclists/Usernames/xato-net-10-million-usernames-dup.txt"
+            "   # OPT-IN enum exhaustiva (~624k → 20-30 min, paquete 'seclists'): NO se lanza por defecto. "
+            "Las listas gigantes de brechas son para spraying/web, no para el userenum rápido.")
     res["next"] += [
         f"kerbrute passwordspray -d {domain or 'DOMINIO'} --dc {ip} {_ad_users_path(base)} 'Welcome1' --safe   # spray 1 pass contra los usuarios hallados (OJO: pre-auth fallida SÍ cuenta como login fallido → lockout; --safe aborta si detecta una cuenta bloqueada)",
     ]
