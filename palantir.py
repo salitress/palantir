@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.21.0"
+__version__ = "2.21.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -12354,7 +12354,16 @@ def _winpeas_findings(out):
         txt = f"privesc Windows: ruta de servicio SIN comillas con espacios — {path}"
         res["findings"].append(("alta", txt))
         if points:
-            parents = list(dict.fromkeys(p.rsplit("\\", 1)[0] or p for p in points))
+            # El padre de cada punto de intercepción = carpeta que debe ser escribible para plantar el
+            # exe. OJO con la RAÍZ de la unidad: rsplit deja 'C:' y 'icacls "C:"' mira el directorio ACTUAL
+            # de C:, no la raíz — hay que pasar 'C:\' para comprobar la raíz de verdad.
+            parents = []
+            for _p in points:
+                _par = _p.rsplit("\\", 1)[0] or _p
+                if _par.endswith(":"):          # 'C:' → 'C:\' (raíz real de la unidad)
+                    _par += "\\"
+                if _par not in parents:
+                    parents.append(_par)
             c = ("icacls " + " & icacls ".join(f'"{p}"' for p in parents)
                  + f"   # ¿alguna carpeta escribible? planta tu exe como: {' ; '.join(points)} y reinicia el servicio")
             res["next"].append(c)
@@ -25590,6 +25599,9 @@ def selftest():
     assert any(s == "critica" and "SeImpersonatePrivilege" in t for s, t in _wp_res["findings"]) and "PrintSpoofer" in _wp_next
     assert any(s == "critica" and "AlwaysInstallElevated" in t for s, t in _wp_res["findings"]) and "msiexec" in _wp_next
     assert any(s == "alta" and "SIN comillas" in t for s, t in _wp_res["findings"])
+    # 2.21.1: el icacls de la RAÍZ debe mirar 'C:\' (no 'C:', que en Windows apunta al dir ACTUAL de C:)
+    assert 'icacls "C:\\"' in _wp_next and 'icacls "C:\\Program Files"' in _wp_next, _wp_next
+    assert 'icacls "C:"' not in _wp_next   # el bug: nunca el dir actual
     _wp_empty = _winpeas_findings("texto sin nada reconocible\nSeShutdownPrivilege  Shut down  Disabled\n")
     assert len(_wp_empty["findings"]) == 1 and _wp_empty["findings"][0][0] == "info"   # sin vectores de formato estable → un único info
 

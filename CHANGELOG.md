@@ -6,6 +6,20 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.21.1] - 2026-12-08
+
+### Fixed
+
+- **Unquoted-service-path privesc: the `icacls` check for a drive-root
+  interception point targeted the wrong path.** For a hijack point at the root
+  of a drive (e.g. `C:\Program.exe`, from an unquoted service path like
+  `C:\Program Files\…`), `_winpeas_findings` emitted `icacls "C:"` — but on
+  Windows `icacls C:` resolves to the *current directory* on C:, not the root,
+  so the operator would be shown the ACL of the wrong location. It now emits
+  `icacls "C:\"` for drive roots (non-root parents such as
+  `C:\Program Files` are unchanged). Found during a wide bug review and covered
+  by a regression assertion.
+
 ## [2.21.0] - 2026-12-08
 
 ### Added
