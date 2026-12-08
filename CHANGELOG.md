@@ -6,6 +6,25 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.15.0] - 2026-12-08
+
+### Added
+
+- **ACL/DACL abuse reference appendix in the report (P2).** A new "Abuso de
+  ACL/DACL — referencia" appendix (HTML + Markdown) maps every Active
+  Directory ACL edge to its exact abuse command: GenericAll, GenericWrite
+  (incl. targeted Kerberoast via a planted SPN, and Shadow Credentials via
+  `msDS-KeyCredentialLink`), WriteDacl, WriteOwner, Self/AddSelf,
+  ForceChangePassword, AllExtendedRights, AddKeyCredentialLink,
+  ReadGMSAPassword, ReadLAPSPassword, DS-Replication-Get-Changes[-All]
+  (DCSync) and Owns. It complements the existing *dynamic* ACL auditor
+  (`_surface_acl_abuse`, which emits a command only when it detects the edge
+  on a live object with the run's credential) by giving the operator a static
+  reference for *any* edge BloodHound reports — including ones the dynamic
+  auditor doesn't yet surface on its own (targeted Kerberoast via WriteSPN,
+  gMSA/LAPS reads, Shadow Credentials). Gated on AD/LDAP signal, like the
+  AD CS ESC1-ESC16 appendix: it does not appear on non-AD targets.
+
 ## [2.14.1] - 2026-12-08
 
 ### Fixed
