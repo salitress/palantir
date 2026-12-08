@@ -6,6 +6,35 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.21.3] - 2026-12-08
+
+### Fixed
+
+- **BloodHound collection (Step 0) missing `--dns-server` in 5 real codepaths.** The main ACL
+  collection suggestion already passed `--dns-server <ip>`, but `_cred_use_cmd` — used by
+  reuse-cred, brute-success, spray-hit, db-cred and provided-cred — built the same
+  `nxc ldap ... --bloodhound -c All` command without it, reproducing the "Could not find a
+  domain controller" failure the earlier P6/BloodHound-step-0 work was meant to eliminate. It now
+  always includes `--dns-server <ip>`, matching the other collection codepath.
+
+### Added
+
+- **WriteDacl-inheritance → DCSync chain (2-hop ACL abuse).** `_surface_acl_abuse` only checked
+  direct control over high-value groups (Domain Admins/Enterprise Admins/Administrators) or the
+  domain itself. It missed the real-world pattern (seen in HTB Forest) where a credential
+  controls a non-high-value intermediate group (e.g. `Exchange Windows Permissions`) that itself
+  holds WriteDacl over the domain root. palantir now detects this 2-hop chain and emits the full
+  command sequence with real values filled in: join the group (bloodyAD, with `net rpc group
+  addmem` offered as a SAMR alternative — and an explicit caveat that an LDAP group-write can
+  report success without persisting), verify real membership via the group's `member` attribute
+  (not the user's `memberOf`), write the DCSync ACE with `impacket-dacledit` once the inherited
+  WriteDacl is usable, and run `secretsdump -just-dc`. Includes the field-tested sanitation notes
+  (re-authenticate if `dacledit` hits `INSUFF_ACCESS` right after joining the group; sync the
+  clock and resolve the DC by FQDN before `secretsdump`) and a fallback note to try Zerologon if
+  `ERROR_DS_DRA_BAD_DN` persists across multiple clients despite a correctly-written ACE. Also
+  documented as a new entry in the static DACL/ACE step-by-step playbook. Skipped when DCSync is
+  already viable through a more direct path, to avoid a redundant finding.
+
 ## [2.21.2] - 2026-12-08
 
 ### Fixed
