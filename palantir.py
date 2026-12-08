@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.19.0"
+__version__ = "2.19.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -10386,11 +10386,20 @@ def _parse_caps(out):
     hits = []
     for line in (out or "").splitlines():
         line = line.strip()
-        if not line or "=" not in line:
+        if not line or "cap_" not in line.lower():
             continue
-        path, caps = line.split("=", 1)
+        # getcap tiene DOS formatos según la versión de libcap y ambos aparecen en la práctica:
+        #   antiguo (libcap <2.25):  '/usr/bin/python3.8 = cap_setuid+ep'
+        #   moderno (libcap >=2.25): '/usr/bin/python3.8 cap_setuid=ep'  (Ubuntu 20.04+, Debian 11+, Kali)
+        # En LOS DOS la ruta es el primer token; el resto son las caps. El split en '=' de antes metía
+        # 'cap_setuid' en el lado de la ruta en el formato moderno y se perdía la capability (falso
+        # negativo real en targets modernos). Ahora se parte por el PRIMER espacio.
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        path, caps = parts[0], parts[1].lstrip("= ").strip()
         if any(c in caps.lower() for c in _DANGEROUS_CAPS):
-            hits.append((path.strip(), caps.strip()))
+            hits.append((path, caps))
     return hits
 
 
@@ -19019,9 +19028,15 @@ def selftest():
     assert _suid_interesting("") == []
     # _parse_caps: cap_setuid/cap_sys_admin+ep son la vía de escalada; cap_net_bind_service (p.
     # ej. para escuchar en <1024 sin root) es ruido habitual y NO debe generar un hallazgo.
-    assert _parse_caps("/usr/bin/python3.8 = cap_setuid+ep\n") == [("/usr/bin/python3.8", "cap_setuid+ep")]
+    assert _parse_caps("/usr/bin/python3.8 = cap_setuid+ep\n") == [("/usr/bin/python3.8", "cap_setuid+ep")]   # formato antiguo (libcap <2.25)
     assert _parse_caps("/usr/bin/ping = cap_net_raw+ep\n") == []
     assert _parse_caps("") == []
+    # BUG: formato MODERNO de getcap (libcap >=2.25, Ubuntu 20.04+/Debian 11+/Kali) 'path cap=ep' —
+    # el split en '=' de antes metía la cap en el lado de la ruta y la perdía (falso negativo real).
+    assert _parse_caps("/usr/bin/python3.8 cap_setuid=ep\n") == [("/usr/bin/python3.8", "cap_setuid=ep")]
+    assert _parse_caps("/usr/sbin/getcap cap_net_admin,cap_sys_admin=ep\n") == [("/usr/sbin/getcap", "cap_net_admin,cap_sys_admin=ep")]
+    assert _parse_caps("/usr/bin/ping cap_net_raw=ep\n") == []   # cap_net_raw sigue siendo ruido en ambos formatos
+    assert _parse_caps("/opt/cap_setuid_helper cap_net_raw=ep\n") == []   # 'cap_setuid' SOLO en el nombre de la ruta → NO es FP
     # Integración de punta a punta: credencial SSH ya validada → _ssh_post_enum detecta grupo
     # docker (root-equivalente), sudo NOPASSWD: ALL y un SUID fuera de la baseline, todo en UNA
     # sola conexión (1 solo comando sshpass/ssh, nunca el módulo ssh de nxc — bug de paramiko).

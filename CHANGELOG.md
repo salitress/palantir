@@ -6,6 +6,23 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.19.1] - 2026-12-08
+
+### Fixed
+
+- **`getcap` modern-format parsing (real false-negative bug).** `_parse_caps`
+  split each line on the first `=`, which only handles the *legacy* libcap
+  (`<2.25`) output `path = cap_x+ep`. On every current distro — Ubuntu 20.04+,
+  Debian 11+, Kali, and anything else shipping libcap `>=2.25` — `getcap`
+  prints `path cap_x=ep`, so the capability name landed on the path side of the
+  split and dangerous capabilities (`cap_setuid`, `cap_dac_read_search`, …)
+  were silently dropped. The parser now splits on the first whitespace and
+  checks the capability token, handling both formats. This fixes a privilege-
+  escalation blind spot in both the SSH post-exploitation enumeration and the
+  new `--linpeas` distiller. Comma-separated capability lists
+  (`cap_net_admin,cap_sys_admin=ep`) are parsed correctly, and a path whose
+  *name* merely contains `cap_setuid` no longer produces a false positive.
+
 ## [2.19.0] - 2026-12-08
 
 ### Added
