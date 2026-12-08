@@ -6,6 +6,32 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.22.0] - 2026-12-08
+
+### Added
+
+- **`--loot`: download (read-only) and locally grep the *contents* of readable SMB shares for
+  secrets.** The existing `--spider` matches file *names*; `--loot` goes one level deeper — it
+  pulls every file under a per-file size cap from each readable share to `<output>/loot/<share>/`
+  and greps *inside* them, catching secrets a name-only pass misses (the classic case: HTB
+  Authority's `Development` share, where the Ansible tree hides a `$ANSIBLE_VAULT` blob and a
+  decoy inventory credential). Opt-in (extra traffic/disk). The size cap is the optional argument:
+  `--loot` alone = 2 MB per file, `--loot 10` = 10 MB, `--loot 20` = 20 MB (fractional values work
+  too). Runs on both the anonymous/guest path and the credentialed path (same identity NetExec
+  validated; NTLM hashes via smbclient `--pw-nt-hash`). Built for high recall with few false
+  positives:
+  - **Content detection is value-bearing, not prose.** Labeled high-confidence patterns only fire
+    on an actual secret — a `key: value` assignment with a non-empty value (not the bare word
+    "password" in a sentence), private keys, `$ANSIBLE_VAULT`, GPP `cpassword`, `scheme://user:pass@`
+    URLs, AWS keys, NTLM/Kerberos/`shadow` hashes, `Authorization:` headers and JWTs. Each hit is
+    tagged by type and the matching lines are distilled into the finding (the file isn't dumped).
+  - **High-value files are flagged by name even when grep can't read them.** Binaries that hold
+    credentials — `.kdbx`, `.pfx`/`.p12`, `id_rsa`, `.ppk`, `.keytab`, `.jks`, `web.config`,
+    `.git-credentials`, FileZilla/`.netrc`/`.pgpass` and friends — are surfaced on sight with a
+    per-type next step (keepass2john, certipy/openssl, puttygen, `ssh -i`, klist/kinit, gpp-decrypt…).
+  - **Installer/Windows-Update log noise is suppressed** (`CBS.log`, `dd_vcredist*`, `DISM.log`,
+    `setupact.log`, …) and path traversal (`..`) is refused, so the cap isn't wasted on junk.
+
 ## [2.21.5] - 2026-12-08
 
 ### Fixed
