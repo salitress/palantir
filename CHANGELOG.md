@@ -6,6 +6,75 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.14.0] - 2026-12-08
+
+Redesigned HTML report and a batch of correctness fixes to the actionable
+next-steps engine, all found by deep review of real HTB runs (Active, Sauna,
+and a small IIS box). Every behavioural fix ships with a regression test in
+`--selftest`.
+
+### Added
+
+- **Severity filter in the HTML report.** A row of severity chips
+  (crit/high/med/info/low) toggles which findings are shown; clicking a chip
+  hides the rest and auto-expands any collapsed section that still has a
+  match, so "show me only the criticals" is one click.
+- **Copy-all-commands button.** Copies every suggested command in the report
+  (de-duplicated, newline-joined) to the clipboard, so the whole plan pastes
+  straight into a terminal or notes. Falls back to a manual-select textarea
+  when the clipboard API is unavailable (e.g. opening the report over
+  `file://`).
+- **Back-to-top button** that appears once you scroll past the header, plus a
+  text filter box that narrows findings as you type.
+- **Print stylesheet**: the report now prints cleanly (collapsed sections
+  expand, the dark theme flattens to ink-on-paper) so it can drop straight
+  into an engagement appendix.
+
+### Changed
+
+- **HTML report visual system rewritten.** New self-contained dark theme (no
+  CDN, system fonts only): a semantic severity colour ramp used consistently
+  across cards, chips and finding borders; a summary card row with
+  per-severity meters; a static glossary/legend; and a mobile-responsive
+  layout (tables scroll independently, long commands wrap, no horizontal
+  page scroll at phone width).
+- **`kerbrute` user-enumeration no longer auto-runs the 10M-line xato "dup"
+  wordlist.** It stays a quick pass over curated lists (jsmith, awesome-mix)
+  and now *suggests* the exhaustive xato run as an opt-in next-step (pass it
+  explicitly with `--userenum-wordlist`) instead of spending the time
+  unprompted. (P6)
+
+### Fixed
+
+- **Fuzzing catch-all noise bloated the report and `findings.json`.** A
+  server that answers the same HTTP status (typically `500`) to almost every
+  path made ffuf emit tens of thousands of identical "hits" — one real box
+  produced 163,897 `500` rows and a 15 MB `findings.json`. A dominant status
+  (≥90% of hits and ≥40 absolute) is now collapsed to a single summary row,
+  keeping all hits of other statuses and a sample of the ones whose response
+  length is atypical (a `500` of a different size can be a real error or an
+  injection point, not the wildcard). The example box drops to ~300 KB with
+  every genuine path preserved. (#23)
+- **Post-foothold findings no longer suggest pre-foothold steps.** A card for
+  a result obtained *with* a working credential (e.g. "Pwn3d", "(cred …)")
+  used to still list null-session / RID-brute / anonymous enumeration as
+  next-steps. Those are filtered out once the finding is clearly
+  post-foothold. (P7-B)
+- **No pass-the-hash command is emitted without a real hash.** When only a
+  hash (and no plaintext) is known, password-placeholder command variants are
+  pruned; when only a password is known, hash-placeholder variants are
+  pruned — so the report never shows `-H HASH` with a literal `HASH`
+  placeholder. (P3)
+- **Golden Ticket / krbtgt finding now emits the real forge-and-use chain.**
+  When a credential grants DCSync and the krbtgt hash is recovered, the
+  finding spells out `lookupsid` → `ticketer` → `psexec -k` with the real
+  hash substituted and the DC's NetBIOS name auto-filled, instead of a lone
+  generic `ticketer` hint. (P7-A)
+- **AD DNS partition names are no longer mistaken for the host's hostname.**
+  LDAP naming contexts such as `DomainDnsZones`, `ForestDnsZones`, `_msdcs`
+  (auto-generated DNS zones) were sometimes chosen as the display hostname;
+  they are now recognised as artifacts and skipped. (#22)
+
 ## [2.13.4] - 2026-12-07
 
 Five real bugs found and fixed against a live HTB Forest run (first machine

