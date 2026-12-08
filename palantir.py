@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.21.3"
+__version__ = "2.21.4"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -3764,6 +3764,22 @@ def _parse_spider_hits(out):
     return list(dict.fromkeys(hits))[:30]
 
 
+def _spider_hit_relpath(unc, share):
+    """Ruta RELATIVA al share para `nxc smb --get-file` a partir de un hit del spider, que llega
+    como UNC '//share/dir/fichero'. nxc/impacket resuelve --get-file DENTRO del share que da
+    --share, así que pasarle la UNC completa falla con STATUS_OBJECT_PATH_NOT_FOUND (operador,
+    run real HTB Authority: '--share Development --get-file //Development/…/tox.ini' no existía).
+    Quita el prefijo del share y normaliza a separadores '\\' (los que espera SMB). Puro →
+    testeable sin red."""
+    rel = (unc or "").lstrip("/")
+    pref = share.rstrip("/") + "/"
+    if rel.startswith(pref):
+        rel = rel[len(pref):]
+    elif "/" in rel:
+        rel = rel.split("/", 1)[1]   # fallback: quita el 1er componente (el share que imprime nxc)
+    return rel.replace("/", "\\")
+
+
 # #31: ficheros de LOG de instalación/sistema de Windows donde el regex de secretos casa con la
 # PROSA del log ("password", "credential"…), no con un secreto real — falsos positivos crónicos
 # del spider de contenido (caso real HTB Active: ~15 hallazgos 'alta' por dd_vcredist*.txt y
@@ -3816,7 +3832,7 @@ def _nxc_spider(res, nxc, ip, auth_args, shown_auth, shares, pattern=None):
             _spiderhit_f = f"SMB spider '{share}': coincidencia de secreto en {h}"
             res["findings"].append(("alta", _spiderhit_f))
             _attach_cmd(res, _spiderhit_f, [
-                f"{nxc} smb {ip} {shown_auth} --share {shlex.quote(share)} --get-file {shlex.quote(h)} loot_secret.txt && cat loot_secret.txt"
+                f"{nxc} smb {ip} {shown_auth} --share {shlex.quote(share)} --get-file {shlex.quote(_spider_hit_relpath(h, share))} loot_secret.txt && cat loot_secret.txt"
                 "   # descarga el fichero donde saltó el secreto y léelo entero"])
         if fp_hits:
             _fp_sample = ", ".join(h.rsplit("/", 1)[-1] for h in fp_hits[:4])
@@ -3825,7 +3841,7 @@ def _nxc_spider(res, nxc, ip, auth_args, shown_auth, shares, pattern=None):
                        f"{'…' if len(fp_hits) > 4 else ''}); revísalos solo si lo demás no da nada")
             res["findings"].append(("media", _fp_txt))
             _attach_cmd(res, _fp_txt, [
-                f"{nxc} smb {ip} {shown_auth} --share {shlex.quote(share)} --get-file {shlex.quote(fp_hits[0])} loot_secret.txt && cat loot_secret.txt"
+                f"{nxc} smb {ip} {shown_auth} --share {shlex.quote(share)} --get-file {shlex.quote(_spider_hit_relpath(fp_hits[0], share))} loot_secret.txt && cat loot_secret.txt"
                 "   # descarga UNO para confirmar si es FP (log de instalador) o un secreto real"])
 
 
@@ -3896,7 +3912,12 @@ def fp_smb(ip, ports, services, host, deep, base=None):
             # escriben a ad_users.txt (no sirven para AS-REP roast ni spraying, ver línea ~3030).
             if base:
                 _merge_write_ad_users(base, [u for u in users if not u.endswith("$")])
-        else:
+        elif not nxc:
+            # RID cycling manual por rpcclient (queryuser/seq) SOLO como fallback cuando NO hay nxc:
+            # con nxc, palantir ya cubre la enumeración de RIDs con '--rid-brute' (lo lanza el
+            # operador desde el next-step del hallazgo de login/guest, no a mano con rpcclient) —
+            # emitir además el cycling manual era ruido redundante (operador, run real HTB Authority:
+            # nxc --rid-brute sacó todos los usuarios/RIDs, así que el 'queryuser <RID>' sobraba).
             res["next"].append("rpcclient: 'queryuser <RID>' / brute de RIDs con seq+queryuser")
         if not nxc:   # sin nxc, 'getdompwinfo' es la ÚNICA fuente de pass-pol por sesión nula
             pp = _format_pass_pol_finding(_parse_rpcclient_dompwinfo(out))
@@ -6327,18 +6348,43 @@ def _posture_band(score):
     return "critica"
 
 
+# Ventana de score (suelo, techo) según la PEOR severidad realmente presente. La banda no puede
+# ser ni más grave ni más benigna que el peor hallazgo detectado: con hallazgos 'alta' pero sin
+# ninguna 'critica', el score vive en banda 'alta' [40,59] — ni 'media/buena' (tienes altas) ni
+# 'critica' (no hay ninguna crítica). 'critica' abre la ventana hasta 59 (no 39) a propósito:
+# palantir DETECTA, no CONFIRMA explotación, así que una sola crítica no hunde el score a banda
+# 'critica' salvo que el VOLUMEN (muchas) lo empuje — conservadurismo heredado del diseño previo.
+_POSTURE_WINDOW = (("critica", 20, 59), ("alta", 40, 59), ("media", 60, 79),
+                   ("baja", 80, 99), ("info", 80, 99))
+
+
 def _posture_score(all_findings):
-    """Heurística de exposición 0-100 (100 = menos expuesto) desde los hallazgos. Pesos por
-    severidad con techo (70) + suelo crítico (≥1 crítica no puede quedar en banda 'buena'). Puro →
-    testable en --selftest. Devuelve {score, band, components, weighted}."""
+    """Heurística de exposición 0-100 (100 = menos expuesto) desde los hallazgos. Puro → testable
+    en --selftest. Devuelve {score, band, components, weighted}.
+
+    La BANDA la fija la peor severidad realmente presente (ver _POSTURE_WINDOW); el VOLUMEN
+    posiciona el score dentro de esa ventana con rendimientos decrecientes (w·(1+ln n)): el 1er
+    hallazgo de cada severidad pesa completo y cada extra añade cada vez menos. Antes era
+    `min(70, Σ w·n)` con `score = 100 - weighted`: un techo plano de 70 que 7 hallazgos 'alta'
+    (7·10) ya saturaban, así que CASI TODO target AD real quedaba clavado en exactamente 30/100 y
+    en banda 'critica' aunque no hubiera ni una crítica — el KPI no discriminaba (operator-asked,
+    visto en un run real contra HTB Authority: 34 info + 23 media + 26 alta → 30/100 fijo)."""
     counts = {}
     for sev, _ in (all_findings or []):
         counts[sev] = counts.get(sev, 0) + 1
-    weighted = min(70, sum(_POSTURE_W.get(s, 0) * n for s, n in counts.items()))
-    score = 100 - weighted
-    if counts.get("critica") and score > 59:
-        score = 59   # suelo crítico: una crítica detectada capa en banda Alta como mucho
-    return {"score": score, "band": _posture_band(score), "components": counts, "weighted": weighted}
+    pressure = 0.0
+    for s, n in counts.items():
+        if n > 0:
+            pressure += _POSTURE_W.get(s, 0) * (1.0 + math.log(n))
+    score = round(100 - pressure)
+    # Clampa a la ventana de la peor severidad presente (sin hallazgos → 100, menos expuesto).
+    for sev, lo, hi in _POSTURE_WINDOW:
+        if counts.get(sev):
+            score = max(lo, min(hi, score))
+            break
+    else:
+        score = 100
+    return {"score": score, "band": _posture_band(score), "components": counts, "weighted": round(pressure)}
 
 
 # ─────────────────── Confianza por hallazgo (ortogonal a la severidad) ───────────────────
@@ -19705,6 +19751,13 @@ def selftest():
     assert _split_spider_hits([]) == ([], [])
     # un .log que NO es de instalador conocido NO se trata como FP (mejor un falso 'alta' que perder un secreto)
     assert _split_spider_hits(["//share/app/debug.log"]) == (["//share/app/debug.log"], [])
+    # _spider_hit_relpath: el hit del spider es una UNC '//share/dir/f'; nxc --get-file necesita la
+    # ruta RELATIVA al share (--share ya da el share), o falla con STATUS_OBJECT_PATH_NOT_FOUND
+    # (operador, run real HTB Authority). Quita el prefijo del share y pasa a separadores '\'.
+    assert _spider_hit_relpath("//Development/Automation/Ansible/ADCS/tox.ini", "Development") == "Automation\\Ansible\\ADCS\\tox.ini"
+    assert _spider_hit_relpath("//Finance/creds.txt", "Finance") == "creds.txt"
+    # si el 1er componente no coincide literalmente con --share, se quita igual (nxc imprime el share en la UNC)
+    assert _spider_hit_relpath("//Finance/sub/f.txt", "OtroShare") == "sub\\f.txt"
 
     # fp_msrpc: si rpcdump.py revela MS-RPRN/MS-PAR (spooler expuesto), ahora es un hallazgo
     # 'alta' (antes quedaba enterrado en el output crudo + sugerencia genérica de grep) y el
@@ -20240,6 +20293,17 @@ def selftest():
         globals()["have"], globals()["run_capture"], globals()["nxc_bin"] = _real_have_rid, _real_rc_rid, _real_nxcbin_rid
     assert not any("Usuarios por RPC null-session" in t for _s, t in _ridres_empty["findings"])
     assert any("queryuser <RID>" in n for n in _ridres_empty["next"]), _ridres_empty["next"]
+    # Mismo enumdomusers vacío pero CON nxc disponible: el cycling manual NO debe salir — nxc
+    # --rid-brute ya cubre la enum de RIDs (operador, run real HTB Authority). nxc_bin devuelve una
+    # ruta y run_capture responde sin usuarios ni shares (el camino nxc no añade ruido extra aquí).
+    globals()["have"] = lambda name: name in ("rpcclient", "nxc")
+    globals()["nxc_bin"] = lambda: "/usr/bin/nxc"
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, "srvinfo ok, pero enumdomusers sin usuarios\n")
+    try:
+        _ridres_nxc = fp_smb("10.0.0.1", [{"port": 445}], [{"port": 445, "name": "smb", "scripts": {}}], {}, False)
+    finally:
+        globals()["have"], globals()["run_capture"], globals()["nxc_bin"] = _real_have_rid, _real_rc_rid, _real_nxcbin_rid
+    assert not any("queryuser <RID>" in n for n in _ridres_nxc["next"]), _ridres_nxc["next"]
 
     # _detect_samba_version / _downgrade_old_samba_exploits (operador, mismo run: 62 exploits de
     # exploit-db "critica" contra un Debian con Samba 4.13.13 real, casi todos de Samba 1.x/2.x/3.x
@@ -26065,7 +26129,21 @@ def selftest():
     assert _ps["score"] == 59 and _ps["band"] == "alta"          # suelo crítico activo
     assert _posture_score([("info", "a")])["score"] == 99
     _many = _posture_score([("critica", str(i)) for i in range(10)])
-    assert _many["weighted"] == 70 and _many["score"] == 30 and _many["band"] == "critica"   # techo 70
+    # 10 críticas: presión 25·(1+ln10)=~83, raw ~17 → clampado al suelo de la ventana 'critica' (20).
+    assert _many["weighted"] == 83 and _many["score"] == 20 and _many["band"] == "critica"
+    # Regresión del bug "clavado en 30": un target AD real (muchas 'alta'/'media', 0 críticas) NO
+    # debe saturar ni caer en banda 'critica'. Caso HTB Authority: 26 alta + 23 media + 34 info →
+    # banda 'alta' (hay altas, no críticas), score discriminativo, nunca el viejo 30/100 fijo.
+    _authority = _posture_score([("alta", str(i)) for i in range(26)]
+                                + [("media", str(i)) for i in range(23)]
+                                + [("info", str(i)) for i in range(34)])
+    assert _authority["band"] == "alta" and 40 <= _authority["score"] <= 59, _authority
+    # discrimina por volumen dentro de la banda: menos altas → score más alto (menos expuesto).
+    _few = _posture_score([("alta", "a"), ("alta", "b"), ("alta", "c")])
+    assert _few["band"] == "alta" and _few["score"] > _authority["score"], (_few, _authority)
+    # banda = peor severidad presente: solo 'media' (aunque muchas) nunca llega a banda 'alta'.
+    _med = _posture_score([("media", str(i)) for i in range(40)])
+    assert _med["band"] == "media" and 60 <= _med["score"] <= 79, _med
 
     # _confidence_for: confianza ORTOGONAL a la severidad (confirmado/inferido/heurístico).
     # confirmado — evidencia de primera mano:

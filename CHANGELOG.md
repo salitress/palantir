@@ -6,6 +6,30 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.21.4] - 2026-12-08
+
+### Fixed
+
+- **Exposure score was pinned at 30/100 ("critica") on virtually every real AD target.** The
+  heuristic used `min(70, Σ weight·count)` with `score = 100 - weighted`: a flat ceiling of 70
+  that just 7 `alta` findings (7·10) already saturated, so any substantial scan collapsed to
+  exactly 30/100 — and into the "critica" *band* even with zero actually-critical findings. The
+  score now uses diminishing returns per severity (`w·(1+ln n)`: the first finding of a tier
+  weighs full, each extra one adds progressively less) and the band is set by the worst severity
+  actually present (findings place the score *within* that band's window). A target with high but
+  no critical findings now lands in the "alta" band and the number discriminates by volume
+  (seen on HTB Authority: 34 info + 23 media + 26 alta → 40/100 "alta", not 30/100 "critica").
+- **Redundant manual RID-cycling next-step when NetExec is available.** `fp_smb` emitted
+  `rpcclient: 'queryuser <RID>' / brute de RIDs con seq+queryuser` whenever null-session
+  `enumdomusers` returned nothing — but when `nxc` is present, palantir already drives RID
+  enumeration via `--rid-brute` (the command surfaced on the guest/empty-login finding). The
+  manual rpcclient cycling is now emitted only as a fallback when `nxc` is unavailable.
+- **`nxc --get-file` suggestion used the full UNC path instead of a share-relative one.** The SMB
+  content-spider findings built `nxc ... --share <share> --get-file //<share>/dir/file …`, but
+  nxc/impacket resolve `--get-file` *inside* the share given by `--share`, so the full UNC path
+  fails with `STATUS_OBJECT_PATH_NOT_FOUND` (seen on HTB Authority). The path is now stripped to
+  share-relative and normalised to `\` separators.
+
 ## [2.21.3] - 2026-12-08
 
 ### Fixed
