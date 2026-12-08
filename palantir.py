@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.14.0"
+__version__ = "2.14.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -16151,6 +16151,11 @@ details.attempts{background:var(--panel2);margin:10px 0;border-radius:9px;box-sh
 details.attempts summary{padding:9px 14px;font-weight:500;font-size:12.5px;color:var(--muted)}
 details.attempts summary::before{color:var(--muted)}
 details.attempts .body{padding:2px 14px 10px}
+details.out{background:none;margin:8px 0 0;border:1px solid var(--border);border-radius:8px;box-shadow:none}
+details.out>summary{padding:8px 12px;font-family:var(--mono);font-weight:400;font-size:12px;color:var(--muted)}
+details.out>summary::before{color:var(--muted)}
+details.out[open]>summary{border-bottom:1px solid var(--border)}
+details.out>pre{margin:0;border:none;border-radius:0 0 8px 8px;max-height:560px}
 /* ---------- commands / tips / raw ---------- */
 .cmd{font-family:var(--mono);color:var(--fg);font-size:12.5px;line-height:1.55;margin:9px 0 0;
 background:var(--bg2);border:1px solid var(--border);border-radius:8px;
@@ -16319,6 +16324,9 @@ def _html_findings_block(findings, group=False):
     return '<div class="findings">' + "".join(rows) + "</div>"
 
 
+_STEP_OUT_FOLD_LINES = 12   # #24: salida de más de N líneas se pliega bajo <details> (no se borra)
+
+
 def _html_steps_raw(steps):
     out = []
     for st in steps:
@@ -16326,8 +16334,23 @@ def _html_steps_raw(steps):
         out.append(f'<div class="cmd">{mark} $ {_h(st["cmd"])}{_copy_btn(st["cmd"])}</div>')
         if st.get("note"):                            # modo educativo: el porqué de cada comando
             out.append(f'<div class="why">↳ por qué: {_h(st["note"])}</div>')
-        if st["output"]:
-            out.append(f"<pre>{_h(st['output'])}</pre>")
+        output = st["output"]
+        if output:
+            lines = output.split("\n")
+            if len(lines) > _STEP_OUT_FOLD_LINES:
+                # #24: los volcados largos (listados de usuarios/shares de la enum CON credencial,
+                # dumps de LDAP/SMB, etc.) plegaban el informe en una pared de texto — la enum
+                # aportada no se colapsa como bloque (kind=provided), así que cada paso quedaba
+                # entero en pantalla (caja real: reuse-ldap 74 pasos/51 KB + reuse-smb 29/40 KB).
+                # La SEÑAL ya está destilada en los hallazgos de arriba; esto es la evidencia cruda,
+                # a un clic. No se borra NADA: la salida completa sigue aquí (y entera en
+                # findings.json), solo deja de ocupar pantalla por defecto.
+                preview = next((ln for ln in lines if ln.strip()), lines[0])
+                out.append(
+                    f'<details class="out"><summary>salida: {len(lines)} líneas · '
+                    f'{_h(preview.strip()[:84])}…</summary><pre>{_h(output)}</pre></details>')
+            else:
+                out.append(f"<pre>{_h(output)}</pre>")
     return "".join(out)
 
 
@@ -23253,6 +23276,20 @@ def selftest():
         collapsible=True)
     assert "attempts" in _html_steps([{"cmd": "a", "ok": False, "output": "", "note": ""}], collapsible=True)
     assert "attempts" not in _html_steps([{"cmd": "a", "ok": False, "output": "", "note": ""}], collapsible=False)
+    # #24: la salida LARGA (>_STEP_OUT_FOLD_LINES líneas) se pliega bajo <details class="out">; la
+    # corta se ve inline. No destructivo: la salida completa sigue DENTRO del <details>, y el
+    # comando queda SIEMPRE visible (fuera del fold). Arregla la pared de texto de la enum con
+    # credencial (kind=provided, que no colapsa como bloque): reuse-ldap/reuse-smb volcaban 74/29
+    # pasos enteros en pantalla.
+    _s24_long = "\n".join(f"line{i}" for i in range(_STEP_OUT_FOLD_LINES + 5))   # 17 líneas
+    _s24_h = _html_steps_raw([{"cmd": "nxc ldap DC --users", "ok": True, "output": _s24_long, "note": ""}])
+    assert 'details class="out"' in _s24_h, _s24_h
+    assert f"salida: {_STEP_OUT_FOLD_LINES + 5} líneas" in _s24_h                 # resumen con nº de líneas
+    assert "line0" in _s24_h and f"line{_STEP_OUT_FOLD_LINES + 4}" in _s24_h      # completa, nada se pierde
+    assert "nxc ldap DC --users" in _s24_h                                        # el comando sigue visible
+    _s24_short = "\n".join(f"l{i}" for i in range(_STEP_OUT_FOLD_LINES))          # 12 = en el límite, NO pliega
+    _s24_hs = _html_steps_raw([{"cmd": "id", "ok": True, "output": _s24_short, "note": ""}])
+    assert 'details class="out"' not in _s24_hs and "<pre>" in _s24_hs
 
     # _fill_domain_placeholder: solo toca 'next' (los next-steps con el placeholder literal
     # "DOMINIO" — ver fp_kerberos/fp_msrpc), nunca 'steps' (lo que de verdad se ejecutó) ni nada

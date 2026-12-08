@@ -6,6 +6,20 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.14.1] - 2026-12-08
+
+### Fixed
+
+- **Credentialed enumeration no longer renders as a wall of raw output.** The
+  "credentials provided" footprints (the authenticated LDAP/SMB re-sweep) are
+  shown in full by design, but on a real DC that meant ~90 KB of verbatim
+  `nxc` dumps (74 LDAP + 29 SMB steps) stacked inline. Any single step whose
+  output runs past ~12 lines is now folded under a one-line
+  `salida: N líneas · <preview>` expander — the distilled findings stay above
+  it, the raw evidence is one click away, and nothing is removed (the full
+  output stays in the report and in `findings.json`). On the example DC this
+  hides ~75 KB / ~9,600 px of default scrolling. (#24 / P1)
+
 ## [2.14.0] - 2026-12-08
 
 Redesigned HTML report and a batch of correctness fixes to the actionable
