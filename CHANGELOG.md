@@ -6,6 +6,25 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.19.2] - 2026-12-08
+
+### Fixed
+
+- **AD CS ESC1 exploitation command was missing `-upn` (the flag that makes it
+  an escalation).** When `certipy find` flagged a vulnerable template, the
+  live-parsed `certipy req` command palantir emitted (with the real CA/template
+  names) requested the certificate *as the authenticating user* — it omitted
+  `-upn administrator@<domain>`, so `certipy auth` would just return the
+  operator's own hash instead of Administrator's. The static ESC reference
+  catalog already carried `-upn administrator`, so the two disagreed. The req/
+  auth pair is now built by a new pure helper `_certipy_req_auth_cmds` that is
+  ESC-aware: for **ESC1** and **ESC6** (impersonation via a SAN) it emits
+  `-upn administrator@<domain>`, names the output `administrator.pfx`, and notes
+  that patched DCs (StrongCertificateBindingEnforcement / CVE-2022-26931) also
+  need `-sid`; for the other ESC types (ESC2/ESC9/ESC16, where impersonation
+  works differently) it requests the certificate as-is. Covered by a new unit
+  test plus a strengthened end-to-end ESC1 assertion.
+
 ## [2.19.1] - 2026-12-08
 
 ### Fixed
