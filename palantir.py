@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.17.0"
+__version__ = "2.18.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -10333,6 +10333,20 @@ _DANGEROUS_CAPS = ("cap_setuid", "cap_setgid", "cap_dac_override", "cap_dac_read
                     "cap_chown", "cap_fowner")
 
 
+# Grupos Unix que equivalen a root (o casi) y cómo escalar. Compartido por el enum post-auth por
+# SSH (_ssh_post_enum) y el destilado offline de linPEAS (_linpeas_findings): grupo → (sev, cómo).
+_LINUX_GROUP_PRIV = (
+    ("docker", "critica", "docker run -v /:/mnt --rm -it alpine chroot /mnt sh"),
+    ("lxd", "critica", "lxc init ubuntu:18.04 pwn -c security.privileged=true && "
+                       "lxc config device add pwn hostfs disk source=/ path=/mnt/root recursive=true && "
+                       "lxc start pwn && lxc exec pwn /bin/sh"),
+    ("lxc", "critica", "lxc init ubuntu:18.04 pwn -c security.privileged=true && "
+                       "lxc config device add pwn hostfs disk source=/ path=/mnt/root recursive=true && "
+                       "lxc start pwn && lxc exec pwn /bin/sh"),
+    ("disk", "alta", "debugfs /dev/sda1   # o mount/dd del dispositivo — acceso crudo al disco"),
+)
+
+
 def _parse_caps(out):
     """'getcap -r /' → [(ruta, caps)] para cada línea con una capability de la lista negra
     anterior en modo +ep (efectivo/permitido) — el resto (p. ej. cap_net_bind_service, para
@@ -10491,16 +10505,7 @@ def _ssh_post_enum(res, ip, port, user, password):
         return
 
     groups_txt = secs.get("groups", "")
-    for grp, sev, hint in (
-        ("docker", "critica", "docker run -v /:/mnt --rm -it alpine chroot /mnt sh"),
-        ("lxd", "critica", "lxc init ubuntu:18.04 pwn -c security.privileged=true && "
-                            "lxc config device add pwn hostfs disk source=/ path=/mnt/root recursive=true && "
-                            "lxc start pwn && lxc exec pwn /bin/sh"),
-        ("lxc", "critica", "lxc init ubuntu:18.04 pwn -c security.privileged=true && "
-                            "lxc config device add pwn hostfs disk source=/ path=/mnt/root recursive=true && "
-                            "lxc start pwn && lxc exec pwn /bin/sh"),
-        ("disk", "alta", "debugfs /dev/sda1   # o mount/dd del dispositivo — acceso crudo al disco"),
-    ):
+    for grp, sev, hint in _LINUX_GROUP_PRIV:
         if re.search(rf"\b{grp}\b", groups_txt):
             res["findings"].append((sev, f"SSH ({user}): en el grupo «{grp}» — equivalente a root en este host"))
             res["next"].append(f"{hint}   # grupo «{grp}» confirmado por 'groups' arriba")
@@ -12288,6 +12293,92 @@ def _winpeas_findings(out):
         res["findings"].append(("info", "enum de privesc Windows: sin vectores de formato estable reconocidos "
             "(privilegios de token / AlwaysInstallElevated / rutas sin comillas) — revisa el volcado a mano "
             "para servicios modificables, credenciales guardadas (cmdkey/Autologon/unattend) y DLL hijacking"))
+    return res
+
+
+# ───────────────────────── Privesc Linux offline (--linpeas) ─────────────────────────
+# Hermano Linux de --winpeas: distila un volcado de linPEAS (o pegas de 'sudo -l', 'id', 'getcap
+# -r /', el 'ls -l' de SUID) en los vectores de privesc con GTFOBins/comando concreto. Reutiliza
+# los MISMOS parsers que el enum post-auth por SSH (_parse_sudo_l/_parse_caps/_suid_interesting) y
+# el mapeo de grupos _LINUX_GROUP_PRIV — señales de formato ESTABLE, no las cabeceras coloreadas
+# de linPEAS. palantir solo DETECTA y apunta la técnica, nunca ejecuta nada.
+def _linpeas_suid_paths(out):
+    """Rutas de binarios SUID de un volcado estilo 'ls -l': el bit 's'/'S' en la posición de
+    ejecución del dueño ('-rws------', '-rwsr-xr-x'…). Se apoya en ese bit (formato estable de
+    'ls -l'), no en las cabeceras de linPEAS. Puro → testeable sin red."""
+    paths = []
+    for line in (out or "").splitlines():
+        s = line.strip()
+        if re.match(r"^-[rwx-]{2}[sS]", s):                  # fichero regular con SUID (owner-exec = s/S)
+            m = re.search(r"(/\S+)\s*$", s)                  # la ruta absoluta al final de la línea
+            if m:
+                paths.append(m.group(1))
+    return paths
+
+
+def _linpeas_findings(out):
+    """Distila un volcado de privesc Linux (linPEAS / pegas de 'sudo -l', 'id', 'getcap', 'ls -l'
+    de SUID) en un resultado _fp con hallazgos + GTFOBins/comando concreto. Reutiliza los parsers
+    del enum por SSH sobre señales de formato ESTABLE. Puro → testeable sin red."""
+    text = _ANSI_RE.sub("", out or "")
+    res = _fp("linpeas", "Privesc Linux (linPEAS / enum offline)", [])
+    # 1) sudo -l
+    all_nopasswd, all_pw, sudo_bins = _parse_sudo_l(text)
+    if all_nopasswd:
+        txt = "privesc Linux: sudo SIN contraseña para TODO (NOPASSWD: ALL) → root directo"
+        res["findings"].append(("critica", txt))
+        _c = "sudo /bin/sh   # NOPASSWD: ALL confirmado por 'sudo -l'"
+        res["next"].append(_c); _attach_cmd(res, txt, [_c])
+    elif all_pw:
+        txt = "privesc Linux: sudo para TODO (pide contraseña) → prueba la contraseña del propio usuario"
+        res["findings"].append(("alta", txt))
+        _c = "sudo -i   # pide contraseña; prueba la del usuario actual"
+        res["next"].append(_c); _attach_cmd(res, txt, [_c])
+    elif sudo_bins:
+        shown = ", ".join(sudo_bins[:8]) + (" …" if len(sudo_bins) > 8 else "")
+        txt = f"privesc Linux: sudo NOPASSWD en binario(s) concreto(s) — {shown}"
+        res["findings"].append(("alta", txt))
+        _cmds = []
+        for b in sudo_bins[:8]:
+            _c = (f"{_GTFOBINS_SUDO_HINT[b]}   # NOPASSWD confirmado por 'sudo -l'" if b in _GTFOBINS_SUDO_HINT
+                  else f"https://gtfobins.github.io/gtfobins/{b}/#sudo   # NOPASSWD confirmado por 'sudo -l'")
+            res["next"].append(_c); _cmds.append(_c)
+        _attach_cmd(res, txt, _cmds[:3])
+    # 2) grupos peligrosos (línea de 'id'/'groups')
+    gline = " ".join(l for l in text.splitlines()
+                     if re.search(r"\b(uid|gid|groups)=", l) or l.strip().lower().startswith(("groups", "grupos")))
+    for grp, sev, hint in _LINUX_GROUP_PRIV:
+        if re.search(rf"\b{grp}\b", gline):
+            txt = f"privesc Linux: en el grupo «{grp}» — equivalente a root en este host"
+            res["findings"].append((sev, txt))
+            _c = f"{hint}   # grupo «{grp}» en tu 'id'"
+            res["next"].append(_c); _attach_cmd(res, txt, [_c])
+    # 3) capabilities peligrosas
+    caps = _parse_caps(text)
+    if caps:
+        shown = ", ".join(f"{Path(p).name} ({c})" for p, c in caps[:8])
+        txt = f"privesc Linux: capability(ies) peligrosa(s) — {shown}"
+        res["findings"].append(("alta", txt))
+        _cmds = []
+        for p, _c0 in caps[:8]:
+            _cc = f"https://gtfobins.github.io/gtfobins/{Path(p).name}/#capabilities   # capability confirmada: {p}"
+            res["next"].append(_cc); _cmds.append(_cc)
+        _attach_cmd(res, txt, _cmds[:3])
+    # 4) SUID fuera de fábrica → GTFOBins
+    suid = _suid_interesting("\n".join(_linpeas_suid_paths(text)))
+    if suid:
+        shown = ", ".join(Path(p).name for p in suid[:8]) + (" …" if len(suid) > 8 else "")
+        txt = f"privesc Linux: binario(s) SUID fuera de los de fábrica — {shown}"
+        res["findings"].append(("alta", txt))
+        _cmds = []
+        for p in suid[:8]:
+            _cc = f"https://gtfobins.github.io/gtfobins/{Path(p).name}/#suid   # SUID confirmado: {p}"
+            res["next"].append(_cc); _cmds.append(_cc)
+        _attach_cmd(res, txt, _cmds[:3])
+    if not res["findings"]:
+        res["findings"].append(("info", "enum de privesc Linux: sin vectores de formato estable reconocidos "
+            "(sudo -l / grupos / capabilities / SUID) — revisa el volcado a mano para cron escribible, ficheros "
+            "con credenciales, kernel vulnerable (linux-exploit-suggester) y tareas de root (pspy)."))
     return res
 
 
@@ -25266,6 +25357,24 @@ def selftest():
     _wp_empty = _winpeas_findings("texto sin nada reconocible\nSeShutdownPrivilege  Shut down  Disabled\n")
     assert len(_wp_empty["findings"]) == 1 and _wp_empty["findings"][0][0] == "info"   # sin vectores de formato estable → un único info
 
+    # ── Privesc Linux offline (--linpeas): reutiliza los parsers del enum por SSH sobre señales de
+    # formato ESTABLE (sudo -l, 'id', getcap, 'ls -l' de SUID), no las cabeceras coloreadas de linPEAS.
+    assert _linpeas_suid_paths("-rwsr-xr-x 1 root root 16000 Jan 1 2020 /usr/bin/find\n"
+                               "-rw-r--r-- 1 root root 10 Jan 1 2020 /etc/passwd\n") == ["/usr/bin/find"]   # solo el del bit SUID
+    _lp = _linpeas_findings("User may run the following commands:\n"
+                            "    (root) NOPASSWD: /usr/bin/find\n"
+                            "uid=1000(bob) gid=1000(bob) groups=1000(bob),998(docker)\n"
+                            "/usr/bin/python3.11 = cap_setuid+ep\n"
+                            "-rwsr-xr-x 1 root root 16000 Jan 1 2020 /usr/bin/find\n")
+    _lp_next = " ".join(_lp["next"])
+    assert any(s == "alta" and "sudo NOPASSWD" in t and "find" in t for s, t in _lp["findings"]) and "sudo find . -exec /bin/sh -p" in _lp_next
+    assert any(s == "critica" and "docker" in t for s, t in _lp["findings"]) and "docker run -v /:/mnt" in _lp_next
+    assert any(s == "alta" and "capability" in t and "python3.11" in t for s, t in _lp["findings"])
+    assert any(s == "alta" and "SUID" in t and "find" in t for s, t in _lp["findings"])
+    assert any(s == "critica" and "NOPASSWD: ALL" in t for s, t in _linpeas_findings("    (ALL : ALL) NOPASSWD: ALL\n")["findings"])
+    _lp_none = _linpeas_findings("solo texto de linpeas sin nada reconocible\n")
+    assert len(_lp_none["findings"]) == 1 and _lp_none["findings"][0][0] == "info"   # sin vectores → un único info
+
     # enum_cve
     _cve_out = ("enum_cve 1.1 445 H CVE-2021-34527 - PrintNightmare - Vulnerable\n"
                 "enum_cve 1.1 445 H CVE-2022-26925 - PetitPotam-like - Vulnerable\n")
@@ -27781,6 +27890,11 @@ def main():
                          "explotación concreto (SeImpersonate→PrintSpoofer/GodPotato, "
                          "AlwaysInstallElevated→MSI, rutas de servicio sin comillas…) y sale. No "
                          "escanea nada: se apoya en formatos ESTABLES, no en el coloreado de winPEAS.")
+    g_informe.add_argument("--linpeas", metavar="FICHERO",
+                    help="Hermano Linux de --winpeas: distila un volcado de linPEAS (o pegas de "
+                         "'sudo -l', 'id', 'getcap -r /', el 'ls -l' de SUID) en los vectores de "
+                         "privesc Linux con GTFOBins/comando concreto (sudo NOPASSWD, grupos "
+                         "docker/lxd/disk, capabilities, SUID fuera de fábrica…) y sale. No escanea nada.")
     rc_args = _load_rc_args()
     args = ap.parse_args(rc_args + sys.argv[1:])   # ~/.palantirrc primero → la CLI gana
 
@@ -27792,6 +27906,9 @@ def main():
 
     if args.winpeas:
         return _run_privesc_distill(args.winpeas, _winpeas_findings, "winPEAS (privesc Windows)")
+
+    if args.linpeas:
+        return _run_privesc_distill(args.linpeas, _linpeas_findings, "linPEAS (privesc Linux)")
 
     if args.default_creds and args.no_creds:
         ap.error("--default-creds y --no-creds son incompatibles: --default-creds pide ejecutar "

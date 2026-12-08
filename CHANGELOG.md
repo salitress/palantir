@@ -6,6 +6,29 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.18.0] - 2026-12-08
+
+### Added
+
+- **`--linpeas <file>`: offline Linux privilege-escalation distiller** (the
+  Linux sibling of `--winpeas`). Point it at a saved linPEAS dump — or a raw
+  paste of `sudo -l`, `id`, `getcap -r /`, or an `ls -l` SUID listing — and it
+  distils the privesc vectors with the exact GTFOBins/command, then exits (it
+  scans nothing). It reuses the SAME parsers as palantir's SSH post-auth enum
+  (`_parse_sudo_l`, `_parse_caps`, `_suid_interesting`) and the shared
+  group→escalation map, keying off STABLE formats (the sudoers line, the `id`
+  output, the getcap line, the `ls -l` SUID bit) rather than linPEAS's
+  version-variable coloring. Covers sudo NOPASSWD (ALL → root; specific
+  binaries → GTFOBins), root-equivalent groups (docker/lxd/lxc/disk), dangerous
+  file capabilities, and non-factory SUID binaries. Detect-and-point only —
+  palantir never runs anything, consistent with its read-only design.
+
+### Changed
+
+- Factored the root-equivalent group → escalation mapping shared by the SSH
+  post-auth enum and the new linPEAS distiller into a single `_LINUX_GROUP_PRIV`
+  constant (no behavior change to the SSH enum path).
+
 ## [2.17.0] - 2026-12-08
 
 ### Added
