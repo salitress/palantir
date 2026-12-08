@@ -6,6 +6,29 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.19.0] - 2026-12-08
+
+### Added
+
+- **WDS/MDT/SCCM deployment-share detection in the SMB footprint.** When share
+  enumeration finds a readable deployment share (`REMINST`, `DeploymentShare$`,
+  `MDTBuildLab$`, `MDTProduction$`, `SCCMContentLib$`, …), palantir now flags it
+  "alta" and emits the credential-extraction playbook — download the share and
+  grep `Bootstrap.ini` / `CustomSettings.ini` / `unattend.xml` (and `.wim`
+  images) for `UserID` / `UserPassword` / domain-join credentials, which are
+  routinely stored in cleartext or Base64. A deployment share almost always
+  holds a domain-join account — a classic Active Directory foothold that the
+  share listing alone never spelled out.
+
+### Changed
+
+- **PostgreSQL next-steps now carry the exact superuser → RCE command**
+  (`COPY … FROM PROGRAM 'id'`), in both the generic footprint and the
+  confirmed-default-credential path, and note that NetExec has **no** postgres
+  protocol, so `psql` is the tool (palantir already tested postgres default
+  creds via `psql`, confirming with `SELECT 1`). The RCE step is now
+  copy-pasteable instead of a prose hint.
+
 ## [2.18.0] - 2026-12-08
 
 ### Added
