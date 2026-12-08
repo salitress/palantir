@@ -6,6 +6,29 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.16.0] - 2026-12-08
+
+### Changed
+
+- **The ACL/DACL abuse appendix is now a complete step-by-step playbook, not a
+  one-line-per-edge table.** Every right that BloodHound / `nxc -M daclread`
+  can flag on a high-value object now has its own block with the full command
+  chain — abuse → use → cleanup — and a copy button on each concrete command
+  (the inline `# comment` explaining the step is shown but kept out of the
+  copied text). Fifteen techniques are covered end to end: GenericAll /
+  GenericWrite / Self on a group, WriteDacl, WriteOwner, Owns,
+  ForceChangePassword, targeted Kerberoast (plant SPN → `GetUserSPNs` →
+  `hashcat -m 13100` → clear SPN), targeted AS-REP roast (`DONT_REQ_PREAUTH` →
+  `GetNPUsers` → `hashcat -m 18200` → restore), Shadow Credentials
+  (`certipy shadow auto` → PtH), RBCD (`addcomputer` → `rbcd` → `getST
+  -impersonate` → `psexec -k`), GPO abuse (`pygpoabuse`), DCSync, domain-object
+  control → self-granted DCSync, ReadGMSAPassword, ReadLAPSPassword, and
+  AllExtendedRights. Each noisy step (e.g. a password reset) now says so and
+  points to the stealthy alternative, and every edge that leaves an artifact
+  (group membership, planted SPN, disabled pre-auth) carries an explicit
+  rollback step. The appendix stays gated: it only renders when the run
+  actually touched AD/LDAP, in both the HTML and Markdown reports.
+
 ## [2.15.1] - 2026-12-08
 
 ### Fixed
