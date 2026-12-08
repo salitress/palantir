@@ -6,6 +6,29 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.20.0] - 2026-12-08
+
+### Added
+
+- **Tailored AD CS abuse chains for ESC3 and ESC4.** The LDAP-credential
+  footprint already emitted per-ESC commands for ESC1, ESC7, ESC11 and ESC13,
+  but ESC3 and ESC4 fell through to the generic `certipy req`, which does not
+  actually exploit them. palantir now emits:
+  - **ESC3 (Enrollment Agent):** the full two-step chain — request the
+    enrollment-agent certificate from the ESC3 template, then use that `.pfx`
+    with `-on-behalf-of 'NETBIOS\administrator'` against a template that accepts
+    an agent (e.g. `User`) to obtain `administrator.pfx`. The NetBIOS domain is
+    approximated from the first DNS label (with a note to adjust it) and
+    enrollment rights on *both* templates are called out.
+  - **ESC4 (writable template ACL):** the `certipy template
+    -write-default-configuration` rewrite that turns the template into ESC1,
+    followed by the explicit `-upn administrator@<domain>` request — clearly
+    marked as an **active/write** step that modifies the object in AD (never
+    auto-run), with a reminder to back up the config first (the backup flag name
+    varies by Certipy version — `certipy template -h`) and restore it afterwards.
+  Both are manual `next` suggestions, consistent with the existing ESC7/11/13
+  handling; nothing is executed. Covered by an extended multi-ESC selftest.
+
 ## [2.19.2] - 2026-12-08
 
 ### Fixed
