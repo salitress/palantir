@@ -6,6 +6,27 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.17.0] - 2026-12-08
+
+### Added
+
+- **`--winpeas <file>`: offline Windows privilege-escalation distiller.** Point
+  it at a saved winPEAS dump — or a raw paste of `whoami /priv`,
+  `reg query ...\Installer`, or `sc qc` — and it distils the exploitable
+  vectors with the exact next command, then exits (it scans nothing). It
+  deliberately keys off STABLE Windows formats (the `whoami /priv` table, the
+  `AlwaysInstallElevated` registry value, the service image path) and never
+  winPEAS's version-variable coloring/prose, so it stays low-false-positive —
+  the same anti-noise principle as the rest of the tool. Covers dangerous
+  *enabled* token privileges (`SeImpersonate`/`SeAssignPrimaryToken` →
+  PrintSpoofer/GodPotato/JuicyPotatoNG, `SeDebug` → lsass dump, `SeBackup` →
+  SAM/SYSTEM or NTDS, `SeRestore`/`SeTakeOwnership` → binary hijack,
+  `SeLoadDriver`, `SeManageVolume`, `SeTcb`/`SeCreateToken`),
+  `AlwaysInstallElevated` set in both HKLM and HKCU (→ MSI as SYSTEM), and
+  unquoted service paths with spaces (with the exact interception points to
+  plant a binary). palantir only detects and points to the technique — it never
+  runs or uploads anything, consistent with its read-only design.
+
 ## [2.16.0] - 2026-12-08
 
 ### Changed
