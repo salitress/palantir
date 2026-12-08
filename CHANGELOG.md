@@ -6,6 +6,23 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.15.1] - 2026-12-08
+
+### Fixed
+
+- **SMB content-spider no longer floods the report with installer-log false
+  positives.** The default secret regex (`passw|pwd|secret|cred|…`) matches the
+  *prose* inside Windows installer/system logs, so a box could emit a dozen
+  separate "alta" findings for files like `ASPNETSetup_*.log` and
+  `dd_vcredist*.txt` in a user's `AppData\Local\Temp` (real case: HTB Active,
+  which inflated the "altas" count and buried real signal). Spider hits on
+  known installer/system-log artifacts (vcredist, ASPNETSetup,
+  CBS/DISM/WindowsUpdate.log, `Temp\MSI*.log`, …) are now collapsed into a
+  single downgraded "media" finding that lists them, instead of one "alta"
+  each. Nothing is dropped — the files are named and the raw spider output
+  stays in the step — and a genuine secret file (`web.config`, `unattend.xml`,
+  `.kdbx`, …) still surfaces as its own "alta". (#31)
+
 ## [2.15.0] - 2026-12-08
 
 ### Added

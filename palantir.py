@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.15.0"
+__version__ = "2.15.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -3749,6 +3749,27 @@ def _parse_spider_hits(out):
     return list(dict.fromkeys(hits))[:30]
 
 
+# #31: ficheros de LOG de instalación/sistema de Windows donde el regex de secretos casa con la
+# PROSA del log ("password", "credential"…), no con un secreto real — falsos positivos crónicos
+# del spider de contenido (caso real HTB Active: ~15 hallazgos 'alta' por dd_vcredist*.txt y
+# ASPNETSetup_*.log en el AppData del Administrator, que inflaban el recuento de altas y enterraban
+# la señal). Deliberadamente ACOTADO a artefactos de instalador/SO conocidos: un fichero de
+# secretos real (web.config, unattend.xml, *.kdbx, id_rsa…) NO casa y sigue saliendo como 'alta'.
+_SPIDER_FP_PATH_RE = re.compile(
+    r"dd_vcredist|dd_depcheck|dd_dotnet|vcredist|vc_redist|aspnetsetup|"
+    r"CBS\.log|DISM\.log|setupact\.log|setupapi|WindowsUpdate\.log|ngen\.log|gacutil|"
+    r"/Temp/MSI[0-9A-Fa-f]{3,}\.(?:txt|log)", re.I)
+
+
+def _split_spider_hits(hits):
+    """Separa los hits del spider en (señal, probables_FP): los FP son logs de instalación/SO
+    (_SPIDER_FP_PATH_RE) donde el regex de secretos casa con la prosa, no con un secreto real.
+    Puro → testeable sin red. (#31)"""
+    sig = [h for h in hits if not _SPIDER_FP_PATH_RE.search(h)]
+    fp = [h for h in hits if _SPIDER_FP_PATH_RE.search(h)]
+    return sig, fp
+
+
 def _nxc_spider(res, nxc, ip, auth_args, shown_auth, shares, pattern=None):
     """Spidering de CONTENIDO (nxc smb --spider SHARE --content) de shares legibles con la
     identidad ya autenticada que se pase en `auth_args` (anónima o credencial aportada) —
@@ -3771,12 +3792,26 @@ def _nxc_spider(res, nxc, ip, auth_args, shown_auth, shares, pattern=None):
         _step(res, f"{nxc} smb {ip} {shown_auth} --spider {shlex.quote(share)} --content {search_shown}",
               bool(hits), out,
               note=f"spidering de CONTENIDO del share '{share}': busca secretos DENTRO de los ficheros (no solo por nombre)")
-        for h in hits:
+        # #31: los hits en logs de instalación/SO (dd_vcredist*/ASPNETSetup*/CBS.log…) son FP
+        # crónicos (el regex casa con la prosa del log). La señal real sale como 'alta' una a una;
+        # los FP se COLAPSAN en un único 'media' (no se borran: se listan y la salida cruda sigue
+        # en el paso) para no inflar el recuento ni enterrar lo que importa.
+        sig_hits, fp_hits = _split_spider_hits(hits)
+        for h in sig_hits:
             _spiderhit_f = f"SMB spider '{share}': coincidencia de secreto en {h}"
             res["findings"].append(("alta", _spiderhit_f))
             _attach_cmd(res, _spiderhit_f, [
                 f"{nxc} smb {ip} {shown_auth} --share {shlex.quote(share)} --get-file {shlex.quote(h)} loot_secret.txt && cat loot_secret.txt"
                 "   # descarga el fichero donde saltó el secreto y léelo entero"])
+        if fp_hits:
+            _fp_sample = ", ".join(h.rsplit("/", 1)[-1] for h in fp_hits[:4])
+            _fp_txt = (f"SMB spider '{share}': {len(fp_hits)} fichero(s) de log de instalación/SO con "
+                       f"coincidencia del regex de secretos — probables FALSOS POSITIVOS ({_fp_sample}"
+                       f"{'…' if len(fp_hits) > 4 else ''}); revísalos solo si lo demás no da nada")
+            res["findings"].append(("media", _fp_txt))
+            _attach_cmd(res, _fp_txt, [
+                f"{nxc} smb {ip} {shown_auth} --share {shlex.quote(share)} --get-file {shlex.quote(fp_hits[0])} loot_secret.txt && cat loot_secret.txt"
+                "   # descarga UNO para confirmar si es FP (log de instalador) o un secreto real"])
 
 
 def _is_samba(ports):
@@ -18889,6 +18924,16 @@ def selftest():
                    "SMB 10.0.0.1 445 DC [*] Done spidering (Completed in 1s)")
     assert _parse_spider_hits(_spider_out) == ["//Finance/budget.xlsx", "//Finance/creds.txt"]
     assert _parse_spider_hits("[*] Started spidering\nSMB 10.0.0.1 445 DC [+] DC\\user:") == []  # banner/estado no cuela
+    # #31: separa señal real de FP crónicos (logs de instalador/SO donde el regex casa con la prosa).
+    _sp_sig, _sp_fp = _split_spider_hits([
+        "//Users/Administrator/AppData/Local/Temp/ASPNETSetup_00000.log",
+        "//Users/Administrator/AppData/Local/dd_vcredistMSI471F.txt",
+        "//Finance/creds.txt", "//web/web.config", "//IT/unattend.xml"])
+    assert _sp_sig == ["//Finance/creds.txt", "//web/web.config", "//IT/unattend.xml"]   # señal real intacta
+    assert len(_sp_fp) == 2 and all("log" in h.lower() or "vcredist" in h.lower() for h in _sp_fp)
+    assert _split_spider_hits([]) == ([], [])
+    # un .log que NO es de instalador conocido NO se trata como FP (mejor un falso 'alta' que perder un secreto)
+    assert _split_spider_hits(["//share/app/debug.log"]) == (["//share/app/debug.log"], [])
 
     # fp_msrpc: si rpcdump.py revela MS-RPRN/MS-PAR (spooler expuesto), ahora es un hallazgo
     # 'alta' (antes quedaba enterrado en el output crudo + sugerencia genérica de grep) y el
