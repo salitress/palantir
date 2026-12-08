@@ -6,6 +6,20 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.21.5] - 2026-12-08
+
+### Fixed
+
+- **Provided credentials kept their surrounding quotes, producing a quote-mangled command and a
+  silently wrong password.** A value pasted with surrounding quotes — `--pass "'T0mc@tAdm1n'"`,
+  `--user`, `--hash`, or a `--creds-file` line like `admin:'T0mc@tAdm1n'` (exactly how creds are
+  copied out of a `.yml`/`.properties`/writeup) — was stored with the quotes, so the Phase-5d
+  reuse command rendered as `-p '''"'"'T0mc@tAdm1n'"'"'''` and, worse, NetExec received the
+  password *including* the quotes, making the login fail for a reason that wasn't visible. Manually
+  provided credentials (`--user`/`--pass`/`--hash`/`--creds-file`) now have one layer of matching
+  surrounding quotes stripped. Spray wordlists (`-U`/`-P`) are untouched, and an unmatched or
+  interior quote (e.g. `O'Brien`) is preserved.
+
 ## [2.21.4] - 2026-12-08
 
 ### Fixed

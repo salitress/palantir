@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.21.4"
+__version__ = "2.21.5"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -11569,6 +11569,21 @@ def _dedup_ci(items):
     return out
 
 
+def _unquote_cred(value):
+    """Quita UNA capa de comillas envolventes emparejadas (' o ") de una credencial aportada a
+    mano (--user/--pass/--hash/--creds-file). Pegar un valor sacado de un .yml/.ini/.properties o
+    de un writeup lo trae a menudo entre comillas ('T0mc@tAdm1n'); sin quitarlas, shlex.quote lo
+    convierte en una maraña ('''"'"'…'"'"''') Y, peor, nxc recibe la contraseña CON las comillas,
+    así que el login falla por una razón que no se ve (operador: "porque tanta comilla", creds de
+    HTB Authority). NO se aplica a las wordlists (-U/-P): ahí un valor entrecomillado es casi
+    siempre intencional/ruido de lista y no una sola credencial pegada a mano. Puro → testeable."""
+    if not value:
+        return value
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
 def _user_pass_combos(args, windows=False):
     """users/passwords ya resueltos de --user/--user-list y --pass/--pass-list, y los
     pares (usuario, contraseña) que van a probarse — CRUZADOS (producto cartesiano) salvo
@@ -11579,11 +11594,12 @@ def _user_pass_combos(args, windows=False):
     aviso de confirm_creds_spray y lo que de verdad corre en parse_provided_creds no
     diverjan. `windows`: dedup de usuarios case-insensitive (Windows/AD). Devuelve (combos, users, passwords)."""
     users = _read_cred_list(args.user_list, "--user-list") if args.user_list else \
-        ([args.user] if args.user is not None else [])
+        ([_unquote_cred(args.user)] if args.user is not None else [])
     # El "secreto" suelto es --pass, o --hash (pass-the-hash) si no hay --pass; vacío si ninguno.
     # (main() ya impide combinar --hash con --pass/--pass-list/--creds-file, así que no se mezclan.)
-    lone_secret = args.password if args.password is not None else \
-        (args.hash if getattr(args, "hash", None) is not None else "")
+    # _unquote_cred: un --pass/--hash pegado entre comillas ('T0mc@tAdm1n') se queda sin ellas.
+    lone_secret = _unquote_cred(args.password) if args.password is not None else \
+        (_unquote_cred(args.hash) if getattr(args, "hash", None) is not None else "")
     passwords = _read_cred_list(args.pass_list, "--pass-list") if args.pass_list else [lone_secret]
     pair_mode = args.no_bruteforce and args.user_list and args.pass_list
     # dedup de usuarios case-insensitive (Windows/AD) SOLO en modo CRUZADO: en el emparejado 1:1
@@ -11726,7 +11742,10 @@ def parse_provided_creds(args, windows=False):
                 if not s or s.startswith("#"):
                     continue
                 u, _, p = s.partition(":")
-                creds.append((u.strip(), p))
+                # _unquote_cred: una línea 'admin:'T0mc@tAdm1n'' (valor pegado de un .yml/writeup
+                # entre comillas) pierde las comillas envolventes; si no, nxc recibiría la contraseña
+                # CON las comillas y el login fallaría (operador, creds de HTB Authority).
+                creds.append((_unquote_cred(u.strip()), _unquote_cred(p)))
         except OSError as e:
             warn(f"no pude leer --creds-file {args.creds_file}: {e}")
     seen, out = set(), []
@@ -19162,6 +19181,16 @@ def selftest():
         return _types.SimpleNamespace(**kw)
     assert parse_provided_creds(_pc(user="alex", password="pw:1")) == [("alex", "pw:1")]
     assert parse_provided_creds(_pc()) == []
+    # _unquote_cred: --user/--pass pegados entre comillas (de un .yml/writeup) pierden las comillas
+    # envolventes — si no, shlex.quote los convierte en una maraña y nxc recibe la contraseña CON
+    # comillas (operador: "porque tanta comilla", creds de HTB Authority 'T0mc@tAdm1n').
+    assert _unquote_cred("'T0mc@tAdm1n'") == "T0mc@tAdm1n"
+    assert _unquote_cred('"Welcome1"') == "Welcome1"
+    assert _unquote_cred("Welcome1") == "Welcome1"            # sin comillas: intacto
+    assert _unquote_cred("'solo-una") == "'solo-una"          # comilla sin pareja: NO se toca
+    assert _unquote_cred("'") == "'" and _unquote_cred("") == "" and _unquote_cred(None) is None
+    assert _unquote_cred("O'Brien") == "O'Brien"              # comilla interior: intacta
+    assert parse_provided_creds(_pc(user="admin", password="'T0mc@tAdm1n'")) == [("admin", "T0mc@tAdm1n")]
     # --hash/-H (pass-the-hash): el "secreto" suelto pasa a ser el hash (el par sigue siendo (user, secreto))
     assert parse_provided_creds(_pc(user="evil", hash="31d6cfe0d16ae931b73c59d7e0c089c0")) == \
         [("evil", "31d6cfe0d16ae931b73c59d7e0c089c0")]
@@ -19175,6 +19204,9 @@ def selftest():
     _ul = _tmpfile("alice\n# comentario\nbob\n\n")
     _pl = _tmpfile("Summer2024\nWinter2024\n")
     assert _read_cred_list(_ul, "--user-list") == ["alice", "bob"]   # '#' y líneas vacías fuera
+    # creds-file con el valor entre comillas: se limpia igual (misma maraña en la Fase 5d que --pass).
+    _cfq = _tmpfile("admin:'T0mc@tAdm1n'\n")
+    assert parse_provided_creds(_pc(creds_file=_cfq)) == [("admin", "T0mc@tAdm1n")]
     assert set(parse_provided_creds(_pc(user_list=_ul, pass_list=_pl))) == {
         ("alice", "Summer2024"), ("alice", "Winter2024"), ("bob", "Summer2024"), ("bob", "Winter2024")}
     # solo -U (sin -P ni --pass): cada usuario de la lista, contraseña vacía
