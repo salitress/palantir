@@ -6,6 +6,37 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.21.0] - 2026-12-08
+
+### Added
+
+- **Complete AD CS ESC coverage — tailored handling for the remaining 7 ESC
+  types (ESC2, ESC5, ESC9, ESC10, ESC14, ESC15, ESC16).** Together with the
+  earlier ESC1/3/4/6/7/8/11/13 support, palantir now gives per-technique
+  guidance for the full ESC1–ESC16 taxonomy. Split by what `certipy find`
+  actually detects (verified against Certipy's own wiki):
+  - **Detected → live command chains** (emitted when the ESC code appears in
+    `certipy find` output): **ESC2** (Any-Purpose EKU → enrollment-agent
+    `-on-behalf-of` chain, like ESC3); **ESC9** (NO_SECURITY_EXTENSION → the
+    full `certipy account` UPN-swap flow: set victim UPN to the target's
+    `sAMAccountName`, request as the victim, restore the UPN, then
+    `certipy auth -username administrator -domain …`); **ESC15 / EKUwu**
+    (CVE-2024-49019 → `certipy req … -application-policies 'Client
+    Authentication'` scenario A and `'Certificate Request Agent'` scenario B —
+    single-hyphen flag, name values, both verbatim from the Certipy wiki);
+    **ESC16** (SID extension disabled CA-wide → ESC9-style UPN swap against any
+    client-auth template).
+  - **Not detected by Certipy → a single manual-check reminder** whenever a CA
+    is present, plus honesty notes in the ESC reference appendix: **ESC5** (weak
+    ACLs on PKI objects → BloodHound/dacledit), **ESC10** (weak registry cert
+    mapping on the DC → ESC9-style swap with Schannel `-ldap-shell`), **ESC12**
+    (CA host shell / YubiHSM PIN), **ESC14** (writable `altSecurityIdentities`
+    → certipy neither detects nor exploits it).
+  All new steps are manual `next` suggestions (nothing is executed); the UPN-
+  and template-modifying ones (ESC9/ESC16) carry explicit restore guidance.
+  Covered by an extended multi-ESC selftest, including a guard that the flag is
+  never emitted with a double hyphen.
+
 ## [2.20.0] - 2026-12-08
 
 ### Added
