@@ -6,6 +6,33 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.23.0] - 2026-12-09
+
+### Changed
+
+- **Share content-looting is now ON by default, and its results get their own report section.**
+  In 2.22.0 `--loot` was opt-in and its findings landed mixed into the SMB section, where two
+  problems showed up on a real HTB Authority run: (1) the *values* that matched (`$ANSIBLE_VAULT`,
+  `ansible_password: Welcome1`, the Tomcat `admin:T0mc@tAdm1n` line) were rendered as if they were
+  shell *commands*, and (2) running `--loot` together with `--spider` produced ~18 duplicate
+  "secret match" findings plus near-identical `--get-file` commands. This release reworks all of
+  that:
+  - **Looting runs by default** (anonymous/guest *and* credentialed paths). `--loot N` now only
+    sets the per-file size cap in MB (default 2; `--loot 10` = 10 MB, `--loot 0.5` = 512 KB). Add
+    **`--no-loot`** to turn it off.
+  - **Dedicated report section.** Loot from the anonymous/guest path renders under its own
+    heading, **"🗂️ Botín de shares SMB"**, separate from the SMB service noise, so the useful
+    finds from the shares are grouped in one place (HTML, Markdown and findings.json).
+  - **Values are text, commands are commands.** The secret that matched now goes into the
+    *finding text* (and the per-file evidence step), and the command block gets **only real
+    crack/reuse recipes** — `ansible2john` + `hashcat -m 16900` for a vault, `ssh -i` / `ssh2john`
+    for a private key, `gpp-decrypt` for a GPP `cpassword`. A plain-cleartext hit (e.g. the decoy
+    inventory credential) carries its value in the text and attaches *no* command, instead of the
+    old pseudo-command lines.
+  - **`--spider` is now the legacy fallback.** The nxc content-spider only runs with `--no-loot`
+    (default looting already reads inside files, and more precisely); passing `--spider`/`--pattern`
+    while looting is active is ignored with a one-line notice. This removes the duplicate findings.
+
 ## [2.22.0] - 2026-12-08
 
 ### Added
