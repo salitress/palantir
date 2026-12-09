@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.23.0"
+__version__ = "2.23.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1403,7 +1403,7 @@ CRAWL = False    # --crawl: katana (crawling real: sigue enlaces/JS/formularios,
 NUCLEI = False   # --nuclei: plantillas de nuclei (CVEs/exposiciones/misconfig) contra cada web (opt-in)
 SPIDER = False   # --spider: spidering de CONTENIDO de shares SMB con nxc (--spider --content), busca secretos dentro de los ficheros (opt-in, lento)
 SPIDER_PATTERN = None  # --pattern: patrón(es) para --spider (si no, un regex de secretos por defecto)
-LOOT = False     # --loot: descarga (solo lectura) los ficheros bajo el cap de tamaño de shares legibles y hace grep LOCAL de su contenido (opt-in)
+LOOT = True      # botín (solo lectura) de shares legibles: ACTIVO por defecto desde v2.23.0; --no-loot lo apaga
 LOOT_MAX_MB = 2  # cap de tamaño por fichero para --loot (MB); '--loot 10' lo sube a 10, etc.
 SHOW_SECRETS = True  # --hide-secrets: enmascara con '***' la contraseña/hash REAL en los comandos
                      # del informe. Por defecto se MUESTRA en claro (para copiar-pegar): son tus
@@ -3841,21 +3841,26 @@ def _is_probably_binary(data):
 
 
 def _loot_eligible(files, cap):
-    """De (rel, size) elige lo descargable: tamaño en (0, cap], sin travesía '..', y descarta
-    ruido de logs de instalador (_SPIDER_FP_PATH_RE). Devuelve (elegibles[:_LOOT_MAX_FILES],
-    nº_por_encima_del_cap, nº_descartados_como_ruido). Puro → testeable sin red."""
-    eligible, skipped_big, skipped_fp = [], 0, 0
+    """De (rel, size) elige lo descargable: tamaño en (0, cap], sin travesía '..', sin comilla
+    doble en el nombre (rompería el script -c de smbclient al armar 'get "rel" "local"' — el
+    nombre lo pone el share remoto, no el operador) y descarta ruido de logs de instalador
+    (_SPIDER_FP_PATH_RE). Devuelve (elegibles[:_LOOT_MAX_FILES], nº_por_encima_del_cap,
+    nº_descartados_como_ruido, nº_descartados_por_comilla). Puro → testeable sin red."""
+    eligible, skipped_big, skipped_fp, skipped_quote = [], 0, 0, 0
     for rel, sz in files:
         if sz > cap:
             skipped_big += 1
             continue
         if sz <= 0 or ".." in rel.replace("\\", "/").split("/"):
             continue
+        if '"' in rel:            # rompería el -c de smbclient (get "rel" "local"); nombre no confiable
+            skipped_quote += 1
+            continue
         if _SPIDER_FP_PATH_RE.search(rel):             # log de instalador/Windows Update → ruido
             skipped_fp += 1
             continue
         eligible.append((rel, sz))
-    return eligible[:_LOOT_MAX_FILES], skipped_big, skipped_fp
+    return eligible[:_LOOT_MAX_FILES], skipped_big, skipped_fp, skipped_quote
 
 
 def _loot_value_summary(hits, limit=3):
@@ -3930,11 +3935,12 @@ def _loot_share(res, ip, share, auth, base, cred_label=""):
     rc, out = run_capture(["smbclient", f"//{ip}/{share}"] + auth + ["-c", "recurse ON; ls"], timeout=120)
     files = _smb_recurse_files(out)
     cap = int(LOOT_MAX_MB * 1024 * 1024)
-    eligible, skipped_big, skipped_fp = _loot_eligible(files, cap)
+    eligible, skipped_big, skipped_fp, skipped_quote = _loot_eligible(files, cap)
     if not eligible:
         _step(res, f"smbclient //{ip}/{share} {' '.join(auth)} -c 'recurse ON; ls'   # --loot: nada bajo el cap",
               bool(files), out, note=f"--loot: 0 ficheros ≤ {LOOT_MAX_MB} MB en '{share}' "
-              f"({len(files)} fichero(s); {skipped_big} por encima del cap; {skipped_fp} ruido de instalador)")
+              f"({len(files)} fichero(s); {skipped_big} por encima del cap; {skipped_fp} ruido de instalador; "
+              f"{skipped_quote} con comilla doble en el nombre)")
         return
     # Directorio local de botín: <base>/loot/<share>/ (o un temporal si no hay --salida).
     import tempfile
@@ -3998,7 +4004,8 @@ def _loot_share(res, ip, share, auth, base, cred_label=""):
           looted > 0,
           "\n".join(evidence[:200]) if evidence else "\n".join(f"{rel}  ({sz}B)" for rel, _l, sz in local_map[:50]),
           note=f"--loot: {looted} fichero(s) ≤ {LOOT_MAX_MB} MB descargados de '{share}' a {loot_root} "
-               f"({with_hits} con coincidencia; {skipped_big} por encima del cap; {skipped_fp} ruido de instalador)")
+               f"({with_hits} con coincidencia; {skipped_big} por encima del cap; {skipped_fp} ruido de instalador; "
+               f"{skipped_quote} con comilla doble en el nombre)")
 
 
 def _fs_safe(name):
@@ -6269,7 +6276,7 @@ def _url_has_sqli_param(u):
     return ext not in _STATIC_EXT
 
 
-def _parse_katana_jsonl(out):
+def _parse_katana_jsonl(out, base_host=None):
     """URLs/endpoints reales descubiertos por katana (jsonl, -or -ob: sin cuerpo/raw)
     + cuáles tenían formularios (-fx). Tolerante a líneas rotas/no-JSON (nunca lanza
     — puro, testable sin red). Esquema REAL (confirmado en el código Go de katana,
@@ -6281,13 +6288,34 @@ def _parse_katana_jsonl(out):
       forms        — URLs de página que traían algún formulario
       params       — URLs con parámetros GET sobre recurso NO estático (candidatos a SQLi)
       form_details — {method, action, parameters, enctype} de cada formulario Y de cada XHR
-                     POST con body form-encoded, para construir el --data / -r de sqlmap."""
+                     POST con body form-encoded, para construir el --data / -r de sqlmap.
+
+    base_host (el host/IP REAL que se está escaneando, p. ej. `target` en fp_web_slow): si se
+    da, descarta todo endpoint/acción-de-formulario cuyo host no sea EXACTAMENTE ese (case-
+    insensitive). -headless -xhr-extraction captura TODA petición que hace la página, también a
+    terceros embebidos (reproductor de vídeo, Google Maps/Fonts…) — sin este filtro acababan como
+    candidato de sqlmap, recomendando atacar infraestructura fuera del alcance autorizado (visto
+    en vivo). Una URL sin host parseable (p. ej. un fragmento de JS sin evaluar tipo
+    "http://x.com/'+f.id+'") tampoco es atacable de verdad y se descarta igual. Sin base_host
+    (compat retro / tests existentes) no se filtra nada."""
     import urllib.parse
     urls, forms, params, form_details = [], [], [], []
     seen_fd = set()
+    _base_host = (base_host or "").lower() or None
+
+    def _in_scope(u):
+        if _base_host is None:
+            return True
+        try:
+            h = urllib.parse.urlsplit(u).hostname
+        except ValueError:
+            return False
+        return bool(h) and h.lower() == _base_host
 
     def _add_form(method, raw_action, page_url, params_list, enctype=""):
         action = urllib.parse.urljoin(page_url, raw_action) if raw_action else page_url
+        if not _in_scope(action):            # acción de un form resuelta a un host de terceros
+            return
         fp = [str(p) for p in params_list if p] if isinstance(params_list, list) else []
         key = (action, tuple(fp), (method or "").upper())
         if key in seen_fd:
@@ -6307,7 +6335,7 @@ def _parse_katana_jsonl(out):
         req = d.get("request") or {}
         resp = d.get("response") or {}
         u = req.get("endpoint")
-        if u:
+        if u and _in_scope(u):
             urls.append(u)
             if _url_has_sqli_param(u):
                 params.append(u)
@@ -6321,11 +6349,13 @@ def _parse_katana_jsonl(out):
                                       f.get("parameters") or [], f.get("enctype"))
         # XHR/fetch que katana capturó (sobre todo con -headless): endpoints dinámicos que el
         # crawl estático no ve. Cada uno es un Request (endpoint/method/body) → candidatos extra.
+        # Aquí es donde más se cuelan los terceros (analytics, reproductores embebidos, APIs de
+        # mapas/fuentes) — _in_scope los descarta.
         for x in (resp.get("xhr_requests") or []):
             if not isinstance(x, dict):
                 continue
             xu = x.get("endpoint")
-            if not xu:
+            if not xu or not _in_scope(xu):
                 continue
             urls.append(xu)
             if _url_has_sqli_param(xu):
@@ -9188,7 +9218,7 @@ def fp_web_slow(ip, p, res, whatweb_out, host, deep, hostname=None):
             _step(res, shlex.join(cmd), rc == 0, out,
                   note="crawling real: sigue enlaces/JS/formularios de verdad (no adivina rutas como ffuf)" +
                        (" — HEADLESS: ejecuta JS y captura XHR/fetch" if did_headless else "") + " — --crawl: opt-in")
-            crawled = _parse_katana_jsonl(out)
+            crawled = _parse_katana_jsonl(out, base_host=target)
             if crawled["urls"]:
                 js = sum(1 for u in crawled["urls"] if u.split("?")[0].endswith(".js"))
                 res["findings"].append(("info", f"Katana {port}: {len(crawled['urls'])} URL(s)/endpoint(s) reales descubiertos ({js} .js) — ver detalle en los pasos"))
@@ -20110,10 +20140,13 @@ def selftest():
     _rf = _smb_recurse_files(_ls)
     assert ("readme.txt", 10) in _rf and ("Ansible\\vault.yml", 500) in _rf and len(_rf) == 2
     # _loot_eligible: tamaño en (0, cap], sin traversía '..' y SIN ruido de logs de instalador.
-    _elig, _big, _fpn = _loot_eligible(
+    _elig, _big, _fpn, _fpq = _loot_eligible(
         [("ok.txt", 100), ("big.bin", 10 ** 9), ("Windows\\Logs\\CBS\\CBS.log", 50),
          ("Temp\\dd_vcredist_amd64.log", 20), ("..\\escape.txt", 10)], 2 * 1024 * 1024)
-    assert _elig == [("ok.txt", 100)] and _big == 1 and _fpn == 2
+    assert _elig == [("ok.txt", 100)] and _big == 1 and _fpn == 2 and _fpq == 0
+    # Fix: un nombre con comilla doble rompería el -c de smbclient (get "rel" "local") — se descarta.
+    _elig_q, _, _, _sq = _loot_eligible([("a\"b.txt", 100), ("ok2.txt", 100)], 1024 * 1024)
+    assert _sq == 1 and [r for r, _ in _elig_q] == ["ok2.txt"], (_elig_q, _sq)
     # _loot_grep: exige un VALOR tras la palabra sensible (pocos FP) y ETIQUETA cada coincidencia.
     _graw = _loot_grep("password: Welcome123!\n"
                        "# acuerdate de cambiar tu password mas tarde\n"      # prosa sin valor → NO cuenta
@@ -23690,6 +23723,24 @@ def selftest():
     assert "http://x.com/api/v1/user?id=7" in _kxhr["params"]            # XHR GET con ?id= → candidato SQLi
     assert any(fd["action"] == "http://x.com/api/v1/login" and fd["parameters"] == ["user", "pass"]
                for fd in _kxhr["form_details"])                          # XHR POST form-encoded → form_details
+    # BUG (visto en vivo, 165.227.165.171:32593): -headless -xhr-extraction captura peticiones a
+    # TERCEROS embebidos (reproductor de vídeo, Google Maps/Fonts) y sin filtro de host acababan
+    # como candidato de sqlmap → recomendaba atacar infraestructura fuera del alcance autorizado.
+    # Con base_host, solo sobrevive lo que es del objetivo; lo de terceros (y una URL con un
+    # fragmento de JS sin evaluar, sin host parseable de verdad) se descarta.
+    _kjson_scope = "\n".join([
+        json.dumps({"request": {"endpoint": "http://165.227.165.171:32593/show_bug.cgi?id=1"}, "response": {}}),
+        json.dumps({"request": {"endpoint": "http://165.227.165.171:32593/"}, "response": {"xhr_requests": [
+            {"endpoint": "http://player.vimeo.com/video/'+f.id+'?autoplay=1", "method": "GET"},
+            {"endpoint": "https://maps.googleapis.com/maps/api/js?key=X&sensor=false", "method": "GET"},
+        ]}}),
+    ])
+    _kr_scope = _parse_katana_jsonl(_kjson_scope, base_host="165.227.165.171")
+    assert _kr_scope["params"] == ["http://165.227.165.171:32593/show_bug.cgi?id=1"], _kr_scope["params"]
+    assert all("vimeo" not in u and "googleapis" not in u for u in _kr_scope["urls"]), _kr_scope["urls"]
+    # Sin base_host (compat retro): se comporta exactamente igual que antes del fix.
+    _kr_noscope = _parse_katana_jsonl(_kjson_scope)
+    assert any("vimeo" in u for u in _kr_noscope["urls"]), _kr_noscope["urls"]
     # --crawl headless: _chrome_bin detecta un navegador real del sistema (o None) → decide si el crawl
     # va HEADLESS (ejecuta JS/captura XHR) o cae al estático y OFRECE instalar chromium. Invariante sin red.
     assert _chrome_bin() is None or _chrome_bin() in _CHROME_BINS

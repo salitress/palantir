@@ -6,6 +6,32 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.23.1] - 2026-12-09
+
+### Fixed
+
+- **Scope bug: sqlmap recommended against third-party infrastructure.** Seen live on a real
+  scan (165.227.165.171:32593): the SQLi-candidate report recommended `sqlmap` commands against
+  `player.vimeo.com`, `view.vzaar.com`, `fonts.googleapis.com` and `maps.googleapis.com` —
+  third-party widgets/APIs embedded in the page (a Vimeo player, Google Maps, Google Fonts),
+  never the actual target. One of those URLs wasn't even valid: `'+f.id+'` is an unevaluated JS
+  string-concatenation fragment that `katana -headless -xhr-extraction` captured verbatim as an
+  "endpoint". `_parse_katana_jsonl` accepted every endpoint/XHR/form-action regardless of host;
+  it now takes an optional `base_host` (the real host/IP being scanned) and drops anything whose
+  host doesn't match exactly — including URLs with no parseable host at all. `fp_web_slow` now
+  passes its own `target` through. For an authorized-pentest recon tool, recommending an attack
+  against infrastructure outside the engagement's scope is the one class of bug that cannot ship.
+
+- **`--loot`: a `"` in a remote filename could corrupt the smbclient batch command.** `_loot_share`
+  builds its download batch as `get "rel" "local"` lines joined into a single smbclient `-c`
+  script; a share file whose name contains a double quote (set by the remote share, not the
+  operator) would break that script's own command parser. `_loot_eligible` now skips any such
+  filename (new `skipped_quote` counter, surfaced in the `--loot` step note like the existing
+  `skipped_big`/`skipped_fp`).
+
+- **Stale comment on the `LOOT` global.** Still said "(opt-in)" after 2.23.0 made it on by
+  default; corrected to describe the actual default-on behavior.
+
 ## [2.23.0] - 2026-12-09
 
 ### Changed
