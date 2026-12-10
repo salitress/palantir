@@ -6,6 +6,19 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.23.4] - 2026-12-10
+
+### Fixed
+
+- **Redundant next-step on the SMB guest-login finding.** Seen live on a real HTB box: the
+  "SMB: login válido vía invitado 'guest'" finding suggested `nxc smb ... --shares --users
+  --rid-brute` as a manual next step, but `--shares` had just been run automatically with that
+  exact identity two lines above, and on a domain controller `--users`/`--rid-brute` get run
+  automatically too (`_smb_ad_enum`, same identity, later in the same scan) — the suggestion was
+  asking the operator to redo by hand what palantir had already done on its own. The next-step
+  now drops `--shares` unconditionally and only suggests `--users --rid-brute` on a non-DC SMB
+  host, where nothing else runs them automatically.
+
 ## [2.23.3] - 2026-12-10
 
 ### Fixed

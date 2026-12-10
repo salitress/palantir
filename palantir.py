@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.23.3"
+__version__ = "2.23.4"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -4275,9 +4275,17 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                 # Para 'guest' el (Guest) es el resultado esperado y SÍ se reporta.
                 _emptylogin_f = f"SMB: login válido vía {lbl} (contraseña vacía aceptada)"
                 res["findings"].append(("alta", _emptylogin_f))
-                _attach_cmd(res, _emptylogin_f, [
-                    f"nxc smb {ip} -u {shlex.quote(user or 'USER')} -p '' --shares --users --rid-brute"
-                    "   # identidad con contraseña vacía: enumera shares, usuarios del dominio y RIDs"])
+                # --shares ya se acaba de lanzar con ESTA MISMA identidad dos líneas más arriba —
+                # repetirlo en el next-step es puro ruido (operador: comando redundante). Si además
+                # es un DC, --rid-brute/--users los lanza SOLA esta misma función más abajo
+                # (_smb_ad_enum, con esta misma identidad) en cuanto termine este bucle — sugerirlos
+                # aquí sería pedir a mano EXACTAMENTE lo que palantir ya hace sola en este mismo run
+                # (mismo motivo que el rpcclient/--rid-brute de más arriba). Solo en un SMB/workgroup
+                # suelto (no DC) nadie más los lanza → ahí sí aportan como next-step.
+                if not is_domain_controller(services):
+                    _attach_cmd(res, _emptylogin_f, [
+                        f"nxc smb {ip} -u {shlex.quote(user or 'USER')} -p '' --users --rid-brute"
+                        "   # identidad con contraseña vacía: enumera usuarios locales y RIDs por SAMR"])
             if re.search(r"\bREAD\b", out):
                 anon_readable = True
                 res["findings"].append(("alta", f"SMB: al menos un share legible (READ) vía {lbl}"))
@@ -20815,6 +20823,45 @@ def selftest():
     finally:
         globals()["have"], globals()["run_capture"], globals()["nxc_bin"] = _real_have_rid, _real_rc_rid, _real_nxcbin_rid
     assert not any("queryuser <RID>" in n for n in _ridres_nxc["next"]), _ridres_nxc["next"]
+
+    # SMB: login válido vía guest (contraseña vacía) — el next-step NO debe repetir --shares (ya
+    # se acaba de lanzar con esta misma identidad, dos líneas más arriba en fp_smb) ni, si es un
+    # DC, --users/--rid-brute (los lanza sola _smb_ad_enum más abajo con esta misma identidad) —
+    # operador: "esto es comando redundante" sobre un hallazgo real sacado de un HTB box.
+    def _fake_guestlogin_rc(cmd, timeout=None, **kw):
+        if cmd[0] == "rpcclient":
+            return 1, ""
+        u = cmd[cmd.index("-u") + 1] if "-u" in cmd else ""
+        if "--shares" in cmd and u == "guest":
+            return 0, "SMB 10.0.0.1 445 WIN [*] Windows 10 (name:WIN) (domain:WIN) (signing:False) (SMBv1:None)\n" \
+                      "SMB 10.0.0.1 445 WIN [+] WIN\\guest: (Guest)"
+        if "--shares" in cmd:
+            return 1, f"SMB 10.0.0.1 445 WIN [-] WIN\\{u}: STATUS_LOGON_FAILURE"
+        return 0, ""   # --rid-brute/--users/--pass-pol de _smb_ad_enum (camino DC): sin datos
+    _real_nxcbin_gl, _real_rc_gl = nxc_bin, run_capture
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    globals()["run_capture"] = _fake_guestlogin_rc
+    try:
+        # no-DC: ni Kerberos(88)/ADWS(9389) ni LDAP(389/3268)+SMB — _smb_ad_enum nunca corre.
+        _glres_nodc = fp_smb("10.0.0.1", [{"port": 445}], [{"port": 445, "name": "smb", "scripts": {}}], {}, False)
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _real_nxcbin_gl, _real_rc_gl
+    assert any(s == "alta" and "login válido vía invitado" in t for s, t in _glres_nodc["findings"]), _glres_nodc["findings"]
+    assert any("--users --rid-brute" in n and "--shares" not in n for n in _glres_nodc["next"]), _glres_nodc["next"]
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    globals()["run_capture"] = _fake_guestlogin_rc
+    try:
+        # DC (puerto 88 Kerberos): _smb_ad_enum sí corre con esta misma identidad más abajo —
+        # el next-step manual de aquí sería puro ruido duplicado.
+        _glres_dc = fp_smb("10.0.0.1", [{"port": 445}, {"port": 88}],
+                           [{"port": 445, "name": "smb", "scripts": {}}, {"port": 88, "name": "kerberos-sec", "scripts": {}}],
+                           {}, False)
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _real_nxcbin_gl, _real_rc_gl
+    assert any(s == "alta" and "login válido vía invitado" in t for s, t in _glres_dc["findings"]), _glres_dc["findings"]
+    assert not any("--shares --users --rid-brute" in n for n in _glres_dc["next"]), _glres_dc["next"]
+    assert not any(("--users --rid-brute" in n or "--rid-brute --users" in n) and "nxc smb 10.0.0.1 -u guest" in n
+                   for n in _glres_dc["next"]), _glres_dc["next"]
 
     # _detect_samba_version / _downgrade_old_samba_exploits (operador, mismo run: 62 exploits de
     # exploit-db "critica" contra un Debian con Samba 4.13.13 real, casi todos de Samba 1.x/2.x/3.x
