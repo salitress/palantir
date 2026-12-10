@@ -6,6 +6,23 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.23.2] - 2026-12-10
+
+### Fixed
+
+- **`is_web()` dropped a real web app sharing WinRM's HTTP.sys banner.** Seen live on a real
+  HTB box: a custom login app ("Nexion DocReader") on port 8443 was never touched by the web
+  pipeline (`fp_web_fast`/`fp_web_slow`, `--crawl`/`--nuclei`/`--nikto`/`--cms-scan`, ffuf vhost/
+  dir fuzzing) — the operator saw "nothing launched on port 8443". WinRM/WSMan (5985/5986/47001)
+  are already excluded by port number, but `is_web()` also excluded *any* port whose banner
+  contained "httpapi" (`Microsoft-HTTPAPI/2.0`), on the assumption that it's always a bare
+  management listener that 404s everything. That's wrong for a genuine .NET/`HttpListener` app
+  sitting on the same shared HTTP.sys stack — common on HTB boxes — which reports the identical
+  banner but has its own routes. `is_web()` now only applies the httpapi exclusion when there's
+  also no sign of an app of its own (generic/empty title and no `Location:` redirect, no CORS
+  headers); the real box's redirect to `/login` and `Access-Control-Allow-*` headers now
+  correctly mark it as web.
+
 ## [2.23.1] - 2026-12-09
 
 ### Fixed

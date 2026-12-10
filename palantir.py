@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.23.1"
+__version__ = "2.23.2"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1818,10 +1818,21 @@ def is_web(p):
     n = p["name"]
     if p["port"] in (5985, 5986, 47001):   # WinRM/WSMan: hablan HTTP pero no son web fuzzeable
         return False
-    # HTTP.sys crudo (Microsoft-HTTPAPI): lo usan WinRM/WSMan/SSDP/UPnP y devuelve
-    # 404 a todo → no es una web real, fuzzearlo es tiempo perdido.
+    # HTTP.sys crudo (Microsoft-HTTPAPI): lo usan WinRM/WSMan/SSDP/UPnP y devuelve 404 a
+    # todo → no es una web real, fuzzearlo es tiempo perdido. PERO el mismo stack HTTP.sys
+    # también sirve apps .NET/HttpListener REALES con rutas propias (visto en vivo: un login
+    # a medida en un puerto NO-WinRM con idéntico banner Microsoft-HTTPAPI/2.0 — sin esto,
+    # is_web() lo descartaba entero y la Fase 6/7 nunca lo tocaba). Para no perder esas apps,
+    # solo se descarta cuando TAMPOCO hay señal de ruta/app propia: título genérico (vacío o
+    # 'Not Found') Y sin redirect (Location:) ni CORS (Access-Control-Allow-*) en las cabeceras
+    # — eso sí distingue el listener de management puro de una app real por encima.
     if "httpapi" in (p["product"] + " " + p["scripts"].get("http-server-header", "")).lower():
-        return False
+        _hdrs = p["scripts"].get("http-headers", "").lower()
+        _title = p["scripts"].get("http-title", "").strip().lower()
+        _own_app = ("location:" in _hdrs or "access-control-allow" in _hdrs
+                    or (_title not in ("", "not found")))
+        if not _own_app:
+            return False
     if n == "http-proxy" or n.startswith("ncacn") or n == "http-rpc-epmap":
         return False
     if n.startswith("http") or n in ("https", "http-alt", "ssl/http"):
@@ -18902,6 +18913,17 @@ def selftest():
     assert not is_web(fake(name="wsman", port=5985))     # WinRM no se fuzzea como web
     assert not is_web(fake(name="http", port=47001))     # 47001 = listener HTTP de WinRM
     assert not is_web(fake(name="http", product="Microsoft HTTPAPI httpd", port=8080))  # HTTP.sys, no web real
+    # BUG (visto en vivo, puerto 8443 de un HTB real): un .NET/HttpListener REAL sobre HTTP.sys
+    # comparte el mismo banner Microsoft-HTTPAPI/2.0 que WinRM, pero SÍ tiene rutas propias
+    # (login a medida) — el redirect Location:/el CORS/el título propio lo delatan; is_web()
+    # debe tratarlo como web, no descartarlo entero (antes la Fase 6/7 nunca lo tocaba).
+    assert is_web(fake(name="http", product="Microsoft HTTPAPI httpd", port=8443,
+                       **{"http-headers": "Location: /login\r\nAccess-Control-Allow-Origin: *",
+                          "http-title": "Did not follow redirect to /login"}))
+    assert is_web(fake(name="http", product="Microsoft HTTPAPI httpd", port=8443,
+                       **{"http-headers": "Access-Control-Allow-Origin: *"}))  # CORS solo, sin Location: también cuenta
+    assert is_web(fake(name="http", product="Microsoft HTTPAPI httpd", port=8443,
+                       **{"http-title": "Nexion DocReader"}))                  # título propio (no 'Not Found') también cuenta
     assert is_web(fake(name="http", port=8080))
     assert is_web(fake(name="unknown", port=3000))       # puerto web típico (dev server) sin fingerprint de nmap → web
     assert not is_web(fake(name="unknown", port=2222))   # puerto no web desconocido → NO se fuzzea
