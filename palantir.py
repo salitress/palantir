@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.23.2"
+__version__ = "2.23.3"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1852,7 +1852,20 @@ def is_web(p):
 
 
 def web_scheme(p):
-    if p["tunnel"] == "ssl" or "https" in p["name"] or p["port"] in (443, 8443):
+    """Esquema real para construir la URL (whatweb/katana/nuclei/nikto/ffuf…). El puerto NO manda
+    por delante de lo que -sV YA confirmó: si nmap completó una respuesta HTTP EN CLARO en el
+    puerto (name == 'http'/'http-alt'), es texto plano aunque sea 443/8443 — forzar 'https' ahí
+    manda un ClientHello TLS a un servidor que no habla TLS, que no responde (visto en vivo: un
+    login real en 8443 texto plano con ssl-ccs-injection timeout — la propia prueba de que NO es
+    TLS — y la pipeline web entera fallaba por apuntar a https:// en vez de http://). El fallback
+    por puerto (443/8443 → https) queda SOLO para cuando -sV no dio una señal clara (name vacío/
+    unknown/tcpwrapped), que es cuando de verdad no hay más dato que el número de puerto."""
+    n = p["name"]
+    if p["tunnel"] == "ssl" or "https" in n or n == "ssl/http":
+        return "https"
+    if n in ("http", "http-alt"):          # -sV confirmó HTTP en claro: manda sobre el nº de puerto
+        return "http"
+    if p["port"] in (443, 8443):            # sin señal clara de -sV → conjetura por convención
         return "https"
     return "http"
 
@@ -3123,7 +3136,13 @@ def _nxc_login_ok(out):
 # — determinista por el error mostrado, pero NO fiable como señal de "credencial mala". Caso real
 # (operador): 'wade:parzival' (correcta, confirmada con xfreerdp y por el propio lab) dio este
 # error con nxc; la misma credencial en mayúscula (incorrecta) sí llegó a STATUS_LOGON_FAILURE.
-_RDP_CREDSSP_FAIL_RX = re.compile(r"CredSSP\b.*[Ss]erver verification failed", re.I)
+# Segundo caso real (operador, HTB Airways): 'KioskUser:K!0sk2026#' (correcta, confirmada con
+# xfreerdp /sec:rdp) dio 'Server refused our connection request! Reason: SSL_NOT_ALLOWED_BY_SERVER'
+# tras el aviso previo 'Probably old, doesn't not support HYBRID or HYBRID_EX (nla:False)' — mismo
+# origen (aardwolf no negocia bien contra un servidor que exige seguridad RDP "clásica", sin
+# TLS/CredSSP, en vez de rechazar la credencial).
+_RDP_CREDSSP_FAIL_RX = re.compile(
+    r"CredSSP\b.*[Ss]erver verification failed|SSL_NOT_ALLOWED_BY_SERVER", re.I)
 
 
 def _rdp_credssp_indeterminate(np, out):
@@ -15857,12 +15876,14 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                 if not (ok or pwn) and _rdp_credssp_indeterminate(np, safe_out):
                     res["findings"].append(("media",
                         f"RDP: nxc (CredSSP/aardwolf) no completó el handshake reprobando «{cred_disp}» por "
-                        "retroalimentación — 'CredSSP - Server verification failed' pasa ANTES de comprobar la "
-                        "contraseña (bug conocido de aardwolf contra RDP legacy: Windows Server 2016/2012 o NLA "
-                        "desactivada) — NO la des por inválida sin comprobarlo a mano."))
+                        "retroalimentación — 'CredSSP - Server verification failed' / 'SSL_NOT_ALLOWED_BY_SERVER' "
+                        "pasan ANTES de comprobar la contraseña (bug conocido de aardwolf contra RDP legacy: "
+                        "Windows Server 2016/2012, NLA desactivada o seguridad RDP clásica sin TLS/CredSSP) — "
+                        "NO la des por inválida sin comprobarlo a mano."))
                     res["next"].append(
                         f"xfreerdp /v:{ip} /u:{u} {'/pth:' + _sec_disp(secret, True) if ch else '/p:' + _sec_disp(secret)} "
-                        "/cert-ignore   # verifica a mano: nxc (aardwolf) puede dar un falso negativo CredSSP contra RDP legacy")
+                        "/sec:rdp /cert:ignore   # verifica a mano: nxc (aardwolf) puede dar un falso negativo "
+                        "CredSSP/TLS contra RDP legacy (/sec:rdp fuerza seguridad RDP clásica, sin NLA/CredSSP)")
                 if not (ok or pwn):
                     continue
                 progressed = True
@@ -16204,13 +16225,15 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                 xf_auth = f"/pth:{_sec_disp(p, True)}" if is_hash else f"/p:{_sec_disp(p)}"
                 res["findings"].append(("media",
                     f"RDP: nxc (CredSSP/aardwolf) no completó el handshake con «{masked}» — "
-                    "'CredSSP - Server verification failed' ocurre ANTES de que el servidor llegue a "
-                    "comprobar la contraseña (bug conocido de aardwolf, la reimplementación RDP en "
-                    "Python puro de nxc, contra CredSSP/TLS legacy: Windows Server 2016/2012 o NLA "
-                    "desactivada) — NO la des por inválida sin comprobarlo a mano."))
+                    "'CredSSP - Server verification failed' / 'SSL_NOT_ALLOWED_BY_SERVER' ocurren ANTES "
+                    "de que el servidor llegue a comprobar la contraseña (bug conocido de aardwolf, la "
+                    "reimplementación RDP en Python puro de nxc, contra CredSSP/TLS legacy: Windows Server "
+                    "2016/2012, NLA desactivada o seguridad RDP clásica sin TLS/CredSSP) — NO la des por "
+                    "inválida sin comprobarlo a mano."))
                 res["next"].append(
-                    f"xfreerdp /v:{ip} /u:{u} {xf_auth} /cert-ignore   # verifica a mano: nxc (aardwolf) "
-                    "puede dar un falso negativo CredSSP contra RDP legacy (FreeRDP sí lo maneja bien)")
+                    f"xfreerdp /v:{ip} /u:{u} {xf_auth} /sec:rdp /cert:ignore   # verifica a mano: nxc "
+                    "(aardwolf) puede dar un falso negativo CredSSP/TLS contra RDP legacy (/sec:rdp fuerza "
+                    "seguridad RDP clásica, sin NLA/CredSSP; FreeRDP sí lo maneja bien)")
             pwn = bool(re.search(r"\(Pwn3d!\)", out))
             tried.add((u, p, is_hash, np))
             if ok or pwn:   # credencial válida → al pool de retroalimentación
@@ -18924,6 +18947,17 @@ def selftest():
                        **{"http-headers": "Access-Control-Allow-Origin: *"}))  # CORS solo, sin Location: también cuenta
     assert is_web(fake(name="http", product="Microsoft HTTPAPI httpd", port=8443,
                        **{"http-title": "Nexion DocReader"}))                  # título propio (no 'Not Found') también cuenta
+    # BUG (mismo HTB real, mismo puerto 8443): -sV confirmó HTTP EN CLARO ('name' == 'http'), pero
+    # web_scheme() forzaba 'https' por el nº de puerto (443/8443) sin mirar lo que -sV YA sabía —
+    # mandaba un ClientHello TLS a un servidor que solo habla texto plano (el propio
+    # ssl-ccs-injection: timeout de ese mismo run es la prueba de que NO hay TLS ahí). Toda la
+    # pipeline web (whatweb/katana/nuclei/nikto/ffuf) apuntaba a https://…:8443/ y fallaba.
+    assert web_scheme(fake(name="http", port=8443)) == "http"      # -sV manda sobre el puerto
+    assert web_scheme(fake(name="http", port=443)) == "http"       # mismo caso en 443
+    assert web_scheme(fake(name="https", port=8443)) == "https"    # -sV SÍ confirmó TLS: respeta
+    assert web_scheme(fake(name="http", port=8443, tunnel="ssl")) == "https"   # tunnel=ssl manda también
+    assert web_scheme(fake(name="unknown", port=8443)) == "https"  # sin señal de -sV → conjetura por puerto (igual que antes)
+    assert web_scheme(fake(name="unknown", port=8080)) == "http"   # puerto no convencional sin señal → http por defecto
     assert is_web(fake(name="http", port=8080))
     assert is_web(fake(name="unknown", port=3000))       # puerto web típico (dev server) sin fingerprint de nmap → web
     assert not is_web(fake(name="unknown", port=2222))   # puerto no web desconocido → NO se fuzzea
@@ -19672,6 +19706,13 @@ def selftest():
     assert _rdp_credssp_indeterminate("rdp", "RDP x 3389 X [-] STATUS_LOGON_FAILURE") is False   # rechazo normal
     assert _rdp_credssp_indeterminate("smb", "CredSSP - Server verification failed!") is False   # solo aplica a RDP
     assert _rdp_credssp_indeterminate("rdp", "") is False
+    # Segundo caso real (HTB Airways): 'KioskUser:K!0sk2026#' (correcta, confirmada con
+    # xfreerdp /sec:rdp) dio SSL_NOT_ALLOWED_BY_SERVER con nxc tras el aviso de nla:False.
+    assert _rdp_credssp_indeterminate(
+        "rdp", "[*] Probably old, doesn't not support HYBRID or HYBRID_EX (nla:False)\n"
+        "RDP 10.129.1.42 3389 WIN [-] None\\KioskUser:K!0sk2026# "
+        "(Server refused our connection request! Reason: SSL_NOT_ALLOWED_BY_SERVER)") is True
+    assert _rdp_credssp_indeterminate("smb", "SSL_NOT_ALLOWED_BY_SERVER") is False   # solo aplica a RDP
     # provided_creds_check (1-a-1): el CredSSP de aardwolf por RDP genera un hallazgo 'media' +
     # next-step de verificación manual con xfreerdp, en vez de descartar la credencial en silencio
     # como si fuera un rechazo real (antes: ok=False y punto, sin ninguna señal distinta).
@@ -19685,8 +19726,22 @@ def selftest():
         globals()["nxc_bin"], globals()["run_capture"] = _real_nxc_bin_rdp, _real_rc_rdp
     _rdp_fp = next(r for r in _rdp_res if r["proto"] == "reuse-rdp")
     assert any(s == "media" and "CredSSP" in t and "aardwolf" in t for s, t in _rdp_fp["findings"])
-    assert any("xfreerdp" in n and "/u:wade" in n and "/p:parzival" in n for n in _rdp_fp["next"])
+    assert any("xfreerdp" in n and "/u:wade" in n and "/p:parzival" in n and "/sec:rdp" in n for n in _rdp_fp["next"])
     assert not any("credencial aportada válida" in t for _s, t in _rdp_fp["findings"])   # NUNCA se afirma válida sin confirmarlo
+    # mismo camino, pero con el error SSL_NOT_ALLOWED_BY_SERVER (segundo caso real, HTB Airways)
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (
+        1, "[*] Probably old, doesn't not support HYBRID or HYBRID_EX (nla:False)\n"
+        "RDP         10.129.1.42  3389   WIN         [-] None\\KioskUser:K!0sk2026# "
+        "(Server refused our connection request! Reason: SSL_NOT_ALLOWED_BY_SERVER)")
+    try:
+        _rdp_res3 = provided_creds_check("10.129.1.42", [{"port": 3389, "name": "ms-wbt-server"}], [("KioskUser", "K!0sk2026#")])
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _real_nxc_bin_rdp, _real_rc_rdp
+    _rdp_fp3 = next(r for r in _rdp_res3 if r["proto"] == "reuse-rdp")
+    assert any(s == "media" and "SSL_NOT_ALLOWED_BY_SERVER" in t for s, t in _rdp_fp3["findings"])
+    assert any("xfreerdp" in n and "/u:KioskUser" in n and "/sec:rdp" in n and "/cert:ignore" in n for n in _rdp_fp3["next"])
+    assert not any("credencial aportada válida" in t for _s, t in _rdp_fp3["findings"])
     # un rechazo RDP normal (STATUS_LOGON_FAILURE) NO dispara el aviso de CredSSP
     globals()["nxc_bin"] = lambda: "FAKE_NXC"
     globals()["run_capture"] = lambda cmd, timeout=None, **kw: (

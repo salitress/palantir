@@ -6,6 +6,33 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.23.3] - 2026-12-10
+
+### Fixed
+
+- **`web_scheme()` hardcoded `https` for ports 443/8443 regardless of what `-sV` actually
+  detected.** Seen live on the same real HTB box as the fix above: port 8443 ran plain HTTP
+  (nmap `-sV` reported `name="http"`), confirmed independently by `ssl-ccs-injection: No reply
+  from server (TIMEOUT)` in the vuln-script scan — proof the port doesn't speak TLS at all. The
+  old port-based fallback (443/8443 → `https`) ran unconditionally, so the entire web pipeline
+  (whatweb/katana/nuclei/nikto/ffuf) sent a TLS `ClientHello` to a plaintext server and got
+  nothing back. `web_scheme()` now lets an explicit plain-HTTP confirmation from `-sV`
+  (`name` in `("http", "http-alt")`) override the port-based guess; the 443/8443 fallback only
+  applies when `-sV` gave no clear signal (empty/`unknown`/`tcpwrapped`).
+
+- **RDP credential false-negative: nxc/aardwolf fails with `SSL_NOT_ALLOWED_BY_SERVER` on a
+  valid credential.** Seen live on another real HTB box: `KioskUser`'s password was rejected by
+  `nxc rdp` with `Server refused our connection request! Reason: SSL_NOT_ALLOWED_BY_SERVER`
+  (preceded by `Probably old, doesn't not support HYBRID or HYBRID_EX (nla:False)`), yet the
+  same credential opened a real session via `xfreerdp /sec:rdp /cert:ignore` — proof it was
+  valid, not a server-side RDP-security negotiation nxc's pure-Python `aardwolf` backend can't
+  complete. `_rdp_credssp_indeterminate()` already converts one such aardwolf limitation
+  (`CredSSP - Server verification failed`) into a "media" finding plus an `xfreerdp`
+  manual-verification next-step instead of a silent false rejection; it now also recognizes
+  `SSL_NOT_ALLOWED_BY_SERVER`. Both `xfreerdp` next-steps generated from this path now add
+  `/sec:rdp` (forces legacy RDP security, bypassing NLA/CredSSP) alongside `/cert:ignore`,
+  matching the flags confirmed to work against this class of server.
+
 ## [2.23.2] - 2026-12-10
 
 ### Fixed
