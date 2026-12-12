@@ -6,6 +6,30 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.23.5] - 2026-12-12
+
+### Fixed
+
+- **SMB share READ/WRITE findings showed an unrelated credentialed roast command.** Seen live on
+  a real HTB box: the "SMB: al menos un share legible/escribible (READ/WRITE)" finding had no
+  command attached in origin, so quick-wins fell back to "the first N of the combined SMB+LDAP
+  next-step pool" — and on a DC with supplied credentials that pool is headed by the credentialed
+  `impacket-GetNPUsers`/`GetUserSPNs` (AS-REP/Kerberoast) of a totally different finding, which
+  then showed up under the guest-readable share ("eso no debería estar ahí"). Both findings now
+  attach their own real next step (browse the share by hand with `smbclient`) via `_attach_cmd`,
+  so quick-wins stops grafting the roast command onto them.
+
+- **Kerberos clock skew (`KRB_AP_ERR_SKEW`) silently killed credentialed AS-REP/Kerberoast.**
+  Seen live on a real HTB box (Fluffy): `impacket-GetUserSPNs`/`GetNPUsers` with a *valid* domain
+  credential returned "No entries found!" / `KRB_AP_ERR_SKEW (Clock skew too great)` purely
+  because the local clock was out of sync with the DC — indistinguishable from "no roastable
+  accounts" without detection. `fp_kerberos` now actually runs `ntpdate` (best-effort,
+  non-interactive `sudo -n`, with the manual suggestion kept as fallback) as a prerequisite
+  instead of only *suggesting* it, so the credentialed roast later in the SAME run doesn't fail
+  on skew. Both credentialed roast blocks now also detect `KRB_AP_ERR_SKEW`/`clock skew` in the
+  output and emit a "media" finding ("NO CONCLUYENTE — no lo des por limpio") plus a
+  resync-and-retry next step instead of reporting "0 hashes".
+
 ## [2.23.4] - 2026-12-10
 
 ### Fixed

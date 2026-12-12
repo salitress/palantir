@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.23.4"
+__version__ = "2.23.5"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -4288,12 +4288,35 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                         "   # identidad con contraseña vacía: enumera usuarios locales y RIDs por SAMR"])
             if re.search(r"\bREAD\b", out):
                 anon_readable = True
-                res["findings"].append(("alta", f"SMB: al menos un share legible (READ) vía {lbl}"))
+                _read_f = f"SMB: al menos un share legible (READ) vía {lbl}"
+                res["findings"].append(("alta", _read_f))
                 if spider_out == "":
                     spider_user, spider_out = user, out
+                # Sin un next-step explícito, este hallazgo (sin CVE/ataque fuerte en el texto)
+                # caía al fallback genérico de quick_wins/_cmds_for: "primeros N del pool
+                # combinado SMB+LDAP" — y ese pool, en un DC con credenciales aportadas, trae el
+                # Kerberoast/AS-REP CREDENCIALIZADO de LDAP (de un hallazgo totalmente distinto)
+                # por delante. Visto en vivo (HTB real, operador: "eso no debería estar ahí"): el
+                # share legible por guest mostraba 'impacket-GetNPUsers'/'GetUserSPNs' con una
+                # credencial de dominio real, sin ninguna relación con el share. _attach_cmd ata
+                # el paso de verdad (navegar el share a mano) a ESTE hallazgo.
+                _rshares = _smb_readable_shares(out)
+                if _rshares:
+                    _rauth = "-N" if not user else f"-U {shlex.quote(user + '%')}"
+                    _attach_cmd(res, _read_f, [
+                        f"smbclient {_rauth} //{ip}/{shlex.quote(_rshares[0])} -c 'recurse ON;prompt OFF;ls'"
+                        "   # navega el share a mano (NETLOGON/SYSVOL/Users primero) antes de automatizar nada"])
             if re.search(r"\bWRITE\b", out):
                 anon_readable = True
-                res["findings"].append(("alta", f"SMB: al menos un share escribible (WRITE) vía {lbl}"))
+                _write_f = f"SMB: al menos un share escribible (WRITE) vía {lbl}"
+                res["findings"].append(("alta", _write_f))
+                # Mismo motivo que arriba (READ): sin esto cae al mismo fallback de pool mezclado.
+                _wshares = _smb_readable_shares(out)   # WRITE casi siempre viene junto con READ
+                if _wshares:
+                    _wauth = "-N" if not user else f"-U {shlex.quote(user + '%')}"
+                    _attach_cmd(res, _write_f, [
+                        f"smbclient {_wauth} //{ip}/{shlex.quote(_wshares[0])} -c 'put test.txt test.txt'"
+                        "   # prueba de escritura real antes de plantar nada: confirma el share y si algo lo ejecuta (wwwroot/cron/script de login)"])
             if user == "" and re.search(r"Null Auth:\s*True", out, re.I):
                 # OJO: 'Null Auth:True' solo significa que el DC ACEPTA un bind nulo (lo hace casi
                 # TODO DC, incluso endurecidos), NO que autorice lectura anónima. Ponía
@@ -9944,10 +9967,10 @@ def fp_kerberos(ip, ports, services, host, deep, domain=None, base=None, has_cre
     # Reloj desincronizado con el DC es la causa nº1 de que CUALQUIER comando Kerberos de aquí
     # abajo (kerbrute, GetNPUsers, GetUserSPNs, secretsdump -k…) falle con KRB_AP_ERR_SKEW,
     # aunque las credenciales/el ataque sean correctos — Kerberos rechaza tickets con más de
-    # 5 min de diferencia (MaxClockSkew por defecto). Se sugiere UNA vez, primero, como
-    # prerrequisito de todo el bloque (pedido en vivo contra HTB Forest).
-    res["next"].append(
-        f"sudo ntpdate -u {ip}   # sincroniza tu reloj con el del DC ANTES de lo de abajo — Kerberos rechaza tickets si hay >5min de diferencia (MaxClockSkew por defecto)")
+    # 5 min de diferencia (MaxClockSkew por defecto). Se intenta sincronizar SOLO una vez, primero,
+    # como prerrequisito de todo el bloque (pedido en vivo contra HTB Forest/Fluffy) — ver
+    # _try_clock_sync: auto-sync best-effort, no interactivo, con sugerencia manual de fallback.
+    _try_clock_sync(res, ip)
     asrep_ya_sugerido = False
     if domain:
         _known_users = _read_ad_users(base) if base else []
@@ -13652,6 +13675,45 @@ def _count_roast(out):
     return len(re.findall(r"\$krb5(?:asrep|tgs)\$", out or ""))
 
 
+# GetUserSPNs/GetNPUsers (y cualquier auth Kerberos) rechazan el ticket con KRB_AP_ERR_SKEW si el
+# reloj LOCAL (el de quien corre palantir) y el del DC difieren más de ~5 min (MaxClockSkew por
+# defecto) — pasa ANTES de comprobar nada de la credencial/ataque, así que "0 hashes" aquí NO
+# significa "sin cuentas roasteables": es indistinguible de un negativo real sin esta detección.
+# Caso real (operador, HTB Fluffy): 1er intento "No entries found!"/KRB_AP_ERR_SKEW con una
+# credencial de dominio VÁLIDA; tras sincronizar el reloj a mano, 3 hashes Kerberoast de verdad.
+_KRB_SKEW_RE = re.compile(r"KRB_AP_ERR_SKEW|[Cc]lock skew too great", re.I)
+
+
+def _try_clock_sync(res, ip):
+    """Sincroniza el reloj LOCAL con el del DC ANTES de cualquier comando Kerberos (kerbrute,
+    GetNPUsers, GetUserSPNs…) de aquí en adelante. Antes esto SOLO se sugería como next-step
+    manual — pero la Fase 5d (GetNPUsers/GetUserSPNs CON credencial, más abajo en el MISMO run)
+    ya corre para cuando el operador llega a leer esa sugerencia: el roast/AS-REP de verdad se
+    perdía en SILENCIO (operador, HTB real: 1er intento 'No entries found!'/KRB_AP_ERR_SKEW con
+    una credencial válida; 3 hashes de verdad solo tras sincronizar el reloj A MANO y relanzar).
+    Se intenta UNA vez, de forma NO interactiva ('sudo -n': si no hay sudo cacheado, sudo falla
+    al momento — nunca se queda colgado el escaneo esperando una contraseña que nadie va a
+    teclear). Si falla (ntpdate no instalado, sin privilegio, sin red NTP…) se deja la MISMA
+    sugerencia manual de siempre, para que el operador lo haga él con su propia contraseña."""
+    if not have("ntpdate"):
+        res["next"].append(
+            f"sudo ntpdate -u {ip}   # instala ntpdate y sincroniza tu reloj con el del DC ANTES de lo de abajo — "
+            "Kerberos rechaza tickets si hay >5min de diferencia (MaxClockSkew por defecto)")
+        return False
+    cmd = ["ntpdate", "-u", ip] if is_root() else ["sudo", "-n", "ntpdate", "-u", ip]
+    rc, out = run_capture(cmd, timeout=15)
+    _step(res, " ".join(cmd), rc == 0, out,
+          note="sincroniza el reloj LOCAL con el del DC — prerrequisito silencioso de todo lo Kerberos de abajo")
+    if rc == 0:
+        res["findings"].append(("info",
+            "Reloj local sincronizado automáticamente con el DC (ntpdate) — prerrequisito de Kerberos ya cubierto"))
+        return True
+    res["next"].append(
+        f"sudo ntpdate -u {ip}   # la sincronización automática falló (sin sudo cacheado o sin red NTP) — "
+        "hazlo tú a mano ANTES de lo de abajo: Kerberos rechaza tickets si hay >5min de diferencia (MaxClockSkew por defecto)")
+    return False
+
+
 def _add_once(res, sev, text, marker, seen=None):
     """Añade un hallazgo salvo que ya exista otro cuyo texto contenga `marker` — evita
     duplicar el MISMO hallazgo cuando SMB y LDAP enumeran lo mismo en un DC. Por defecto
@@ -14768,6 +14830,12 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                            "vuelca hashes crackeables con hashcat/john" + (" — CORTADO por timeout" if rc is None else ""))
                 if n:
                     res["findings"].append(("alta", f"LDAP (cred {u}): {n} hash(es) de Kerberoast (cuentas con SPN) → {kerb_outfile} (crackear con hashcat){_kpart}"))
+                elif _KRB_SKEW_RE.search(out or ""):
+                    res["findings"].append(("media",
+                        f"LDAP (cred {u}): Kerberoast (GetUserSPNs) NO CONCLUYENTE — reloj local desincronizado "
+                        "con el DC (KRB_AP_ERR_SKEW/clock skew). NO significa que no haya cuentas con SPN: "
+                        "sincroniza el reloj y repite, no lo des por limpio."))
+                    res["next"].append(f"sudo ntpdate -u {ip} && {k_shown}   # repite tras sincronizar el reloj (clock skew detectado)")
             else:
                 res["next"].append(
                     f"{getuserspns} DOMINIO/{shlex.quote(u)}:'<pass>' -request -dc-ip {ip} -outputfile {kerb_outfile}   "
@@ -14800,6 +14868,12 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                            "dominio (no depende de wordlist) — vuelca hashes crackeables con hashcat/john" + (" — CORTADO por timeout" if rc is None else ""))
                 if n:
                     res["findings"].append(("alta", f"LDAP (cred {u}): {n} hash(es) de AS-REP (cuentas sin preauth) → {asrep_outfile} (crackear con hashcat){_gpart}"))
+                elif _KRB_SKEW_RE.search(out or ""):
+                    res["findings"].append(("media",
+                        f"LDAP (cred {u}): AS-REP roast (GetNPUsers) NO CONCLUYENTE — reloj local desincronizado "
+                        "con el DC (KRB_AP_ERR_SKEW/clock skew). NO significa que no haya cuentas sin preauth: "
+                        "sincroniza el reloj y repite, no lo des por limpio."))
+                    res["next"].append(f"sudo ntpdate -u {ip} && {g_shown}   # repite tras sincronizar el reloj (clock skew detectado)")
             else:
                 res["next"].append(
                     f"{getnpusers} DOMINIO/{shlex.quote(u)}:'<pass>' -request -dc-ip {ip} -outputfile {asrep_outfile}   "
@@ -21291,6 +21365,37 @@ def selftest():
         globals()["run_capture"] = _real_rc_ce
     assert not any("PSO" in t or "SO obsoleto" in t for _s, t in _ceres3["findings"])
 
+    # Clock skew (KRB_AP_ERR_SKEW): un Kerberoast/AS-REP CON credencial real que falla por reloj
+    # desincronizado NO debe reportarse como "0 hashes/sin cuentas" — es indistinguible de un
+    # negativo real sin esta detección. Caso real (HTB Fluffy): 1er intento "No entries found!"/
+    # KRB_AP_ERR_SKEW con fluffy.htb/j.fleischman (credencial VÁLIDA); tras sincronizar el reloj
+    # a mano, 3 hashes de verdad (operador: "ya que el as rep y el kerberoast lo debería de haber
+    # hecho palantir").
+    def _fake_ce_skew(cmd, timeout=None, quiet=False, **kw):
+        if cmd[0] == "ldapsearch":
+            return 0, ""
+        if "-M" in cmd and "maq" in cmd:
+            return 0, "MachineAccountQuota: 10"
+        if cmd[0].startswith("GetUserSPNs") or cmd[0].startswith("GetNPUsers"):
+            return 1, ("Impacket v0.13.1 - Copyright Fortra, LLC and its affiliated companies\n\n"
+                       "[-] CCache file is not found. Skipping...\n"
+                       "[-] Kerberos SessionError: KRB_AP_ERR_SKEW(Clock skew too great)")
+        return 0, "LDAP 10.0.0.1 389 DC01 [*] ok"
+    globals()["run_capture"] = _fake_ce_skew
+    _ceres_skew = _fp("reuse-ldap", "x", [389])
+    try:
+        _creds_enum(_ceres_skew, "FAKE_NXC", "ldap", "10.0.0.1", "j.fleischman", "J0elTHEM4n1990!", False, False, True,
+                   389, 389, None, domain="fluffy.htb")
+    finally:
+        globals()["run_capture"] = _real_rc_ce
+    assert any(s == "media" and "Kerberoast" in t and "NO CONCLUYENTE" in t and "clock skew" in t
+               for s, t in _ceres_skew["findings"]), _ceres_skew["findings"]
+    assert any(s == "media" and "AS-REP roast" in t and "NO CONCLUYENTE" in t and "clock skew" in t
+               for s, t in _ceres_skew["findings"]), _ceres_skew["findings"]
+    assert not any("hash(es) de Kerberoast" in t or "hash(es) de AS-REP" in t for _s, t in _ceres_skew["findings"])
+    assert any("sudo ntpdate -u 10.0.0.1 &&" in n and "GetUserSPNs" in n for n in _ceres_skew["next"]), _ceres_skew["next"]
+    assert any("sudo ntpdate -u 10.0.0.1 &&" in n and "GetNPUsers" in n for n in _ceres_skew["next"]), _ceres_skew["next"]
+
     # Backup Operators + SeBackupPrivilege (operator-asked, caso real: zximena448 con 'nxc smb IP
     # -u zximena448 -p internet -M backup_operator' volcó SAM/SECURITY/SYSTEM sin ser admin de
     # dominio — palantir no lo detectaba). Si la credencial aportada está entre los miembros:
@@ -25055,16 +25160,47 @@ def selftest():
     finally:
         globals()["_bin_with_sudo_fallback"] = _real_bwsf
     # fp_kerberos: el next-step de AS-REP roast/Kerberoasting usa el nombre YA RESUELTO, no
-    # el "GetNPUsers.py"/"GetUserSPNs.py" fijo de siempre.
+    # el "GetNPUsers.py"/"GetUserSPNs.py" fijo de siempre. have()=False fuerza el fallback
+    # manual de _try_clock_sync (determinista, sin tocar el reloj real de la máquina del test).
     globals()["_bin_with_sudo_fallback"] = lambda names, **kw: f"impacket-{names[0].split('-', 1)[-1]}" if names[0].startswith("impacket-") else None
+    _real_have_kb = have
+    globals()["have"] = lambda name: False
     try:
         _kb_fpr = fp_kerberos("10.0.0.1", [{"port": 88, "name": "kerberos-sec", "scripts": {}}],
                               [{"port": 88, "name": "kerberos-sec", "scripts": {}}], {}, False)
     finally:
         globals()["_bin_with_sudo_fallback"] = _real_bwsf
+        globals()["have"] = _real_have_kb
     assert any("impacket-GetNPUsers " in n for n in _kb_fpr["next"]), _kb_fpr["next"]
     assert any("impacket-GetUserSPNs " in n for n in _kb_fpr["next"]), _kb_fpr["next"]
     assert not any("GetNPUsers.py" in n or "GetUserSPNs.py" in n for n in _kb_fpr["next"])
+    # _try_clock_sync: ntpdate SÍ instalado + sudo -n OK → sincroniza SOLA, sin dejar la
+    # sugerencia manual (ya no hace falta) y sin colgarse pidiendo contraseña (operador, HTB
+    # real: "pon que siempre sincronice... si no hay cosas que no funcionarán").
+    globals()["have"] = lambda name: name == "ntpdate"
+    _real_rc_kb, _real_isroot_kb = run_capture, is_root
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, "11 Dec 03:00:00 ntpdate[1]: step time server 10.0.0.1 offset 0.123456 sec")
+    globals()["is_root"] = lambda: False
+    try:
+        _kb_sync_ok = fp_kerberos("10.0.0.1", [{"port": 88, "name": "kerberos-sec", "scripts": {}}],
+                                  [{"port": 88, "name": "kerberos-sec", "scripts": {}}], {}, False)
+    finally:
+        globals()["have"], globals()["run_capture"], globals()["is_root"] = _real_have_kb, _real_rc_kb, _real_isroot_kb
+    assert any("sincronizado automáticamente" in t for _s, t in _kb_sync_ok["findings"]), _kb_sync_ok["findings"]
+    assert not any(n.startswith("sudo ntpdate -u ") for n in _kb_sync_ok["next"]), _kb_sync_ok["next"]
+    assert any(c["cmd"] == "sudo -n ntpdate -u 10.0.0.1" for c in _kb_sync_ok["steps"]), _kb_sync_ok["steps"]
+    # ntpdate instalado pero la sincronización falla (sin sudo cacheado/sin red NTP): se deja
+    # la sugerencia manual de siempre, como antes de este cambio.
+    globals()["have"] = lambda name: name == "ntpdate"
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (1, "sudo: a password is required")
+    globals()["is_root"] = lambda: False
+    try:
+        _kb_sync_fail = fp_kerberos("10.0.0.1", [{"port": 88, "name": "kerberos-sec", "scripts": {}}],
+                                    [{"port": 88, "name": "kerberos-sec", "scripts": {}}], {}, False)
+    finally:
+        globals()["have"], globals()["run_capture"], globals()["is_root"] = _real_have_kb, _real_rc_kb, _real_isroot_kb
+    assert not any("sincronizado automáticamente" in t for _s, t in _kb_sync_fail["findings"])
+    assert any("sincronización automática falló" in n for n in _kb_sync_fail["next"]), _kb_sync_fail["next"]
 
     # fp_adws: puerto 9389 (mc-nmf) → finding de DC + next-steps (PowerShell AD + SoaPy).
     # Caso con LDAP TAMBIÉN abierto en el host: ADWS es redundante con fp_ldap → severidad
@@ -25687,6 +25823,7 @@ def selftest():
     _kb_dir = Path(tempfile.mkdtemp())
     _real_kbbin = globals()["_kerbrute_bin"]; _real_wl = globals()["_userenum_wordlist"]
     _real_bwsf3 = globals()["_bin_with_sudo_fallback"]
+    _real_have_kb3 = have
     _kb_cmds = []
 
     def _fake_kb_rc(cmd, timeout=None, quiet=False, **kw):
@@ -25695,6 +25832,10 @@ def selftest():
     globals()["_kerbrute_bin"] = lambda: "FAKE_KERBRUTE"
     globals()["_userenum_wordlist"] = lambda arg=None: "/tmp/fake-users.txt"
     globals()["run_capture"] = _fake_kb_rc
+    # have()=False fuerza el fallback manual de _try_clock_sync (determinista con/sin ntpdate
+    # instalado en la máquina que corre el test) y evita que _fake_kb_rc confunda un intento
+    # real de 'sudo -n ntpdate' con la salida mockeada de kerbrute.
+    globals()["have"] = lambda name: False
     # impacket-scripts "instalado" (mockeado): el next-step de AS-REP roast con usuarios YA
     # encontrados (_kerbrute_userenum) debe usar el nombre RESUELTO, no "GetNPUsers.py" fijo —
     # mismo bug real confirmado por un operador en Kali que _impacket_suggest_bin de más arriba.
@@ -25735,8 +25876,11 @@ def selftest():
     assert any("-M timeroast" in n and "rids=500-2000" in n for n in _kbres["next"]), _kbres["next"]
     # sin dominio resuelto: NO ejecuta kerbrute, deja la sugerencia con placeholder DOMINIO
     _kb_cmds.clear()
-    _kbres2 = fp_kerberos("10.0.0.1", [{"port": 88, "name": "kerberos-sec", "scripts": {}}],
-                          [{"port": 88, "name": "kerberos-sec", "scripts": {}}], {}, False)
+    try:
+        _kbres2 = fp_kerberos("10.0.0.1", [{"port": 88, "name": "kerberos-sec", "scripts": {}}],
+                              [{"port": 88, "name": "kerberos-sec", "scripts": {}}], {}, False)
+    finally:
+        globals()["have"] = _real_have_kb3
     assert _kb_cmds == [] and any("DOMINIO" in n for n in _kbres2["next"])
 
     # P6 (operator-asked, run real): en automático se corren DOS listas curadas (jsmith +
