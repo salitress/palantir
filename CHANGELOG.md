@@ -6,6 +6,69 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.24.0] - 2026-12-12
+
+Lote de 8 puntos (N1–N8) salidos de probar en HTB (Trick, Fluffy, Jeeves).
+
+### Added
+
+- **Enumeración DNS reforzada: PTR reverso + hostnames del volcado AXFR (N2).** Antes el footprint
+  DNS dependía de que el AXFR transfiriera para sacar nombres. Ahora `fp_dns` hace también un PTR
+  reverso (`dig -x IP @IP +short`) que, en un DNS interno, revela el dominio real (visto en Trick:
+  `trick.htb`) y alimenta el AXFR que ya existía; y del propio volcado AXFR se extraen los
+  hostnames en-zona (`_dns_zone_hostnames`, p. ej. `preprod-payroll.trick.htb`, saltándose el
+  apex y los artefactos AD). Todo lo descubierto se propaga por `active_subdomains` → candidatos a
+  `/etc/hosts` + vhost fuzzing. Parsers puros con selftests (PTR, zone-hostnames, e2e).
+
+- **Dalfox: recomendación recommend-only de XSS tras el crawl (N7).** Cuando `--crawl` (katana)
+  destapa parámetros GET o formularios, se emite una cadena de pasos con **Dalfox** (hahwul/dalfox,
+  hoy el estándar en bug bounty para XSS): barrido `katana … | dalfox scan`, puntos GET concretos
+  y blind/stored XSS (`-b`). Sintaxis **Dalfox v3** (`dalfox scan`, que autodetecta URL/fichero/
+  stdin; sin el ya extinto `--deep-domxss`, con `--analyze-external-js` para DOM-XSS por AST).
+  palantir NUNCA lo ejecuta — solo lo sugiere. Registrado en el preflight (apt `dalfox` en Kali).
+
+- **PKINITtools como fallback manual de `certipy auth` (N8).** Tras explotar una plantilla AD CS
+  (par `certipy req`/`auth`), se añade en los pasos la cadena MANUAL de PKINITtools (dirkjanm):
+  `gettgtpkinit.py` (.pfx → TGT) → `getnthash.py` (TGT → hash NT, UnPAC a mano) para cuando el
+  UnPAC interno de `certipy auth` falla — lo más típico, desfase de reloj `KRB_AP_ERR_SKEW` (con
+  recordatorio de `ntpdate`) o un DC parcheado. Va en `next[]`, no en los quick-wins: el camino
+  primario sigue siendo el par certipy req/auth. Recommend-only.
+
+### Fixed
+
+- **Comandos `certipy` no pasteables en Kali + flag de hash incorrecto (N1).** (a) Las sugerencias
+  de certipy interpolaban el secreto en forma nxc (`-H …`) en vez de la forma certipy (`-hashes
+  …`). (b) Kali instala el binario como **`certipy-ad`** (pip lo instala como `certipy`), pero los
+  comandos mostrados lo escribían siempre `certipy` → en Kali `command not found` (visto en
+  Fluffy). `_creds_enum` reescribe ahora el binario MOSTRADO al realmente detectado por
+  `certipy_bin()`, solo en los comandos pasteables (nunca en las claves de los hallazgos).
+
+- **Web en varios puertos: el informe solo mostraba el último (N3).** `_group_footprints_by_
+  protocol` usaba `"web"` como clave de grupo, así que un 2º puerto web pisaba al 1º y el informe
+  perdía todos los puertos web menos el último (visto en Jeeves: 80 + 50000 → solo salía 50000).
+  La clave pasa a ser `web:{puerto}`. De paso, el título vuelve a llevar el host
+  (`Web http://host:puerto`, antes `http://:puerto`).
+
+- **Fugas de etiquetas HTML en el texto de los pasos/hallazgos (N4).** Varios textos llevaban
+  etiquetas HTML REALES (`<iframe>`, `<p>`, `<u>`, `<sub>`, `<col>`, `<script>`) que los visores
+  de markdown / la terminal web / el render del chat interpretaban o se tragaban (el `<iframe>`
+  desaparecía: "embebible en un  ajeno"). Sustituidas por texto plano ("iframe", "contraseña",
+  "usuario", "SUBZONA", "COLECCION", "SCRIPT.cgi"). El `report.html` en sí ya escapaba bien
+  (`&lt;iframe&gt;`): el síntoma era el render en terminal/markdown. Guard de regresión en selftest.
+
+### Changed
+
+- **sqlmap: auto-descubrimiento de parámetros SIEMPRE primero (N6).** `_sqli_recos` emite ahora,
+  antes de los sqlmap dirigidos, una línea de descubrimiento `sqlmap -u BASE --crawl=2 --forms
+  --batch --random-agent` para que sqlmap recorra el sitio y encuentre él los puntos inyectables
+  (endpoints JS/SPA, params ocultos, formularios tras login) que katana pueda haber perdido.
+
+- **Ayuda (`-h`) más limpia: flags default-on ocultos (N5).** `--aggressive` y `--udp` van ON por
+  defecto, así que su variante de ACTIVAR es un no-op que solo confundía en la ayuda → ahora con
+  `argparse.SUPPRESS` (siguen parseando, útil para forzarlas en `~/.palantirrc` por encima de un
+  `--no-*`). La nota "ON por defecto" se trasladó a `--no-aggressive`/`--no-udp`, que son los que
+  de verdad cambian el comportamiento.
+
 ## [2.23.5] - 2026-12-12
 
 ### Fixed
