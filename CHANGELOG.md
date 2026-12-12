@@ -6,6 +6,78 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.25.0] - 2026-12-12
+
+Lote salido de dos runs reales en HTB (tombwatcher, administrator): 6 bugs de campo
+reportados por el operador (F1–F7), una mejora de recomendaciones de BloodHound, lectura
+automática de gMSA, el arreglo de `ntpdate`, y 7 bugs/mejoras más (H1–H5, M1, M2) de una
+auditoría a fondo de las carpetas de salida.
+
+### Added
+
+- **Lectura automática de gMSA (`nxc ldap --gmsa`), solo lectura.** Si la credencial de dominio
+  puede leer el *managed password* de alguna gMSA (Group Managed Service Account), nxc devuelve su
+  **hash NT directo** — no hay nada que crackear: la contraseña la gestiona el KDS (120–240 chars).
+  Se emite un hallazgo `critica` con el paso concreto de *pass-the-hash* (`nxc smb -u 'CUENTA$' -H …`
+  para ver dónde es admin; evil-winrm casi siempre falla en cuentas `$`). Espeja el bloque de LAPS,
+  mismo patrón de delegación mal hecha. Parser puro `_parse_gmsa_hits` con selftest.
+
+### Fixed
+
+- **`ntpdate` fallaba en Kali actual: fuera el flag `-u` (reportado en vivo).** En el `ntpdate` de
+  ntpsec (un wrapper de `ntpdig`) el flag `-u` da `no eligible servers` y la sincronización del reloj
+  falla; sin él funciona. En el `ntpdate` clásico `-u` solo forzaba un puerto de origen no privilegiado,
+  irrelevante aquí (palantir corre como root y abre el 123 sin problema). Se quita `-u` tanto del comando
+  que ejecuta palantir como de todas las sugerencias (`sudo ntpdate IP`).
+
+- **AS-REP roast salía como quick-win en vez de ejecutarse (F1).** El hallazgo de kerbrute userenum baja
+  a `media` y deja de inyectarse en los quick-wins; el roast real ya corre en la Fase 5d.
+
+- **`evil-winrm` mostraba el usuario equivocado tras `--resume` (F3) + causa raíz (F7).** Las ramas Pwn3d!
+  ahora adjuntan su PROPIA credencial, y `_cmd_for` (el vínculo hallazgo→comando) se **persiste a través
+  de `--resume`** (se serializa como `cmd_for` y se rehidrata) — era el origen real del injerto de comandos.
+
+- **`certipy find` ejecutaba un `-silent` inexistente en 5.x (F4).** Eliminado del comando que se ejecuta.
+
+- **nxc pedía `Password:` interactivo a mitad del run (F5).** `stdin=/dev/null` en los 3 lanzadores de
+  subprocess: ningún hijo vuelve a bloquear el escaneo esperando una contraseña por teclado.
+
+- **DomainDnsZones/ForestDnsZones tratados como targets/vhosts (F6 + H2).** Las particiones DNS que AD
+  autogenera (apuntan al propio DC) ya no generan symlinks, ni salen como "subdominio que resuelve de
+  verdad", ni se mandan a `/etc/hosts`, ni entran en el fuzzing de vhosts. Se filtran con el mismo
+  `_is_ad_dns_artifact` en todos los puntos (hallazgo, lista única de hostnames, symlinks).
+
+- **Base DN LDAP mal formado en el Kerberoast manual (H1).** El next-step de `ldapsearch` emitía
+  `-b 'DC=DOMINIO,DC=LOCAL'`, que el relleno dejaba en `DC=tombwatcher.htb,DC=LOCAL` → `No such object`.
+  Ahora usa un placeholder `<BASEDN>` que se parte en componentes (`DC=tombwatcher,DC=htb`).
+
+- **Hallazgo de ffuf duplicado 2–3× tras `--resume` (H3).** El footprint web se recargaba con sus hallazgos
+  ffuf previos y se re-extendía en cada pasada. Ahora es idempotente: se quitan los ffuf previos de ese
+  puerto antes de reponer los frescos.
+
+- **Contradicción "Nikto 80: 19 ítems" + "No se lanzó nikto" en el mismo informe (H4).** El ledger de
+  cobertura miraba el flag del run ACTUAL, que tras un `--resume` puede estar en False aunque el escaneo sí
+  se hiciera. Ahora, si un escáner (nikto/nuclei/ffuf/WPScan) dejó hallazgos, no se marca como "no lanzado".
+
+- **Credencial a medias `-u <user> -p PASS` en varios next-steps LDAP (H5).** BloodHound, ldeep, `-M sccm`,
+  `-M adcs` y el msf `ldap_esc` mostraban el usuario real pero un `PASS` literal que no autentica. Ahora se
+  rellena la credencial de verdad (respeta `--hide-secrets`); con hash, el `-M adcs`/nxc usan `-H`.
+
+- **Nombres de scripts impacket no pasteables en Kali (M1).** `addcomputer.py`/`rbcd.py`/`dacledit.py` pasan
+  por `_impacket_suggest_bin` → `impacket-addcomputer`/… en Kali (y caen a `.py` con el repo clonado), igual
+  que GetNPUsers/GetUserSPNs.
+
+- **Ruido de searchsploit en el banner ADWS (M2).** `.NET Message Framing` (ADWS 9389/mc-nmf de un DC)
+  reducido a `.NET` colaba 269 exploits sin relación como hallazgo `alta`. `.net` se añade a los vendors
+  genéricos: solo se busca el producto completo (0 hits reales).
+
+### Changed
+
+- **Recomendaciones de BloodHound: alternativas a `net rpc` desde Linux.** Donde BloodHound sugiere
+  `net rpc group addmem`/`net rpc password` (que suele dar `NT_STATUS_ACCESS_DENIED` desde Linux) se añaden
+  las alternativas con impacket/ldapmodify/bloodyAD (dacledit, owneredit, changepasswd) y el aviso del
+  `ACCESS_DENIED`, para las aristas AddSelf/WriteDacl/WriteOwner/ForceChangePassword.
+
 ## [2.24.0] - 2026-12-12
 
 Lote de 8 puntos (N1–N8) salidos de probar en HTB (Trick, Fluffy, Jeeves).
