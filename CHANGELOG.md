@@ -6,6 +6,36 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.30.2] - 2026-12-14
+
+Dos bugs/gaps más, reportados en vivo contra HTB Voleur en el mismo run que destapó el de
+2.30.1 (`--resume` justo tras actualizar la versión, más una captura del informe mostrando el
+fallo WinRM de las tres credenciales `svc_winrm`/`svc_ldap`/`svc_iis`).
+
+### Fixed
+
+- **`--resume` dejaba hallazgos duplicados/obsoletos para la misma credencial tras un cambio de
+  versión.** `_merge_creds_provided_footprint` deduplicaba por texto exacto (`_norm_finding_key`),
+  así que el hallazgo VIEJO (con la redacción de antes de 2.30.1) y el NUEVO (con la redacción de
+  2.30.1) convivían para la misma credencial `svc_winrm`, porque el texto había cambiado entre
+  versiones. Ahora `_finding_cred_users` extrae el usuario citado entre `«…»` en cada hallazgo
+  per-credencial y el merge descarta cualquier hallazgo VIEJO cuya credencial también aparezca en
+  algún hallazgo NUEVO — sin importar si la redacción coincide o no.
+- **Fallos de WinRM pasaban en silencio cuando nxc no puede hablar Kerberos.** El módulo WinRM de
+  nxc/netexec no sabe hablar Kerberos (limitación propia, no del DC) y falla con "This may indicate
+  NTLM is not supported and nxc / winrm only support NTLM currently" — un texto que
+  `_ntlm_restricted_indeterminate` no reconoce (no es `STATUS_NOT_SUPPORTED`). Resultado: ni
+  reintento por Kerberos ni hallazgo alguno, aunque la MISMA credencial ya estuviera confirmada
+  válida por Kerberos vía LDAP/SMB en el mismo run. Nuevo `_winrm_ntlm_only_indeterminate` detecta
+  este texto y añade un aviso (una vez por protocolo) explicando que el fallo es una limitación de
+  la herramienta, no prueba de que la credencial esté mal.
+- **El next-step de WinRM por Kerberos sugería un comando que SIEMPRE falla.** Cuando una
+  credencial solo autenticaba por Kerberos (NTLM restringido), `_cred_use_cmd` sugería `nxc winrm
+  … -k` como "confirmación" — pero el punto anterior ya deja claro que esto nunca funciona contra
+  WinRM. Ahora sugiere la cadena que SÍ funciona (confirmada en vivo): `impacket-getTGT` para sacar
+  el TGT, `export KRB5CCNAME=…`, y `evil-winrm -i DC -u USER -r REALM -K user.ccache` (ticket, no
+  contraseña — evil-winrm no tiene flujo Kerberos propio con contraseña).
+
 ## [2.30.1] - 2026-12-13
 
 Reportado en vivo contra HTB Voleur: la credencial aportada `svc_winrm` fue rechazada por NTLM
