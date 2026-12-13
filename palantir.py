@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.28.1"
+__version__ = "2.28.2"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -3179,6 +3179,59 @@ def _rdp_credssp_indeterminate(np, out):
     """¿Esta salida de nxc es el fallo de verificación CredSSP de aardwolf, no un rechazo real de
     la credencial? Solo aplica a RDP (otros protocolos no pasan por aardwolf). Puro → testeable."""
     return np == "rdp" and bool(_RDP_CREDSSP_FAIL_RX.search(out or ""))
+
+
+# Mismo patrón que CredSSP/aardwolf de arriba, pero en SMB/LDAP/WinRM/MSSQL: STATUS_NOT_SUPPORTED
+# NO es un STATUS_LOGON_FAILURE normal. Caso real (operador, HTB Voleur): 'nxc smb IP -u
+# ryan.naylor -p HollowOct31Nyt' → 'STATUS_NOT_SUPPORTED (The request is not supported.)' con la
+# credencial CORRECTA (confirmada después por Kerberos). nxc negocia NTLM por defecto; si el DC
+# tiene NTLM restringido/deshabilitado (GPO 'Network security: Restrict NTLM: NTLM authentication
+# in this domain' → Deny all/Deny some), el servidor rechaza el SSP con este status ANTES de
+# comprobar la contraseña — no se puede descartar la credencial como mala sin reintentar por
+# Kerberos. Solo aplica con dominio (Restrict NTLM es una GPO de dominio; una cuenta LOCAL no pasa
+# por Kerberos, así que --local-auth queda fuera — lo filtra el llamante, no esta función).
+_NTLM_NOT_SUPPORTED_RE = re.compile(r"STATUS_NOT_SUPPORTED", re.I)
+_NTLM_RESTRICTED_PROTOS = ("smb", "ldap", "winrm", "mssql")
+
+
+def _ntlm_restricted_indeterminate(np, out):
+    """¿Esta salida de nxc es el rechazo típico de NTLM restringido/deshabilitado por GPO en el DC
+    (STATUS_NOT_SUPPORTED), no un rechazo real de la credencial? Solo en los protocolos donde nxc
+    negocia NTLM por defecto (Kerberos no pasa por aquí). Puro → testeable sin red."""
+    return np in _NTLM_RESTRICTED_PROTOS and bool(_NTLM_NOT_SUPPORTED_RE.search(out or ""))
+
+
+def _nxc_kerberos_retry_cmd(nxc, np, ip, user, secret, is_hash, domain):
+    """Next-step CONCRETO para reintentar por Kerberos tras un STATUS_NOT_SUPPORTED (ver
+    _ntlm_restricted_indeterminate). Confirmado en vivo, HTB Voleur ('ryan.naylor:HollowOct31Nyt'
+    — credencial CORRECTA): lo que hace falta ANTES de que '-k' funcione es 1) /etc/krb5.conf con
+    el REALM (en mayúsculas) y 'kdc'/'admin_server' apuntando al FQDN del DC, y 2) el reloj
+    sincronizado ('ntpdate'/'rdate -n' — Kerberos es muy sensible al desfase); hecho esto, la IP
+    SOLA como target de nxc SÍ vale (no hace falta FQDN como target, ni '--kdcHost': con
+    dns_lookup_kdc=false en krb5.conf nxc ya saca el KDC de ahí). El FQDN del DC solo hace falta
+    DENTRO de krb5.conf — si el DNS del operador no lo resuelve (fuera de la VPN de un lab con
+    DNS propio), el /etc/hosts de abajo lo cubre. 'NETBIOS-DEL-DC' es el mismo placeholder que
+    netbios_computer_name/_fill_netbios_placeholder ya rellenan con el nombre NetBIOS real de ESTE
+    objetivo (capturado en la Fase 2; si no se rellenó, sustitúyelo a mano por el hostname del
+    DC). Un hash NT también sirve de clave RC4 para el AS-REQ, por eso is_hash no cambia el flag
+    de Kerberos, solo -H/-p. Respeta --hide-secrets vía _sec_disp."""
+    auth = f"-H {_sec_disp(secret, True)}" if is_hash else f"-p {_sec_disp(secret)}"
+    dom = domain or "DOMINIO"
+    realm = dom.upper()
+    fqdn = f"NETBIOS-DEL-DC.{dom}"
+    return (
+        "STATUS_NOT_SUPPORTED con NTLM puede significar NTLM restringido/deshabilitado en el DC "
+        "('Network security: Restrict NTLM'), NO credencial inválida — reintenta por Kerberos "
+        "(confirmado en vivo, HTB Voleur; la IP sola como target YA vale una vez hecho esto): "
+        f"echo '{ip} {fqdn} {dom}' | sudo tee -a /etc/hosts   # por si el DNS no resuelve {fqdn}\n"
+        "&& sudo tee /etc/krb5.conf > /dev/null <<KRB5EOF\n"
+        f"[libdefaults]\n    default_realm = {realm}\n    dns_lookup_realm = false\n"
+        "    dns_lookup_kdc = false\n\n"
+        f"[realms]\n    {realm} = {{\n        kdc = {fqdn}\n        admin_server = {fqdn}\n    }}\n\n"
+        f"[domain_realm]\n    .{dom} = {realm}\n    {dom} = {realm}\n"
+        "KRB5EOF\n"
+        f"&& sudo ntpdate {ip}\n"
+        f"&& {nxc} {np} {ip} -u {shlex.quote(user)} {auth} -k")
 
 
 def _nxc_has_data(out):
@@ -16873,6 +16926,13 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                         f"xfreerdp /v:{ip} /u:{u} {'/pth:' + _sec_disp(secret, True) if ch else '/p:' + _sec_disp(secret)} "
                         "/sec:rdp /cert:ignore   # verifica a mano: nxc (aardwolf) puede dar un falso negativo "
                         "CredSSP/TLS contra RDP legacy (/sec:rdp fuerza seguridad RDP clásica, sin NLA/CredSSP)")
+                if not (ok or pwn) and not local_auth and _ntlm_restricted_indeterminate(np, safe_out):
+                    res["findings"].append(("media",
+                        f"{np.upper()}: nxc rechazó la credencial reutilizada «{cred_disp}» con STATUS_NOT_SUPPORTED — "
+                        "NO la des por inválida: suele indicar NTLM restringido/deshabilitado en el DC ('Network "
+                        "security: Restrict NTLM'), que solo acepta Kerberos (nxc negocia NTLM por defecto salvo "
+                        "que se pida '-k')."))
+                    res["next"].append(_nxc_kerberos_retry_cmd(nxc, np, ip, u, secret, ch, domain))
                 if not (ok or pwn):
                     continue
                 progressed = True
@@ -17235,6 +17295,13 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                     f"xfreerdp /v:{ip} /u:{u} {xf_auth} /sec:rdp /cert:ignore   # verifica a mano: nxc "
                     "(aardwolf) puede dar un falso negativo CredSSP/TLS contra RDP legacy (/sec:rdp fuerza "
                     "seguridad RDP clásica, sin NLA/CredSSP; FreeRDP sí lo maneja bien)")
+            if not ok and not local_auth and _ntlm_restricted_indeterminate(np, out):
+                res["findings"].append(("media",
+                    f"{np.upper()}: nxc rechazó la credencial aportada «{masked}» con STATUS_NOT_SUPPORTED — "
+                    "NO la des por inválida: suele indicar NTLM restringido/deshabilitado en el DC ('Network "
+                    "security: Restrict NTLM'), que solo acepta Kerberos (nxc negocia NTLM por defecto salvo "
+                    "que se pida '-k')."))
+                res["next"].append(_nxc_kerberos_retry_cmd(nxc, np, ip, u, p, is_hash, domain))
             pwn = bool(re.search(r"\(Pwn3d!\)", out))
             tried.add((u, p, is_hash, np))
             if ok or pwn:   # credencial válida → al pool de retroalimentación
@@ -20781,6 +20848,26 @@ def selftest():
         "RDP 10.129.1.42 3389 WIN [-] None\\KioskUser:K!0sk2026# "
         "(Server refused our connection request! Reason: SSL_NOT_ALLOWED_BY_SERVER)") is True
     assert _rdp_credssp_indeterminate("smb", "SSL_NOT_ALLOWED_BY_SERVER") is False   # solo aplica a RDP
+    # _ntlm_restricted_indeterminate + _nxc_kerberos_retry_cmd: STATUS_NOT_SUPPORTED en SMB/LDAP/
+    # WinRM/MSSQL NO es un STATUS_LOGON_FAILURE normal. Caso real (HTB Voleur, en vivo):
+    # 'ryan.naylor:HollowOct31Nyt' (CORRECTA, confirmada después) dio este error con NTLM — el DC
+    # tenía NTLM restringido (GPO 'Restrict NTLM'); con /etc/krb5.conf + reloj sincronizado + '-k'
+    # la MISMA IP como target (sin FQDN, sin --kdcHost, sin -d) autenticó.
+    assert _ntlm_restricted_indeterminate(
+        "smb", "SMB 10.0.0.1 445 DC [-] voleur.htb\\ryan.naylor:HollowOct31Nyt "
+        "STATUS_NOT_SUPPORTED (The request is not supported.)") is True
+    assert _ntlm_restricted_indeterminate("smb", "SMB 10.0.0.1 445 DC [-] STATUS_LOGON_FAILURE") is False   # rechazo normal
+    assert _ntlm_restricted_indeterminate("rdp", "STATUS_NOT_SUPPORTED") is False   # RDP no pasa por aquí
+    assert _ntlm_restricted_indeterminate("ldap", "STATUS_NOT_SUPPORTED") is True
+    assert _ntlm_restricted_indeterminate("smb", "") is False
+    _krb_retry = _nxc_kerberos_retry_cmd("nxc", "smb", "10.129.232.130", "ryan.naylor",
+                                          "HollowOct31Nyt", False, "voleur.htb")
+    assert "/etc/krb5.conf" in _krb_retry and "default_realm = VOLEUR.HTB" in _krb_retry, _krb_retry
+    assert "kdc = NETBIOS-DEL-DC.voleur.htb" in _krb_retry, _krb_retry
+    assert "sudo ntpdate 10.129.232.130" in _krb_retry, _krb_retry
+    # IP sola como target, sin '--kdcHost'/'-d' (confirmado en vivo que sobran una vez krb5.conf+reloj están listos)
+    assert "nxc smb 10.129.232.130 -u ryan.naylor -p HollowOct31Nyt -k" in _krb_retry, _krb_retry
+    assert "--kdcHost" not in _krb_retry and " -d " not in _krb_retry, _krb_retry
     # provided_creds_check (1-a-1): el CredSSP de aardwolf por RDP genera un hallazgo 'media' +
     # next-step de verificación manual con xfreerdp, en vez de descartar la credencial en silencio
     # como si fuera un rechazo real (antes: ok=False y punto, sin ninguna señal distinta).
@@ -20820,6 +20907,25 @@ def selftest():
         globals()["nxc_bin"], globals()["run_capture"] = _real_nxc_bin_rdp, _real_rc_rdp
     _rdp_fp2 = next(r for r in _rdp_res2 if r["proto"] == "reuse-rdp")
     assert not any("CredSSP" in t for _s, t in _rdp_fp2["findings"])
+    # provided_creds_check (1-a-1): STATUS_NOT_SUPPORTED en SMB → hallazgo 'media' + next-step de
+    # reintento por Kerberos (NTLM restringido en el DC), en vez de descartar la credencial en
+    # silencio como si fuera un rechazo real. Caso real (HTB Voleur): 'ryan.naylor:HollowOct31Nyt'
+    # era la credencial CORRECTA (confirmada después con /etc/krb5.conf + ntpdate + 'nxc smb -k').
+    _real_nxc_bin_ns, _real_rc_ns = nxc_bin, run_capture
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (
+        1, "SMB         10.129.232.130  445    DC               [-] voleur.htb\\ryan.naylor:HollowOct31Nyt "
+        "STATUS_NOT_SUPPORTED (The request is not supported.)")
+    try:
+        _ns_res = provided_creds_check("10.129.232.130", [{"port": 445, "name": "microsoft-ds"}],
+                                        [("ryan.naylor", "HollowOct31Nyt")], domain="voleur.htb")
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _real_nxc_bin_ns, _real_rc_ns
+    _ns_fp = next(r for r in _ns_res if r["proto"] == "reuse-smb")
+    assert any(s == "media" and "STATUS_NOT_SUPPORTED" in t and "Restrict NTLM" in t for s, t in _ns_fp["findings"])
+    assert any("/etc/krb5.conf" in n and "smb 10.129.232.130 -u ryan.naylor -p HollowOct31Nyt -k" in n
+               for n in _ns_fp["next"])
+    assert not any("credencial aportada válida" in t for _s, t in _ns_fp["findings"])
     # #46: _cc_nxc — una credencial REAL por defecto mapeada a guest se anota como guest-mapping
     # (media), NO como 'credencial por defecto válida', y no cuenta como hit.
     globals()["run_capture"] = lambda *a, **kw: (0, "SMB 10.0.0.1 445 WIN [+] WIN\\administrator:Password123 (Guest)")

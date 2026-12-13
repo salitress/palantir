@@ -6,6 +6,25 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.28.2] - 2026-12-13
+
+Visto en vivo contra **HTB Voleur**: `nxc smb IP -u ryan.naylor -p HollowOct31Nyt` rechazaba una
+credencial CORRECTA con `STATUS_NOT_SUPPORTED` — el DC tenía NTLM restringido/deshabilitado
+(GPO `Network security: Restrict NTLM`) y solo aceptaba Kerberos. palantir lo daba por un
+simple rechazo de credencial más, sin ninguna señal distinta (igual que ya hacía con el fallo
+CredSSP/aardwolf de RDP). Confirmado en vivo el arreglo real: `/etc/krb5.conf` con el REALM +
+reloj sincronizado + `-k` — la IP SOLA como target ya vale, sin `--kdcHost` ni FQDN.
+
+### Added
+
+- **`STATUS_NOT_SUPPORTED` (SMB/LDAP/WinRM/MSSQL) ya no se trata como rechazo normal.** Nuevo
+  hallazgo `media` + next-step de reintento por Kerberos cuando nxc devuelve este status con una
+  credencial aportada o reutilizada: entrega el `/etc/krb5.conf` completo (realm en mayúsculas,
+  `kdc`/`admin_server` al FQDN del DC), el `sudo ntpdate`, y el `nxc … -k` final — exactamente la
+  cadena que funcionó en vivo contra Voleur. Mismo patrón que `_rdp_credssp_indeterminate`
+  (CredSSP/aardwolf en RDP, v2.1x): un fallo "indeterminado" no es un `STATUS_LOGON_FAILURE`, y
+  descartar la credencial sin decir por qué puede tirar una credencial VÁLIDA a la basura.
+
 ## [2.28.1] - 2026-12-13
 
 Revisado el writeup público de **HTB Garfield** (la misma MV que motivó la detección de RODC en
