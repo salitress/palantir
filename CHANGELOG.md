@@ -6,6 +6,44 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.30.4] - 2026-12-14
+
+Reportado en vivo contra HTB Cicada (continuación de 2.30.3, mismo objetivo): el fix de
+`-target {dc_host}` en `certipy find` quedaba sin efecto porque `dc_host` nunca se rellenaba
+contra este DC concreto, y por separado `certipy find` puede fallar en silencio sin que
+palantir se diera cuenta — entre los dos, la ESC8 real del objetivo (Web Enrollment por HTTP)
+nunca llegó a reportarse y el operador tuvo que descubrirla a mano.
+
+### Fixed
+
+- **`dc_host` se quedaba en `None` contra un DC endurecido, dejando sin efecto el fix de
+  `-target` de 2.30.3.** `netbios_computer_name()` depende de que `rdp-ntlm-info`/
+  `smb-os-discovery`/`nbstat` hayan devuelto el nombre NetBIOS — y un DC con SMB firmado sin
+  sesión anónima y NTLM restringido (el caso real) deja los tres sin ese dato. Como
+  `_dc_host_guess` solo miraba esa fuente, `certipy find -k` seguía sin `-target` pese a que el
+  fix ya estaba en el código, y fallaba con `KDC_ERR_S_PRINCIPAL_UNKNOWN` — exactamente lo que
+  pasó en vivo. El FQDN real (`dc-jpq225.cicada.vl`) SÍ estaba disponible: `discover_domains()`
+  ya lo había capturado del `dnsHostName`/`serverName` de LDAP rootdse unas fases antes. Ahora
+  `_guess_dc_host()` (nueva, pura, testeable) recurre a esa lista cuando los 3 scripts de NetBIOS
+  no dieron nada, con el mismo criterio ya usado para `hostname_disp` en `write_reports`
+  (descarta el dominio base y artefactos de zona DNS tipo `DomainDnsZones`).
+- **`certipy find` fallaba en silencio (rc==0) sin que palantir lo notara.** Cuando certipy no
+  llega a enumerar nada por un error de Kerberos/LDAP/RPC a medio camino, captura su propia
+  excepción e imprime `[-] Got error: ...` — pero NO relanza ni sale con código != 0, así que el
+  paso se marcaba como OK ("✓") con 0 plantillas y 0 CAs, y el operador no tenía forma de
+  distinguir "sin plantillas vulnerables" de "no se llegó a mirar". Ahora `_certipy_find_failed()`
+  detecta ese marcador: el paso se marca como fallido aunque `rc==0`, y se añade un hallazgo
+  "media" explícito avisando que el enum de AD CS no se completó.
+- **ESC8 (Web Enrollment por HTTP, propiedad de la CA) se trataba como si fuera una plantilla
+  vulnerable más.** `certipy find -vulnerable` marca ESC8 en la CA incluso con CERO plantillas
+  vulnerables (el caso real: 33 plantillas, ninguna ESC1-7/9/11/13/15/16, pero la CA sí tenía
+  web enrollment por HTTP) — y el código generaba un hallazgo "plantilla(s) vulnerable(s) ESC8"
+  con un `certipy req -template TEMPLATE` sin plantilla real que pedir (el placeholder ni
+  siquiera era sustituible). Ahora ESC8 se separa del resto de ESCs: genera su propio hallazgo
+  crítico con el camino real (relay NTLM contra `/certsrv`, mismo texto que el hallazgo gemelo
+  de `enum_ca` anónimo para no duplicarse), y el par `certipy req`/`certipy auth` solo se
+  construye cuando hay de verdad un ESC de plantilla.
+
 ## [2.30.3] - 2026-12-14
 
 Reportado en vivo contra HTB Cicada, misma credencial «Rosie.Powell» confirmada válida SOLO

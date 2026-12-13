@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.30.3"
+__version__ = "2.30.4"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -2456,6 +2456,27 @@ def _is_ad_dns_artifact(host):
     """True si la PRIMERA etiqueta de `host` es una zona/partición DNS autogenerada por AD
     (_AD_DNS_PARTITION_LABELS) — no es el hostname de una máquina. Puro, sin red."""
     return str(host).split(".", 1)[0].lower() in _AD_DNS_PARTITION_LABELS
+
+
+def _guess_dc_host(services, host, domains, ad_domain):
+    """FQDN del objetivo ('netbios.dominio'), para construir el SPN 'cifs/host'/'HTTP/host' por
+    Kerberos (ver provided_creds_check/_creds_enum). Primero intenta netbios_computer_name
+    (rdp-ntlm-info/smb-os-discovery/nbstat de la Fase 2, sin red extra). Si esos 3 scripts no
+    dieron nada (DC endurecido: SMB firmado sin sesión anónima, NTLM restringido — caso real
+    operator-reported, HTB Cicada), recurre a `domains` (ya poblado por discover_domains vía LDAP
+    rootdse dnsHostName/serverName): el primer hostname propio del dominio AD, descartando el
+    dominio base y artefactos de zona DNS (_is_ad_dns_artifact) — mismo patrón que 'hostname_disp'
+    en write_reports. None si no hay forma de saberlo. Puro (sin red propia; `services`/`domains`
+    ya vienen recogidos). Bug real que motivó este fallback: sin dc_host, 'certipy find -k' no
+    sabía qué SPN pedir y fallaba con KDC_ERR_S_PRINCIPAL_UNKNOWN pese a tener una credencial
+    válida por Kerberos."""
+    netbios = netbios_computer_name(services, host)
+    if netbios and ad_domain:
+        return f"{netbios.lower()}.{ad_domain}"
+    if ad_domain:
+        return next((d for d in domains if base_domain(d) == ad_domain and d != ad_domain
+                     and not _is_ad_dns_artifact(d)), None)
+    return None
 
 
 INTERESTING = [
@@ -8209,6 +8230,21 @@ def _parse_certipy_find(out):
         "cas": _dedup(re.findall(r"(?mi)^\s*CA Name\s*:\s*(.+?)\s*$", out)),
         "escs": sorted(set(re.findall(r"ESC\d+", out))),
     }
+
+
+# certipy-ad CAPTURA sus propias excepciones fatales (Kerberos/LDAP/RPC a medio camino — p.ej.
+# KDC_ERR_S_PRINCIPAL_UNKNOWN sin '-target') e imprime '[-] Got error: ...' SIN relanzarla ni
+# devolver un exit code != 0 (operator-reported en vivo, HTB Cicada: certipy find con dc_host
+# desconocido fallaba así y aun así palantir lo marcaba como paso OK porque solo miraba rc==0) —
+# no hay NADA que enumerar en esa salida (ni plantillas ni CAs), así que _parse_certipy_find
+# devuelve listas vacías en silencio y el operador se queda sin saber que el enum de AD CS no
+# llegó a arrancar.
+_CERTIPY_FIND_FAIL_RE = re.compile(r"^\[-\] Got error:", re.M)
+
+
+def _certipy_find_failed(out):
+    """True si 'certipy find' no llegó a enumerar nada (ver _CERTIPY_FIND_FAIL_RE). Puro."""
+    return bool(_CERTIPY_FIND_FAIL_RE.search(out or ""))
 
 
 def _pkinit_tools_fallback(pfx, domain, ip):
@@ -16009,8 +16045,19 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                           f"{' -k' if use_krb else ''}"
                           f"{' -target ' + shlex.quote(dc_host) if (use_krb and dc_host) else ''}"
                           f" -dc-ip {ip} -ns {ip} -vulnerable -stdout")
-                _step(res, cshown, rc == 0, mask(out),
+                _cert_find_failed = _certipy_find_failed(out)
+                _step(res, cshown, rc == 0 and not _cert_find_failed, mask(out),
                       note="AD CS: plantillas de certificados vulnerables (ESC1-16) vía LDAP, sin escribir nada")
+                if _cert_find_failed:
+                    # Ver _certipy_find_failed: certipy sale con rc==0 aun sin haber enumerado NADA
+                    # (p.ej. fallo de Kerberos/LDAP/RPC a medio camino) — sin este aviso, "sin ESC"
+                    # se confunde con "revisado y limpio" cuando en realidad no se llegó a mirar.
+                    _cert_fail_f = ("AD CS: 'certipy find' no llegó a enumerar NADA (falló Kerberos/"
+                                    "LDAP/RPC a medio camino — revisa la salida cruda del paso); esto "
+                                    "NO significa que no haya plantillas vulnerables, solo que no se "
+                                    "pudieron comprobar. Repite a mano con '-debug' para ver la causa.")
+                    if not any(t == _cert_fail_f for _s, t in res["findings"]):
+                        res["findings"].append(("media", _cert_fail_f))
                 # G1: saca los nombres REALES de CA/plantilla de la salida para rellenar el 'certipy
                 # req' en vez de placeholders (si no los hay, cae a CA_NAME/TEMPLATE con aviso).
                 _pcf = _parse_certipy_find(out)
@@ -16023,9 +16070,26 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                 # NetBIOS del dominio (para -on-behalf-of 'NETBIOS\user' de ESC2/ESC3/ESC15): se aproxima
                 # con la 1ª etiqueta DNS en mayúsculas; el operador lo ajusta si el NetBIOS real difiere.
                 _nb = (domain.split(".")[0] or domain).upper()
-                if escs:
+                # ESC8 es una propiedad de la CA (Web Enrollment habilitado por HTTP), NO de una
+                # plantilla — certipy la marca aunque CERO plantillas sean vulnerables (bug real,
+                # operator-reported en vivo, HTB Cicada: 33 plantillas, ninguna ESC1-7/9/11/13/15/16,
+                # pero la CA SÍ traía '[!] Vulnerabilities: ESC8 : Web Enrollment is enabled over
+                # HTTP.'). Tratarla igual que el resto de 'escs' generaba un 'certipy req -template "
+                # TEMPLATE' sin plantilla real que pedir (con _pcf['templates'] vacío, ni siquiera el
+                # placeholder era sustituible) — el operador tuvo que repetir el enum a mano y
+                # descubrir ESC8 él mismo. Se separa del resto (que SÍ son de plantilla) y se da el
+                # camino real: relay NTLM contra /certsrv (mismo texto que el hallazgo gemelo de
+                # enum_ca anónimo, unas fases antes, para que no se duplique si ambos lo detectan).
+                _tmpl_escs = [e for e in escs if e != "ESC8"]
+                if "ESC8" in escs:
+                    _esc8_f = ("SMB: AD CS presente y Web Enrollment por HTTP (ESC8) habilitado — relay NTLM contra "
+                               "la URL /certsrv emite certificados a nombre de la cuenta coerced. Vía estándar: "
+                               "'ntlmrelayx -t http://<CA>/certsrv/certfnsh.asp --adcs' + coerción (spooler/petitpotam)")
+                    if not any(t == _esc8_f for _s, t in res["findings"]):
+                        res["findings"].append(("critica", _esc8_f))
+                if _tmpl_escs:
                     _adcs_crit = (
-                        f"AD CS: plantilla(s) vulnerable(s) {', '.join(escs)} — revisa la salida cruda de 'certipy "
+                        f"AD CS: plantilla(s) vulnerable(s) {', '.join(_tmpl_escs)} — revisa la salida cruda de 'certipy "
                         "find'; 'certipy req' pide el certificado de la plantilla afectada (paso MANUAL, no se encadena solo)")
                     res["findings"].append(("critica", _adcs_crit))
                     # G1+G2: el paso CONCRETO que explota ESTE hallazgo (certipy req con los nombres
@@ -16034,7 +16098,7 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                     # El par req/auth lo arma _certipy_req_auth_cmds: para ESC1/ESC6 mete el '-upn
                     # administrator' (sin él NO hay escalada) y el .pfx sale como administrator.pfx;
                     # para el resto pide el cert tal cual. certipy nombra el .pfx según el UPN pedido.
-                    _req_cmd, _auth_cmd, _pkinit_fb = _certipy_req_auth_cmds(u, domain, certipy_shown_sec, _ca0, _tpl0, escs, ip, _sub_note)
+                    _req_cmd, _auth_cmd, _pkinit_fb = _certipy_req_auth_cmds(u, domain, certipy_shown_sec, _ca0, _tpl0, _tmpl_escs, ip, _sub_note)
                     _attach_cmd(res, _adcs_crit, [_req_cmd, _auth_cmd])
                     # N8: el UnPAC de 'certipy auth' a veces falla (reloj/KDC parcheado) → damos la
                     # cadena MANUAL de PKINITtools (gettgtpkinit→getnthash) como fallback en los pasos
@@ -24656,6 +24720,39 @@ def selftest():
             _real_nxc_bin2, _real_run_capture, _real_certipy_bin)
     assert "-target" not in _krbc_cmds[0], _krbc_cmds[0]
 
+    # certipy find puede fallar a medio camino (Kerberos/LDAP/RPC) y CAPTURAR su propia excepción
+    # en vez de relanzarla o salir con rc != 0 — bug real (operator-reported en vivo, HTB Cicada):
+    # 'certipy-ad find -k' sin -target imprimía '[-] Got error: ...' y aun así terminaba con
+    # rc==0, así que palantir lo marcaba como paso OK ("✓") sin haber enumerado NADA (0 plantillas,
+    # 0 CAs) — el operador no tenía forma de distinguir "sin ESC" de "no se llegó a mirar". La
+    # ESC8 real de Cicada (web enrollment sobre HTTP) solo salió al repetir el comando a mano con
+    # '-target'. _certipy_find_failed detecta el marcador '[-] Got error:' de certipy.
+    assert _certipy_find_failed("[-] Got error: Kerberos SessionError: KDC_ERR_S_PRINCIPAL_UNKNOWN"
+                                 "(Server not found in Kerberos database)\n")
+    assert not _certipy_find_failed("[*] Finding certificate templates\n"
+                                     "[*] Found 0 Certificate Authority(s)\n")
+    assert not _certipy_find_failed("")
+
+    def _fake_certipy_find_fail(cmd, timeout=None, quiet=False, **kw):
+        if cmd[0] == "FAKE_CERTIPY_FAIL":
+            return 0, "[-] Got error: Kerberos SessionError: KDC_ERR_S_PRINCIPAL_UNKNOWN\n"
+        if any(m in cmd for m in _ENUM_MODS):
+            return 0, "LDAP 10.129.1.255 389 DC01 [+] (enum ok)"
+        return 0, "LDAP 10.129.1.255 389 DC01 [+] cicada.vl\\Rosie.Powell:Cicada123"
+    globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
+        (lambda: "FAKE_NXC"), _fake_certipy_find_fail, (lambda: "FAKE_CERTIPY_FAIL"))
+    _certfail_res = _fp("reuse-ldap", "x", [389])
+    try:
+        _creds_enum(_certfail_res, "FAKE_NXC", "ldap", "10.129.1.255", "Rosie.Powell", "Cicada123",
+                    False, False, True, 389, 389, None, domain="cicada.vl", use_krb=True)
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
+            _real_nxc_bin2, _real_run_capture, _real_certipy_bin)
+    _certfail_step = next(s for s in _certfail_res["steps"] if "certipy find" in s["cmd"])
+    assert _certfail_step["ok"] is False, _certfail_step   # rc==0 pero NO ok: certipy no enumeró nada
+    assert any("no llegó a enumerar" in t for _s, t in _certfail_res["findings"]), \
+        _certfail_res["findings"]
+
     # Fixture multi-ESC (2.10.0 G6/7/8 + 2.20.0 G9/10 + 2.21.0 G11-15): ESC2/3/4/7/9/11/13/15/16 →
     # agente Any-Purpose on-behalf-of (ESC2), agente de inscripción (ESC3), reescritura a ESC1 (ESC4),
     # relay RPC (ESC11), issuance policy (ESC13), CA-officer + backup/certsync (ESC7), UPN-swap (ESC9),
@@ -24725,6 +24822,34 @@ def selftest():
     assert len(_blind) == 1 and "altSecurityIdentities" in _blind[0] and "-ldap-shell" in _blind[0]
     assert not any("-oids" in n for n in _mefind["next"])   # NO se inventa un flag que certipy no tiene
     assert not any("TEMPLATE_DENIED" in n for n in _mefind["next"])   # sin ESC1 → la rama MAQ no dispara
+
+    # ESC8-only (sin plantillas vulnerables): 'certipy find -vulnerable' SOLO marca la CA
+    # ('[!] Vulnerabilities: ESC8 : Web Enrollment is enabled over HTTP.'), 0 plantillas — bug
+    # real (operator-reported en vivo, HTB Cicada): antes de este fix, el hallazgo decía
+    # "plantilla(s) vulnerable(s) ESC8" y adjuntaba un 'certipy req -template TEMPLATE' SIN
+    # plantilla real que pedir (placeholder no sustituible, _pcf['templates'] vacío) — ESC8 se
+    # explota por relay NTLM contra /certsrv, no pidiendo una plantilla.
+    def _fake_certipy_esc8_only(cmd, timeout=None, quiet=False, **kw):
+        if cmd[0] == "FAKE_CERTIPY_ESC8":
+            return 0, ("[*] Finding certificate templates\n"
+                       "[*] Found 1 Certificate Authority(s)\n"
+                       "Certificate Authorities\n    0\n      CA Name  : cicada-DC01-CA\n"
+                       "      [!] Vulnerabilities: ESC8 : Web Enrollment is enabled over HTTP.\n")
+        if any(m in cmd for m in _ENUM_MODS):
+            return 0, "LDAP 10.129.1.255 389 DC01 [+] (enum ok)"
+        return 0, "LDAP 10.129.1.255 389 DC01 [+] cicada.vl\\Rosie.Powell:Cicada123"
+    globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
+        (lambda: "FAKE_NXC"), _fake_certipy_esc8_only, (lambda: "FAKE_CERTIPY_ESC8"))
+    _esc8o_res = _fp("reuse-ldap", "x", [389])
+    try:
+        _creds_enum(_esc8o_res, "FAKE_NXC", "ldap", "10.129.1.255", "Rosie.Powell", "Cicada123",
+                    False, False, True, 389, 389, None, domain="cicada.vl")
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
+            _real_nxc_bin2, _real_run_capture, _real_certipy_bin)
+    assert any("Web Enrollment por HTTP (ESC8)" in t for _s, t in _esc8o_res["findings"]), _esc8o_res["findings"]
+    assert not any("plantilla(s) vulnerable" in t for _s, t in _esc8o_res["findings"]), _esc8o_res["findings"]
+    assert not any("certipy req" in n and "-template" in n for n in _esc8o_res["next"]), _esc8o_res["next"]
 
     # 2.10.0 G3: SIN certipy pero con ldapsearch + dominio → enum AD CS por LDAP puro (3 comandos:
     # ldapsearch pKICertificateTemplate + nxc -M adcs + msf ldap_esc_vulnerable_cert_finder), con PASS
@@ -27013,6 +27138,27 @@ def selftest():
                   "NetBIOS computer name: ACADEMY-EA-DC01\\x00\nDomain name: INLANEFREIGHT.LOCAL"}}]
     assert netbios_computer_name(_smbos_svc, {}) == "ACADEMY-EA-DC01"         # sin el '\x00' colgando
     assert netbios_computer_name([{"port": 80, "scripts": {}}], {}) is None   # ninguno de los 3 corrió
+
+    # _guess_dc_host: camino feliz (netbios_computer_name SÍ devolvió algo) → 'netbios.dominio'.
+    assert _guess_dc_host(_rdp_svc, {}, [], "inlanefreight.local") == \
+        "academy-ea-dc01.inlanefreight.local"
+    # Bug real (HTB Cicada): DC endurecido — SMB firmado sin sesión anónima, NTLM restringido —
+    # deja rdp-ntlm-info/smb-os-discovery/nbstat sin devolver el nombre NetBIOS (netbios_computer_name
+    # da None). El FQDN real SÍ estaba en 'domains' (discover_domains, vía LDAP rootdse
+    # dnsHostName/serverName) — _guess_dc_host debe recurrir a ahí.
+    _no_netbios_svc = [{"port": 445, "scripts": {}}]
+    assert _guess_dc_host(_no_netbios_svc, {}, ["cicada.vl", "dc-jpq225.cicada.vl"],
+                           "cicada.vl") == "dc-jpq225.cicada.vl"
+    # El dominio base en sí (sin hostname propio) no cuenta como "FQDN del objetivo".
+    assert _guess_dc_host(_no_netbios_svc, {}, ["cicada.vl"], "cicada.vl") is None
+    # Artefacto de zona DNS de AD (DomainDnsZones.*) descartado como candidato — ver
+    # _is_ad_dns_artifact; mismo bug real que 'hostname_disp' en write_reports (Sauna).
+    assert _guess_dc_host(_no_netbios_svc, {},
+                           ["egotistical-bank.local", "domaindnszones.egotistical-bank.local",
+                            "sauna.egotistical-bank.local"],
+                           "egotistical-bank.local") == "sauna.egotistical-bank.local"
+    # Sin dominio AD conocido ni netbios: no hay forma de adivinar nada.
+    assert _guess_dc_host([{"port": 80, "scripts": {}}], {}, ["foo.htb"], None) is None
 
     # netbios_workgroup / _cc_nxc(domain=): BUG real (operador, confirmado en vivo contra 3
     # objetivos reales distintos) — sin '-d' explícito, nxc cae a usar el propio HOSTNAME del
@@ -30645,13 +30791,13 @@ def run_one(ip, name, args, folder=None):
                 if name and name not in _early_domains:
                     _early_domains = sorted(set(_early_domains) | {name})
                 _early_ad_domain = next((d for d in _early_domains if base_domain(d) == d), None)
-                # FQDN del objetivo ('netbios.dominio'), SOLO para que el looteo real de smbclient
-                # (ver _loot_share/provided_creds_check) construya el SPN 'cifs/host' por Kerberos —
-                # operator-reported en vivo (HTB Voleur): con la IP como target, smbclient REAL da
-                # 'NT_STATUS_NOT_SUPPORTED' aunque krb5.conf/reloj ya estén bien. netbios_computer_name
-                # ya lee nbstat/rdp-ntlm-info/smb-os-discovery recogidos en la Fase 2 — sin red extra.
-                _dc_netbios = netbios_computer_name(services, host)
-                _dc_host_guess = f"{_dc_netbios.lower()}.{_early_ad_domain}" if (_dc_netbios and _early_ad_domain) else None
+                # FQDN del objetivo ('netbios.dominio'), para que el looteo real de smbclient (ver
+                # _loot_share/provided_creds_check) y 'certipy find -k' construyan el SPN correcto
+                # por Kerberos — operator-reported en vivo (HTB Voleur: smbclient con la IP como
+                # target daba NT_STATUS_NOT_SUPPORTED; HTB Cicada: DC endurecido sin NetBIOS name
+                # vía nbstat/rdp-ntlm-info/smb-os-discovery hacía fallar 'certipy find -k' con
+                # KDC_ERR_S_PRINCIPAL_UNKNOWN). Ver _guess_dc_host para el fallback vía LDAP rootdse.
+                _dc_host_guess = _guess_dc_host(services, host, _early_domains, _early_ad_domain)
                 # Sin AD, _early_ad_domain sale None — pero nxc SIGUE necesitando un '-d' correcto
                 # para NTLM (ver provided_creds_check): el WORKGROUP NetBIOS es el valor que toca
                 # en ese caso (mismo fallback que ya usa creds_check en Fase 5c).
