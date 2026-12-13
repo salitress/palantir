@@ -6,6 +6,25 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.30.1] - 2026-12-13
+
+Reportado en vivo contra HTB Voleur: la credencial aportada `svc_winrm` fue rechazada por NTLM
+con `STATUS_NOT_SUPPORTED`, palantir reintentó solo por Kerberos (`-k`, krb5.conf propio) — y el
+KDC la rechazó TAMBIÉN. Pese a eso, el hallazgo/next-step seguían siendo el genérico "puede ser
+NTLM restringido, reintenta por Kerberos", como si `-k` no se hubiera probado todavía: engañoso,
+porque ya se había probado y había fallado igual.
+
+### Fixed
+
+- **`STATUS_NOT_SUPPORTED` tras un reintento Kerberos YA fallido ya no repite el consejo
+  genérico.** `_kerberos_fallback` ahora distingue (vía un 4º valor de retorno, `attempted`) entre
+  "nunca se llegó a intentar `-k`" (sin dominio, krb5.conf no se pudo dejar listo) y "se intentó
+  `-k` de verdad y el KDC también la rechazó". En `_reuse_chain` y `provided_creds_check`, cuando
+  SÍ se intentó y falló por ambos (NTLM y Kerberos), el hallazgo pasa a decir que la credencial
+  probablemente está mal (usuario/contraseña incorrectos, cuenta deshabilitada/bloqueada) en vez
+  de reiterar "prueba `-k`" — y ya no se añade `_nxc_kerberos_retry_cmd` como next-step, que
+  repetiría exactamente el `/etc/krb5.conf` + `-k` que ya se acaba de ejecutar y fallar.
+
 ## [2.30.0] - 2026-12-13
 
 Pedido en vivo, directo: "que avise si ya hay un escaneo en la carpeta" — reportado dos veces

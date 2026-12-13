@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.30.0"
+__version__ = "2.30.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -3334,13 +3334,18 @@ def _kerberos_fallback(res, nxc, np, ip, user, secret, is_hash, domain, local_au
     llamada) — el llamante debe entonces pasar use_krb=True a la enumeración que siga
     (_creds_enum) para que TODA la enumeración de esa credencial use Kerberos, no solo este
     login. `local_auth`/sin dominio: Kerberos no aplica (una cuenta local no pasa por el KDC
-    del dominio) y se deja el camino de siempre. Devuelve (ok, pwn, out); (False, False, "")
-    si no se pudo arreglar — el llamante cae entonces al next-step manual de
-    _nxc_kerberos_retry_cmd, igual que antes de que esta función existiera."""
+    del dominio) y se deja el camino de siempre. Devuelve (ok, pwn, out, attempted). `attempted`
+    distingue POR QUÉ salió (False, False, ...): si es False, nunca se llegó a intentar '-k' (sin
+    dominio/local_auth, o no se pudo dejar listo krb5.conf) — el llamante debe entonces caer al
+    next-step manual de _nxc_kerberos_retry_cmd, igual que antes de que esta función existiera. Si
+    es True, SÍ se reintentó con '-k' de verdad y el KDC también lo rechazó — operator-reported en
+    vivo (HTB Voleur, «svc_winrm»): sugerir el MISMO next-step '-k' en ese caso es engañoso, el
+    reintento ya se hizo y fracasó también, así que el llamante debe tratarlo como credencial
+    probablemente inválida (NTLM Y Kerberos de acuerdo), no como 'NTLM restringido, reintenta'."""
     if local_auth or not domain:
-        return False, False, ""
+        return False, False, "", False
     if not maybe_setup_krb5(res, ip, domain):
-        return False, False, ""
+        return False, False, "", False
     auth = ["-H", secret] if is_hash else ["-p", secret]
     cmd = [nxc, np, ip, "-u", user] + auth + ["-k"]
     rc, out = _run_capture_retry(cmd, timeout=40, quiet=True)
@@ -3357,7 +3362,7 @@ def _kerberos_fallback(res, nxc, np, ip, user, secret, is_hash, domain, local_au
             "Kerberos — arreglado solo (krb5.conf propio + reintento con '-k'; NTLM restringido/deshabilitado "
             "en el DC, GPO 'Network security: Restrict NTLM'). El resto de la enumeración con esta credencial "
             "sigue por Kerberos."))
-    return ok, pwn, out
+    return ok, pwn, out, True
 
 
 def _nxc_has_data(out):
@@ -17108,10 +17113,22 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                     # Mismo arreglo automático que provided_creds_check ("que palantir haga todo
                     # solo"): krb5.conf + reintento con '-k' sin tocar nada a mano; si no se puede
                     # arreglar, cae al next-step manual de siempre.
-                    _krb_ok, _krb_pwn, _krb_out = _kerberos_fallback(res, nxc, np, ip, u, secret, ch, domain, local_auth)
+                    _krb_ok, _krb_pwn, _krb_out, _krb_tried = _kerberos_fallback(res, nxc, np, ip, u, secret, ch, domain, local_auth)
                     if _krb_ok or _krb_pwn:
                         ok, safe_out, use_krb = _krb_ok, _mask_out(_krb_out, secret), True
                         pwn = _krb_pwn
+                    elif _krb_tried:
+                        # El reintento automático con '-k' YA se hizo (krb5.conf propio incluido) y el
+                        # KDC TAMBIÉN la rechazó — a diferencia del caso de abajo, aquí NTLM y Kerberos
+                        # coinciden en rechazarla: ya no es "quizá NTLM restringido", es que la credencial
+                        # probablemente está mal (contraseña/usuario incorrectos, cuenta deshabilitada/
+                        # bloqueada) — sugerir '-k' otra vez sería repetir lo que ya se intentó y falló
+                        # (operator-reported en vivo, HTB Voleur: «svc_winrm» rechazada por NTLM Y por '-k').
+                        res["findings"].append(("media",
+                            f"{np.upper()}: nxc rechazó la credencial reutilizada «{cred_disp}» con STATUS_NOT_SUPPORTED, "
+                            "y el reintento automático por Kerberos (krb5.conf propio + '-k') TAMBIÉN la rechazó — ya "
+                            "no es solo NTLM restringido: usuario/contraseña probablemente incorrectos (o cuenta "
+                            "deshabilitada/bloqueada); verifícala a mano antes de descartarla del todo."))
                     else:
                         res["findings"].append(("media",
                             f"{np.upper()}: nxc rechazó la credencial reutilizada «{cred_disp}» con STATUS_NOT_SUPPORTED — "
@@ -17498,9 +17515,19 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                 # arreglar (sin dominio, krb5.conf ya tenía contenido y sin backup posible, sin
                 # sudo cacheado, el reintento con '-k' también falla…) cae al next-step manual de
                 # siempre (_nxc_kerberos_retry_cmd).
-                _krb_ok, _krb_pwn, _krb_out = _kerberos_fallback(res, nxc, np, ip, u, p, is_hash, domain, local_auth)
+                _krb_ok, _krb_pwn, _krb_out, _krb_tried = _kerberos_fallback(res, nxc, np, ip, u, p, is_hash, domain, local_auth)
                 if _krb_ok or _krb_pwn:
                     ok, out, use_krb = _krb_ok, _krb_out, True
+                elif _krb_tried:
+                    # El reintento automático con '-k' YA se hizo (krb5.conf propio incluido) y el KDC
+                    # TAMBIÉN la rechazó — NTLM y Kerberos coinciden en rechazarla, ya no es "quizá NTLM
+                    # restringido": sugerir '-k' otra vez repetiría lo que ya se intentó y falló
+                    # (operator-reported en vivo, HTB Voleur: «svc_winrm» rechazada por NTLM Y por '-k').
+                    res["findings"].append(("media",
+                        f"{np.upper()}: nxc rechazó la credencial aportada «{masked}» con STATUS_NOT_SUPPORTED, y "
+                        "el reintento automático por Kerberos (krb5.conf propio + '-k') TAMBIÉN la rechazó — ya "
+                        "no es solo NTLM restringido: usuario/contraseña probablemente incorrectos (o cuenta "
+                        "deshabilitada/bloqueada); verifícala a mano antes de descartarla del todo."))
                 else:
                     res["findings"].append(("media",
                         f"{np.upper()}: nxc rechazó la credencial aportada «{masked}» con STATUS_NOT_SUPPORTED — "
@@ -21210,6 +21237,28 @@ def selftest():
     # no solo el login que ya lo llevaba.
     assert any(" -k" in s["cmd"] and "--shares" in s["cmd"] for s in _krbok_fp["steps"]), _krbok_fp["steps"]
     assert any(" -k" in s["cmd"] and "--pass-pol" in s["cmd"] for s in _krbok_fp["steps"]), _krbok_fp["steps"]
+    # provided_creds_check: el MISMO STATUS_NOT_SUPPORTED, pero ahora el reintento automático por
+    # Kerberos (krb5.conf SÍ se dejó listo, maybe_setup_krb5 monkeypatcheada a True) TAMBIÉN falla
+    # con '-k' — operator-reported en vivo (HTB Voleur, «svc_winrm»): NTLM y Kerberos coinciden en
+    # rechazarla, así que el hallazgo/next-step NO debe repetir el "prueba -k" genérico (ya se
+    # probó y falló): debe decir que probablemente la credencial está mal, y NO debe reañadir
+    # _nxc_kerberos_retry_cmd (sería sugerir repetir exactamente lo que ya se hizo).
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    globals()["maybe_setup_krb5"] = lambda res, ip, domain: True
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (
+        1, "SMB         10.129.232.130  445    DC               [-] voleur.htb\\svc_winrm:AFireInsidedeOzarctica980219afi "
+        "STATUS_NOT_SUPPORTED (The request is not supported.)")
+    try:
+        _krbfail_res = provided_creds_check("10.129.232.130", [{"port": 445, "name": "microsoft-ds"}],
+                                             [("svc_winrm", "AFireInsidedeOzarctica980219afi")], domain="voleur.htb")
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _real_nxc_bin_ns, _real_rc_ns
+        globals()["maybe_setup_krb5"] = _real_msk
+    _krbfail_fp = next(r for r in _krbfail_res if r["proto"] == "reuse-smb")
+    assert any(s == "media" and "STATUS_NOT_SUPPORTED" in t and "TAMBIÉN la rechazó" in t
+               and "probablemente incorrectos" in t for s, t in _krbfail_fp["findings"]), _krbfail_fp["findings"]
+    assert not any("Restrict NTLM" in t for _s, t in _krbfail_fp["findings"]), _krbfail_fp["findings"]
+    assert not any("-k" in n and "krb5.conf" in n for n in _krbfail_fp["next"]), _krbfail_fp["next"]
     # #46: _cc_nxc — una credencial REAL por defecto mapeada a guest se anota como guest-mapping
     # (media), NO como 'credencial por defecto válida', y no cuenta como hit.
     globals()["run_capture"] = lambda *a, **kw: (0, "SMB 10.0.0.1 445 WIN [+] WIN\\administrator:Password123 (Guest)")
