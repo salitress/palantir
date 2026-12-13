@@ -888,6 +888,15 @@ the traceback).
   affect the footprint (`--nikto`/`--nuclei`/`--cms-scan`/`--crawl`, which
   need a fresh `whatweb`) or the ports don't match, it reruns those phases
   anyway — it's a shortcut, never at the cost of showing stale data.
+- **Forgetting `--resume` on a folder that already has a scan:** if
+  `<outdir>/<ip>/findings.json` already exists from a previous run and this
+  run does **not** have `--resume`, palantir warns loudly **before** nmap
+  touches anything — overwriting starts with nmap's own XML, well before any
+  report gets rewritten, so a `Ctrl-C` once you notice is already too late
+  (operator-reported, twice in a row: "I forget `--resume` and it wipes
+  everything"). From a terminal it asks for explicit confirmation (default:
+  abort); non-interactive runs (no TTY, or `--jobs`) just get the warning and
+  continue, same as every other confirmation prompt in palantir.
 - `searchsploit` is an **offline** query against a local exploit-db copy: it
   never downloads or runs anything. Version-based matching gives false
   positives — **verify every EDB-ID by hand** (`searchsploit -x EDB-ID` to

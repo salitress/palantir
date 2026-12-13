@@ -6,6 +6,25 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.30.0] - 2026-12-13
+
+Pedido en vivo, directo: "que avise si ya hay un escaneo en la carpeta" — reportado dos veces
+seguidas ("se me olvida poner --resume y me borra todo"). El problema real: nmap sobrescribe
+sus propios XML (`<outdir>/<ip>/nmap/`) MUCHO antes de que se guarde ningún informe nuevo, así
+que un `Ctrl-C` en cuanto el operador se da cuenta ya no salva el escaneo anterior — los
+ficheros ya estaban reescritos.
+
+### Added
+
+- **Aviso (y confirmación, si hay terminal) antes de sobrescribir un escaneo anterior.** Si
+  `<outdir>/<ip>/findings.json` ya existe (de un run previo) y el run actual NO lleva
+  `--resume`, palantir avisa bien visible ANTES de tocar nada (ni siquiera crea `nmap/`/`web/`
+  todavía) y, con terminal, pregunta explícitamente si sobrescribir de todos modos (por
+  defecto: abortar ESE objetivo, el resto de la lista sigue si se dieron varios). Sin terminal
+  (scripts) o con `--jobs` (sin prompts, ya avisado aparte), solo avisa y continúa — mismo
+  criterio que el resto de confirmaciones de palantir (`preflight`, `maybe_add_hosts`): nunca
+  bloquear un uso no interactivo con un prompt que nadie va a responder.
+
 ## [2.29.2] - 2026-12-13
 
 Seguimiento directo de v2.29.1: el looteo de shares (`--loot`) seguía sin funcionar con una

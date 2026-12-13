@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.29.2"
+__version__ = "2.30.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -19661,6 +19661,42 @@ def _load_prev_findings(base):
         return None
 
 
+def _confirm_fresh_scan_overwrite(base, args):
+    """Si `base` ya tiene un findings.json de un escaneo ANTERIOR y este run NO lleva --resume,
+    ese escaneo está a punto de perderse: nmap reescribe sus XML (nmapdir) MUCHO antes de que se
+    guarde ningún informe nuevo (la 1ª escritura "preliminar" de findings.json/report llega
+    después de la Fase 2) — un Ctrl-C a mitad del escaneo ya no lo salva, el XML/los informes
+    viejos ya están sobrescritos (operator-reported en vivo, dos veces seguidas: "se me olvida
+    poner --resume y me borra todo"). Avisa bien visible y, si hay terminal, pide confirmación
+    expresa (por defecto aborta este objetivo); sin terminal o con --jobs (`_noninteractive`,
+    ver main()) solo avisa y sigue — mismo criterio que preflight()/maybe_add_hosts: nunca
+    bloquear un uso no interactivo/scripted con un prompt que nadie va a responder.
+    Devuelve False si hay que abortar ESTE objetivo (sin tocar nada todavía: se llama ANTES de
+    crear nmapdir/webdir)."""
+    if args.resume:
+        return True
+    prev = _load_prev_findings(base)
+    if prev is None:
+        return True
+    prev_when = prev.get("generated", "?")
+    warn(f"{base} ya tiene un escaneo anterior ({prev_when}) y esta vez NO llevas --resume: nmap "
+         "va a REESCRIBIR sus XML antes de que se guarde ningún informe nuevo — un Ctrl-C a "
+         "mitad de este escaneo ya NO recupera el anterior. Si querías reutilizarlo (añadir "
+         "credenciales nuevas, relanzar solo lo que falte…) aborta y repite el comando con --resume.")
+    if not sys.stdin.isatty() or getattr(args, "_noninteractive", False):
+        info("Entrada no interactiva: continúo (sobrescribo el escaneo anterior).")
+        return True
+    try:
+        choice = input(f"{C_CYAN}[?]{C_RESET} ¿Sobrescribir el escaneo anterior de todos modos? [s/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        choice = "n"
+    if choice[:1] not in ("s", "y"):
+        err("Abortado — relanza con --resume para no perder el escaneo anterior.")
+        return False
+    return True
+
+
 # ───────────────────────── --diff entre escaneos (ROADMAP 3.3) ─────────────────────────
 # Compara el findings.json de un run anterior con el de uno nuevo y dice QUÉ CAMBIÓ: puertos/
 # servicios que aparecieron o se cerraron, servicios que cambiaron de producto/versión,
@@ -27253,6 +27289,31 @@ def selftest():
     (_lpf_dir / "findings.json").write_text("{not valid json", encoding="utf-8")
     assert _load_prev_findings(_lpf_dir) is None
 
+    # _confirm_fresh_scan_overwrite: operator-reported en vivo (dos veces seguidas, "se me olvida
+    # poner --resume y me borra todo") — avisa/pregunta si `base` ya tiene un escaneo anterior y
+    # el run actual NO lleva --resume. --resume o sin findings.json previo: sigue sin más (True),
+    # SIN llegar a leer isatty/input (nada que confirmar).
+    class _FakeArgs:
+        def __init__(self, resume=False, noninteractive=False):
+            self.resume = resume
+            if noninteractive:
+                self._noninteractive = True
+    _cfso_dir = Path(tempfile.mkdtemp())
+    assert _confirm_fresh_scan_overwrite(_cfso_dir, _FakeArgs(resume=True)) is True   # --resume
+    assert _confirm_fresh_scan_overwrite(_cfso_dir, _FakeArgs()) is True             # sin escaneo previo
+    (_cfso_dir / "findings.json").write_text(
+        json.dumps({"generated": "2026-01-01 00:00", "ports": []}), encoding="utf-8")
+    # Con escaneo previo mas SIN --resume y SIN terminal (uso no interactivo/scripts, --jobs): se
+    # avisa pero NO se bloquea — mismo criterio que preflight()/maybe_add_hosts (nunca un prompt
+    # que nadie va a responder). Se fuerza isatty=False en vez de mockear input().
+    _real_isatty_cfso = sys.stdin.isatty
+    sys.stdin.isatty = lambda: False
+    try:
+        assert _confirm_fresh_scan_overwrite(_cfso_dir, _FakeArgs()) is True
+        assert _confirm_fresh_scan_overwrite(_cfso_dir, _FakeArgs(noninteractive=True)) is True
+    finally:
+        sys.stdin.isatty = _real_isatty_cfso
+
     # write_reports: si RENDERIZAR un informe peta (bug tipo TypeError/KeyError), no debe abortar el
     # resto — sobre todo findings.json. Regresión del crash de _all_findings con findings-lista en --resume.
     import contextlib as _ctx
@@ -29978,6 +30039,8 @@ def run_one(ip, name, args, folder=None):
     'folder': subcarpeta de resultados (def. la propia ip) — distinta de 'ip' cuando
     varios objetivos del mismo run comparten IP (ver target_folders)."""
     base = Path(args.outdir) / (folder or ip)
+    if not _confirm_fresh_scan_overwrite(base, args):
+        return
     _t0 = datetime.now()   # para el tiempo total en el resumen final (print_run_summary)
     nmapdir, webdir = base / "nmap", base / "web"
     nmapdir.mkdir(parents=True, exist_ok=True)
