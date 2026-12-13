@@ -6,6 +6,30 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.30.3] - 2026-12-14
+
+Reportado en vivo contra HTB Cicada, misma credencial «Rosie.Powell» confirmada válida SOLO
+por Kerberos (NTLM restringido en el DC, ver 2.30.2): dos problemas más en la misma cadena.
+
+### Fixed
+
+- **`certipy find` con Kerberos fallaba con `KDC_ERR_S_PRINCIPAL_UNKNOWN`.** Sin `-target`
+  (el FQDN del DC), certipy no puede armar el SPN del TGS y lo intenta a partir de `-dc-ip`
+  (una IP, no un principal válido) — el propio certipy avisa ("Target name (-target) not
+  specified and Kerberos authentication is used. This might fail") y acto seguido falla
+  ("Server not found in Kerberos database"), aunque la MISMA credencial ya estuviera
+  confirmada válida por Kerberos en LDAP/SMB. Ahora `_creds_enum` añade `-target {dc_host}`
+  (el FQDN ya capturado antes en el run) a `certipy find` cuando la credencial requiere `-k`.
+- **El next-step de AS-REP roast/Kerberoast mostrado junto al hallazgo de Kerberos venía SIN
+  `-k` y era redundante.** `fp_ldap` deja, en el footprint anónimo, dos next-steps genéricos
+  de roasting con el placeholder `DOMINIO/USER:PASS` — que `_fill_cred_placeholder` rellena a
+  ciegas con la credencial real en cuanto se confirma. Pero `_creds_enum` YA ejecuta ese mismo
+  roasting automáticamente (con `-k` si hace falta) nada más validar la credencial por
+  SMB/LDAP, así que el placeholder relleno quedaba doblemente mal: redundante (el trabajo ya
+  se hizo solo) y, con NTLM restringido, roto (sin `-k`, falla siempre con "NTLM negotiation
+  failed"). Ahora `_fill_cred_placeholder` quita esos dos next-steps en cuanto hay una
+  credencial real que rellenar — el roasting automático de `_creds_enum` ya cubre ese terreno.
+
 ## [2.30.2] - 2026-12-14
 
 Dos bugs/gaps más, reportados en vivo contra HTB Voleur en el mismo run que destapó el de

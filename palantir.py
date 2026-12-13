@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.30.2"
+__version__ = "2.30.3"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -15980,7 +15980,15 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                 # (':{NT}', LM vacío) para que copiar-pegar y lo ejecutado coincidan.
                 auth_c = ["-hashes", f":{secret}"] if is_hash else ["-p", secret or ""]
                 if use_krb:
-                    auth_c = auth_c + ["-k"]
+                    # Sin '-target' (el FQDN del DC), certipy no sabe qué SPN pedir para el TGS y
+                    # prueba a construirlo a partir de '-dc-ip' (una IP, no un principal válido) —
+                    # el propio certipy avisa ("Target name (-target) not specified and Kerberos
+                    # authentication is used. This might fail") y falla con
+                    # KDC_ERR_S_PRINCIPAL_UNKNOWN ("Server not found in Kerberos database"),
+                    # aunque la MISMA credencial ya esté confirmada válida por Kerberos en LDAP/SMB
+                    # (operator-reported en vivo, HTB Cicada). Con dc_host (FQDN ya capturado antes
+                    # en el run) certipy arma el SPN correcto.
+                    auth_c = auth_c + ["-k"] + (["-target", dc_host] if dc_host else [])
                 # OJO: a diferencia de nxc, certipy no admite la contraseña por fichero — va
                 # literal en el argv mientras el proceso corre (visible por ps aux/
                 # /proc/<pid>/cmdline durante esos segundos), inevitable con la interfaz de
@@ -15998,7 +16006,9 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                     [certipy, "find", "-u", f"{u}@{domain}"] + auth_c +
                     ["-dc-ip", ip, "-ns", ip, "-vulnerable", "-stdout"], timeout=120, quiet=True)
                 cshown = (f"certipy find -u {shlex.quote(u + '@' + domain)} {certipy_shown_sec}"
-                          f"{' -k' if use_krb else ''} -dc-ip {ip} -ns {ip} -vulnerable -stdout")
+                          f"{' -k' if use_krb else ''}"
+                          f"{' -target ' + shlex.quote(dc_host) if (use_krb and dc_host) else ''}"
+                          f" -dc-ip {ip} -ns {ip} -vulnerable -stdout")
                 _step(res, cshown, rc == 0, mask(out),
                       note="AD CS: plantillas de certificados vulnerables (ESC1-16) vía LDAP, sin escribir nada")
                 # G1: saca los nombres REALES de CA/plantilla de la salida para rellenar el 'certipy
@@ -23592,6 +23602,32 @@ def selftest():
         assert "_valid_cred" not in _fpr and "_valid_cred_admin" not in _fpr
         assert "_valid_cred_hash" not in _fpr and "_valid_cred_hash_admin" not in _fpr
 
+    # _fill_cred_placeholder: los dos next-steps GENÉRICOS de roasting que fp_ldap deja en el
+    # footprint ANÓNIMO ('DOMINIO/USER:PASS -request ... # AS-REP roast (con creds)'/'#
+    # Kerberoast (con creds)') se QUITAN (no se rellenan) en cuanto hay una credencial real:
+    # _creds_enum YA ejecutó el roasting de verdad con esa credencial (con '-k' si hizo falta),
+    # así que el placeholder relleno a ciegas (SIN '-k') es, en el mejor caso, redundante y en
+    # el peor, un next-step roto (bug real, HTB Cicada — ver _fill_cred_placeholder). Otro
+    # GetNPUsers que NO es este placeholder exacto (p. ej. uno '-no-pass' de RID cycling) debe
+    # sobrevivir intacto — solo se filtra por el texto EXACTO del comentario fijo.
+    _fc_roast = _fp("ldap", "LDAP", [389])
+    _fc_roast["next"] = [
+        "impacket-GetNPUsers DOMINIO/USER:PASS -request -dc-ip 10.129.1.255 -outputfile asrep.txt   # AS-REP roast (con creds): cuentas sin preauth → hash crackeable",
+        "impacket-GetUserSPNs DOMINIO/USER:PASS -request -dc-ip 10.129.1.255 -outputfile kerb.txt   # Kerberoast (con creds): cuentas con SPN → hash crackeable",
+        "impacket-GetNPUsers cicada.vl/ -usersfile ad_users.txt -no-pass -dc-ip 10.129.1.255   # AS-REP roast de RID cycling (debe sobrevivir)",
+    ]
+    _stash_valid_cred(_fc_roast, "Rosie.Powell", "Cicada123", False)
+    _fill_cred_placeholder([_fc_roast])
+    assert not any("AS-REP roast (con creds)" in n or "Kerberoast (con creds)" in n for n in _fc_roast["next"]), _fc_roast["next"]
+    assert any("RID cycling" in n for n in _fc_roast["next"]), _fc_roast["next"]   # el -no-pass no se toca
+    # Sin ninguna credencial real (best=None), el placeholder se queda intacto — sigue siendo la
+    # única guía disponible para el operador en ese caso.
+    _fc_noroast = _fp("ldap", "LDAP", [389])
+    _fc_noroast["next"] = list(_fc_roast["next"][:0]) + [
+        "impacket-GetNPUsers DOMINIO/USER:PASS -request -dc-ip 10.129.1.255 -outputfile asrep.txt   # AS-REP roast (con creds): cuentas sin preauth → hash crackeable"]
+    _fill_cred_placeholder([_fc_noroast])
+    assert any("AS-REP roast (con creds)" in n for n in _fc_noroast["next"]), _fc_noroast["next"]
+
     # Pass-the-hash (operator-reported: Administrator con -H tras backup_operator→DCSync, Pwn3d!
     # confirmado por LDAP/SMB/WINRM/WMI, pero el informe no daba NINGÚN comando para conectarse —
     # ni evil-winrm, ni wmiexec, ni xfreerdp — porque _stash_valid_cred descartaba CUALQUIER hash
@@ -24575,6 +24611,50 @@ def selftest():
     assert not any(re.search(r"\bcertipy\b(?!-ad)", n) for n in _cadres["next"]), \
         [n for n in _cadres["next"] if re.search(r"\bcertipy\b(?!-ad)", n)]
     assert all(" -H " not in n for n in _cadres["next"] if "certipy-ad" in n), _cadres["next"]
+
+    # certipy find + use_krb (NTLM restringido en el DC, credencial confirmada SOLO por Kerberos):
+    # sin '-target' (el FQDN del DC), certipy no puede armar el SPN del TGS y falla con
+    # KDC_ERR_S_PRINCIPAL_UNKNOWN (operator-reported en vivo, HTB Cicada: certipy avisó "Target
+    # name (-target) not specified and Kerberos authentication is used" y luego "Server not found
+    # in Kerberos database"). dc_host (FQDN ya capturado antes en el run, ver provided_creds_check)
+    # se lo da.
+    _krbc_cmds = []
+
+    def _fake_ldap_krb_certipy(cmd, timeout=None, quiet=False, **kw):
+        if cmd[0] == "FAKE_CERTIPY_KRB":
+            _krbc_cmds.append(cmd)
+            return 0, "[*] Finding certificate templates\n[*] Found 0 Certificate Authority(s)\n"
+        if any(m in cmd for m in _ENUM_MODS):
+            return 0, "LDAP 10.129.1.255 389 DC01 [+] (enum ok)"
+        return 0, "LDAP 10.129.1.255 389 DC01 [+] cicada.vl\\Rosie.Powell:Cicada123"
+    globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
+        (lambda: "FAKE_NXC"), _fake_ldap_krb_certipy, (lambda: "FAKE_CERTIPY_KRB"))
+    _krbc_res = _fp("reuse-ldap", "x", [389])
+    try:
+        _creds_enum(_krbc_res, "FAKE_NXC", "ldap", "10.129.1.255", "Rosie.Powell", "Cicada123",
+                    False, False, True, 389, 389, None, domain="cicada.vl", use_krb=True,
+                    dc_host="dc01.cicada.vl")
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
+            _real_nxc_bin2, _real_run_capture, _real_certipy_bin)
+    assert len(_krbc_cmds) == 1
+    assert "-target" in _krbc_cmds[0] and "dc01.cicada.vl" in _krbc_cmds[0], _krbc_cmds[0]
+    assert "-k" in _krbc_cmds[0], _krbc_cmds[0]
+    _kstep = next(s for s in _krbc_res["steps"] if "certipy find" in s["cmd"])
+    assert "-target dc01.cicada.vl" in _kstep["cmd"], _kstep["cmd"]   # mostrado == ejecutado
+    # Sin dc_host (no capturado todavía en este punto del run): se omite '-target' en vez de
+    # colar un placeholder inválido — mismo criterio que el resto de parámetros opcionales.
+    _krbc_res2 = _fp("reuse-ldap", "x", [389])
+    globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
+        (lambda: "FAKE_NXC"), _fake_ldap_krb_certipy, (lambda: "FAKE_CERTIPY_KRB"))
+    _krbc_cmds.clear()
+    try:
+        _creds_enum(_krbc_res2, "FAKE_NXC", "ldap", "10.129.1.255", "Rosie.Powell", "Cicada123",
+                    False, False, True, 389, 389, None, domain="cicada.vl", use_krb=True)
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
+            _real_nxc_bin2, _real_run_capture, _real_certipy_bin)
+    assert "-target" not in _krbc_cmds[0], _krbc_cmds[0]
 
     # Fixture multi-ESC (2.10.0 G6/7/8 + 2.20.0 G9/10 + 2.21.0 G11-15): ESC2/3/4/7/9/11/13/15/16 →
     # agente Any-Purpose on-behalf-of (ESC2), agente de inscripción (ESC3), reescritura a ESC1 (ESC4),
@@ -29873,6 +29953,22 @@ def _fill_cred_placeholder(footprints):
                              .replace("USER:'PASS'", f"{uq}:{pq}")
                              .replace("USER:PASS", f"{uq}:{pq}")
                             for n in fpr["next"]]
+        # fp_ldap añade, en el footprint ANÓNIMO (antes de que exista ninguna credencial), dos
+        # next-steps GENÉRICOS de roasting con este MISMO placeholder ('DOMINIO/USER:PASS -request
+        # ... # AS-REP roast (con creds)'/'# Kerberoast (con creds)'). Con una credencial de VERDAD
+        # como la de arriba, quedan REDUNDANTES: _creds_enum YA ejecuta el roasting real (con '-k'
+        # cuando la credencial solo autenticó por Kerberos) nada más validarla por SMB/LDAP — y el
+        # placeholder de aquí, al rellenarse a ciegas, NUNCA lleva ese '-k': si el DC tiene NTLM
+        # restringido, el next-step "rellenado" parece un comando real pero falla SIEMPRE con
+        # 'NTLM negotiation failed' (operator-reported en vivo, HTB Cicada — «Rosie.Powell» válida
+        # SOLO por Kerberos, el GetNPUsers/GetUserSPNs resultante sin '-k' en el informe). Se
+        # quitan (no se rellenan) en cuanto hay una credencial real: lo que ya se intentó solo no
+        # necesita además un next-step manual, roto o no.
+        _REDUNDANT_ROAST_SUFFIXES = (
+            "   # AS-REP roast (con creds): cuentas sin preauth → hash crackeable",
+            "   # Kerberoast (con creds): cuentas con SPN → hash crackeable")
+        for fpr in footprints:
+            fpr["next"] = [n for n in fpr["next"] if not n.endswith(_REDUNDANT_ROAST_SUFFIXES)]
     # Pass-the-hash: plantillas APARTE ('-u USER -H HASH'/'/u:USER /pth:HASH'/'-hashes :HASH
     # ...USER@'), nunca las mismas que la contraseña (cada herramienta usa un flag DISTINTO para
     # hash, no solo un valor distinto en el mismo flag — ver _stash_valid_cred). 'DOMINIO' (si lo
