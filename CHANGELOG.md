@@ -6,6 +6,40 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.29.1] - 2026-12-13
+
+Seguimiento directo de v2.29.0: probado en vivo contra el MISMO HTB Voleur, el arreglo
+automático de Kerberos funcionó (LDAP y SMB arreglados solos, backup de `/etc/krb5.conf`
+incluido), pero el operador reportó tres fallos al repetir a mano los comandos que palantir
+sugería o ejecutaba con esa misma credencial: `GetNPUsers`/`GetUserSPNs` daban
+`NTLM negotiation failed`, `dacledit` daba `invalidCredentials`, y el looteo de shares
+("no ha hecho looteo") no sacó nada de IT/NETLOGON/SYSVOL pese a ser legibles. Causa: el
+`use_krb` de v2.29.0 solo llegaba al `A()` de nxc y a `certipy find` — varios sitios de
+`_creds_enum` que construían su propia identidad NTLM `domain/user:pass` se quedaron sin `-k`.
+
+### Fixed
+
+- **`GetUserSPNs`/`GetNPUsers` (EJECUTADOS por palantir, no solo next-step): falso negativo
+  real en DC con NTLM restringido.** Sin `-k`, estas dos llamadas fallaban en silencio
+  (`NTLM negotiation failed`) y, como el código solo distingue "hashes encontrados" de
+  "coincide el regex de reloj desincronizado", el fallo no entraba en ninguna de las dos ramas
+  y se reportaba como "sin SPNs roasteables" / "sin cuentas AS-REP" — cuando en realidad el
+  check nunca llegó a autenticar. Ahora llevan `-k` (vía `use_krb`) igual que el resto de la
+  credencial.
+- **`secretsdump -just-dc-user krbtgt` (chequeo de DCSync, EJECUTADO) y sus dos next-steps
+  derivados** (`-just-dc` completo, `impacket-lookupsid`): mismo arreglo.
+- **`impacket-dacledit` (next-step manual de "ACL de 'Domain Admins'")**: el operador lo
+  copió tal cual y le dio `[-] automatic bind not successful - invalidCredentials`; ahora el
+  next-step incluye `-k` cuando aplica.
+- **`secretsdump -just-dc` del atajo "DCSync viable por membresía de grupo"**: mismo arreglo.
+- **Next-step final `nxc ldap --bloodhound`** (al final del bloque LDAP): mismo arreglo.
+- **Looteo de shares ("no ha hecho looteo"): `_smbclient_auth` no tenía ninguna opción de
+  Kerberos.** Con el DC restringiendo NTLM, `smbclient -U user%pass` fallaba en silencio y
+  `recurse ON; ls` no devolvía nada — se reportaba como "0 ficheros" en vez de como un fallo
+  de autenticación. `_smbclient_auth` acepta ahora `use_krb` y añade `-k` (Samba smbclient
+  pide su propio TGT con la misma contraseña, igual que nxc/impacket con `-k`, usando el
+  `/etc/krb5.conf` que ya escribió `maybe_setup_krb5`).
+
 ## [2.29.0] - 2026-12-13
 
 Seguimiento directo de v2.28.2 (STATUS_NOT_SUPPORTED en HTB Voleur): el next-step de Kerberos
