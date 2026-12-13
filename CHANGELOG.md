@@ -6,6 +6,24 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.28.1] - 2026-12-13
+
+Revisado el writeup público de **HTB Garfield** (la misma MV que motivó la detección de RODC en
+v2.26.0) buscando huecos. Encontrado uno: el hallazgo `rodc-krbtgt` (cuenta `krbtgt_NNNNN` propia
+de un RODC) no llevaba ningún next-step — se quedaba en "esto forja tickets RODC-scoped" sin decir
+CÓMO. Añadida la cadena de forja completa, con la sintaxis real confirmada en el writeup.
+
+### Added
+
+- **Cadena de forja del Golden Ticket RODC-scoped.** El hallazgo `rodc-krbtgt` ahora adjunta:
+  `impacket-lookupsid` (SID del dominio) → `impacket-ticketer -aesKey … -domain-sid … -rodcNo
+  <N> -user-id 500 Administrator` (el número de RODC se extrae SOLO del propio nombre de cuenta
+  `krbtgt_<N>`, sin adivinar) → `impacket-wmiexec -k` con el ticket forjado. La clave AES/NT
+  sale de comprometer ESE RODC (`mimikatz lsadump::lsa /inject /name:krbtgt_<N>` o secretsdump
+  contra él). `-rodcNo` es justo lo que limita el ticket al alcance de ese RODC — sin él,
+  `ticketer.py` forjaría un Golden Ticket de DOMINIO con una clave que no es la del dominio y
+  fallaría en el KDC. Todo next-step manual (forjar/usar tickets no es OSCP-safe).
+
 ## [2.28.0] - 2026-12-13
 
 Lote nacido de revisar un run real contra **HTB Fluffy** (AD CS ESC16): arregla varios fallos
