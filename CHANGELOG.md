@@ -6,6 +6,73 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.28.0] - 2026-12-13
+
+Lote nacido de revisar un run real contra **HTB Fluffy** (AD CS ESC16): arregla varios fallos
+que el operador vio en vivo y **completa los 7 vectores de AD** que quedaban pendientes. Todo
+sigue READ-ONLY / recommend-only — lo que no es OSCP-safe (escrituras, explotación) sale como
+next-step manual, nunca se ejecuta.
+
+### Fixed
+
+- **Fuga de `repr` de objetos en el informe (scrubber).** `nxc --verbose` envuelto por el
+  `RichHandler` partía las líneas de `<impacket…SHARE_INFO_1 object at 0x…>` en dos, y la mitad
+  sin la dirección hex (`… object at`) se colaba en `report.html` (42 fugas en el run de Fluffy).
+  `_NXC_OBJREPR_RE` ahora casa también el arranque de `repr` envuelto y la cola `0x…>` suelta.
+- **`-hashes` sin `:` en comandos ejecutados en vivo (certipy / secretsdump).** La sonda de
+  `certipy find` y la de DCSync (`secretsdump`) pasaban el hash NT pelado. `secretsdump` hace
+  `hashes.split(':')` → **crash** (`ValueError`) con un hash sin `:`. Ahora se padean igual que
+  GetUserSPNs/GetNPUsers: certipy `:<NT>`, secretsdump `<LM_vacío>:<NT>`.
+- **LAPSv1 con usuario vacío se perdía (`_LAPS_HIT_RE`).** El regex exigía `User:\S+` (≥1
+  no-espacio), pero LAPSv1 (`ms-Mcs-AdmPwd`) deja el usuario VACÍO (15 espacios de relleno) → no
+  casaba y la contraseña LAPS legible no salía. Cambiado a `.*?` perezoso (v1 y v2, mismo módulo).
+- **ESC16: `-upn` con UPN completo.** El `account update` de ESC16 ponía `-upn administrator`
+  pelado; contra Fluffy en vivo eso daba *constraint-violation*. Ahora usa el UPN completo
+  (`administrator@<dominio>`), como en el resto de la cadena.
+
+### Changed
+
+- **Guía ante `certipy req` que falla sobre túnel (RPC / "No route to host").** Tras investigar
+  el método de `certipy req` v5 (RPC por named-pipe 445 → endpoint-mapper 135+dinámico; `-web`,
+  `-dcom`, `-dynamic-endpoint` solo reordenan, no saltan el 135): el fallo de Fluffy era de RED
+  (túnel/VPN/`/etc/hosts`), NO de flags. Nuevo next-step que lo explica y lista el diagnóstico.
+- **`certipy-ad` NO está obsoleto ni tiene un "fork mantenido".** Aclarado en la guía: `certipy-ad`
+  (apt/PyPI) ES la herramienta de **ly4k/Certipy**, el mismo código canónico y mantenido; no hay
+  fork que lo supere. Se mantiene el binario `certipy-ad` y se añade el hint de versión
+  (`certipy -v >= 5.0.0` para ESC16).
+- **Retirado el `--trusted-for-delegation` muerto de nxc.** nxc lo dejó como stub `[REMOVED]`;
+  palantir corría una orden que ya no hace nada. La delegación la cubren las queries ldapsearch
+  unconstrained/constrained de `_creds_enum`.
+
+### Added — los 7 vectores de AD que faltaban (todos read-only)
+
+- **AD#1 — Enumeración de GPOs (`_parse_gpos`).** `ldapsearch (objectClass=groupPolicyContainer)`
+  lista cada GPO con su GUID (el que pide `pygpoabuse -gpo-id`). Saber QUIÉN puede escribir exige
+  parsear el SD binario → se resuelve con `nxc -M daclread -o TARGET_DN=<DN del GPO>` + BloodHound
+  (next-steps). Hallazgo `info` (filtra los dos GPO por defecto).
+- **AD#2 — Lista consolidada de `adminCount=1`.** El módulo `--admin-count` ya corría pero su
+  salida solo quedaba en crudo; ahora es un hallazgo `info` con los objetivos de mayor valor
+  (protegidos por AdminSDHolder) para dirigir kerberoast/AS-REP/ACL a ESAS cuentas primero.
+- **AD#3 — Usuarios (no equipos) con `PASSWD_NOTREQD` (`_parse_pwd_not_required`).** Admiten
+  contraseña VACÍA → candidatas a login sin contraseña. Separa los `$` (equipos, ya cubiertos por
+  pre2k). `alta` si hay alguno habilitado, con el next-step del test de pw vacía (paso MANUAL).
+- **AD#4 — Quién puede hacer DCSync.** Cuando no se consigue el hash de `krbtgt`, emite un
+  hallazgo `info` + `nxc -M daclread -o TARGET_DN=<raíz> RIGHTS=DCSync` y la query de BloodHound
+  "Find Principals with DCSync Rights" para enumerar los principales con derecho de replicación.
+- **AD#5 — Despliegue de LAPS en el dominio.** `ldapsearch` por `ms-Mcs-AdmPwdExpirationTime` /
+  `msLAPS-PasswordExpirationTime`: confirma que LAPS está puesto (aunque esta credencial no pueda
+  leer las contraseñas) y recomienda resolver QUIÉN sí puede (extended rights). `info`.
+- **AD#6 — Kerberoast DIRIGIDO como alternativa SIGILOSA.** En la auditoría dinámica de ACL, con
+  `GenericWrite/GenericAll` sobre una cuenta de alto valor, además del `set password` (RUIDOSO)
+  ahora emite la cadena stealth: plantar un SPN → `GetUserSPNs -request-user` → `hashcat -m 13100`
+  → **LIMPIEZA** (quitar el SPN). No le toca la contraseña, el dueño no se entera.
+- **AD#7 — `pwdLastSet` muy antiguo en cuentas de equipo (`_parse_stale_computers`).** Una cuenta
+  de equipo sana rota su contraseña cada ~30 días; una de hace años está ABANDONADA y su credencial
+  NO cambia (sigue válida si sale en un volcado viejo / es pre2k / se adivina). FILETIME →
+  edad determinista (parser puro). `media`.
+- Parsers puros nuevos con selftest: `_filetime_to_unix`, `_parse_stale_computers`, `_parse_gpos`,
+  `_parse_pwd_not_required`; y tests de los findings AD#2/AD#3 y de la cadena AD#6.
+
 ## [2.27.0] - 2026-12-13
 
 Lote de **detección de delegaciones y backdoors de AD**, todo READ-ONLY / recommend-only. Cubre
