@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.29.1"
+__version__ = "2.29.2"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -4317,7 +4317,7 @@ def _smbclient_auth(user, secret="", is_hash=False, domain="", use_krb=False):
     return ["-U", f"{up}%{secret or ''}"] + krb
 
 
-def _loot_share(res, ip, share, auth, base, cred_label=""):
+def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
     """--loot: DESCARGA (SOLO LECTURA) de un share legible los ficheros bajo el cap de tamaño
     (LOOT_MAX_MB), los guarda en <base>/loot/<share>/ y hace grep LOCAL de su CONTENIDO buscando
     secretos — más a fondo que el spider por nombre o el --content de nxc, porque lee DENTRO de
@@ -4326,19 +4326,27 @@ def _loot_share(res, ip, share, auth, base, cred_label=""):
     la receta para convertirlos en credencial. Destila: por fichero con coincidencia emite las
     líneas que casan + la ruta, no vuelca el fichero entero. `auth` son los args de smbclient
     (ver _smbclient_auth); `cred_label` etiqueta la identidad en los hallazgos. SOLO LECTURA sobre
-    el objetivo (descargar = leer); lo escrito queda en disco local, nunca en el target."""
+    el objetivo (descargar = leer); lo escrito queda en disco local, nunca en el target.
+    `smb_target`: FQDN del objetivo cuando la credencial autentica por Kerberos (ver
+    provided_creds_check/_creds_enum). smbclient REAL (a diferencia de nxc/impacket) necesita el
+    HOSTNAME, no la IP, en el UNC para construir el SPN 'cifs/host' — con la IP como target da
+    'NT_STATUS_NOT_SUPPORTED' aunque krb5.conf/reloj ya estén bien (operator-reported en vivo,
+    HTB Voleur). Se usa el hostname SOLO en el UNC; '-I ip' fuerza la conexión TCP por la IP
+    (no depende de que el hostname resuelva vía DNS/hosts, solo hace falta como string para el SPN)."""
     if share.upper() in _LOOT_SKIP_SHARES:
         return
     if not have("smbclient"):
         res["missing"].append("smbclient")
         return
     tag = f" (cred {cred_label})" if cred_label else ""
-    rc, out = run_capture(["smbclient", f"//{ip}/{share}"] + auth + ["-c", "recurse ON; ls"], timeout=120)
+    target = smb_target if smb_target else ip
+    conn = ["-I", ip] if smb_target and smb_target != ip else []
+    rc, out = run_capture(["smbclient", f"//{target}/{share}"] + conn + auth + ["-c", "recurse ON; ls"], timeout=120)
     files = _smb_recurse_files(out)
     cap = int(LOOT_MAX_MB * 1024 * 1024)
     eligible, skipped_big, skipped_fp, skipped_quote = _loot_eligible(files, cap)
     if not eligible:
-        _step(res, f"smbclient //{ip}/{share} {' '.join(auth)} -c 'recurse ON; ls'   # --loot: nada bajo el cap",
+        _step(res, f"smbclient //{target}/{share} {' '.join(conn + auth)} -c 'recurse ON; ls'   # --loot: nada bajo el cap",
               bool(files), out, note=f"--loot: 0 ficheros ≤ {LOOT_MAX_MB} MB en '{share}' "
               f"({len(files)} fichero(s); {skipped_big} por encima del cap; {skipped_fp} ruido de instalador; "
               f"{skipped_quote} con comilla doble en el nombre)")
@@ -4357,7 +4365,7 @@ def _loot_share(res, ip, share, auth, base, cred_label=""):
         gets.append(f'get "{rel}" "{local}"')
         local_map.append((rel, local, sz))
     if gets:
-        run_capture(["smbclient", f"//{ip}/{share}"] + auth + ["-c", "prompt OFF; " + "; ".join(gets)], timeout=600)
+        run_capture(["smbclient", f"//{target}/{share}"] + conn + auth + ["-c", "prompt OFF; " + "; ".join(gets)], timeout=600)
     # Grep LOCAL de lo descargado (+ marca por nombre los binarios de alto valor).
     # El VALOR del secreto va en el TEXTO del hallazgo (lo que el operador quiere leer); al bloque
     # de comandos solo van recetas REALES de cracking (vault/clave/GPP). La evidencia línea-a-línea
@@ -4401,7 +4409,7 @@ def _loot_share(res, ip, share, auth, base, cred_label=""):
             _attach_cmd(res, _lh, cmds)
         evidence.append(f"{local_rel}:")
         evidence += [f"  [{lbl}] {ln}" for lbl, ln in hits]
-    _step(res, f"smbclient //{ip}/{share} … get (x{len(gets)})",
+    _step(res, f"smbclient //{target}/{share} … get (x{len(gets)})",
           looted > 0,
           "\n".join(evidence[:200]) if evidence else "\n".join(f"{rel}  ({sz}B)" for rel, _l, sz in local_map[:50]),
           note=f"--loot: {looted} fichero(s) ≤ {LOOT_MAX_MB} MB descargados de '{share}' a {loot_root} "
@@ -14846,7 +14854,7 @@ def _parse_adidnsdump_csv(text):
 
 
 def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, dp, base, seen=None, domain=None,
-                 use_krb=False):
+                 use_krb=False, dc_host=None):
     """Fase 5d — enumeración de SOLO LECTURA por SMB/LDAP USANDO la credencial aportada que
     ACABA de validar (no null/guest): es justo lo que el operador espera al dar -u/-p/-H, y
     lo que faltaba (antes la credencial solo se probaba como login y la enum iba como sesión
@@ -14869,7 +14877,12 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
     `res` (antes de separarlos por protocolo, un único `res` compartido bastaba).
     `use_krb`: la credencial solo autenticó por Kerberos (NTLM restringido en el DC, ver
     _kerberos_fallback) — todas las llamadas nxc de aquí (vía el closure A()) y la de
-    'certipy find' añaden '-k' para seguir autenticando por Kerberos en vez de NTLM."""
+    'certipy find' añaden '-k' para seguir autenticando por Kerberos en vez de NTLM.
+    `dc_host`: FQDN del objetivo si se conoce (ver provided_creds_check) — SOLO lo usa el
+    looteo real de smbclient (_loot_share): a diferencia de nxc/impacket, el smbclient REAL
+    necesita el HOSTNAME (no la IP) para construir el SPN 'cifs/host' al autenticar por
+    Kerberos (operator-reported en vivo: 'NT_STATUS_NOT_SUPPORTED' con la IP como target
+    aunque krb5.conf/reloj ya estuvieran bien; con el hostname como target, funciona)."""
     import tempfile
     _scope = "dominio" if is_dc else "locales"
     _steps_preview = {
@@ -14984,8 +14997,15 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
             # con la misma identidad que nxc validó (hash → --pw-nt-hash).
             if LOOT and readable:
                 _loot_auth = _smbclient_auth(u, secret, is_hash, domain, use_krb=use_krb)
+                # smbclient REAL (a diferencia de nxc/impacket) necesita el HOSTNAME, no la IP,
+                # como target para construir el SPN 'cifs/host' al autenticar por Kerberos — con
+                # la IP, 'NT_STATUS_NOT_SUPPORTED' incluso con krb5.conf/reloj ya correctos
+                # (operator-reported en vivo, HTB Voleur). '-I ip' mantiene la conexión TCP por
+                # IP (sin depender de que el hostname resuelva) y el hostname solo se usa para el
+                # SPN. Sin use_krb o sin dc_host conocido, se sigue igual que siempre (target=ip).
+                _loot_target = dc_host if (use_krb and dc_host) else None
                 for share in readable:
-                    _loot_share(res, ip, share, _loot_auth, base, cred_label=u)
+                    _loot_share(res, ip, share, _loot_auth, base, cred_label=u, smb_target=_loot_target)
             # nxc content-spider: SOLO con --no-loot (si no, el botín ya lee dentro → duplicado).
             elif SPIDER and readable:
                 _nxc_spider(res, nxc, ip, A(), shown_auth, readable, SPIDER_PATTERN)
@@ -17038,11 +17058,13 @@ def _nxc_try_cred(nxc, np, ip, user, secret, is_hash, local_auth, port, dp, doma
 
 
 def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enriched,
-                 nxc, local_auth, is_dc, base, ad_seen, domain):
+                 nxc, local_auth, is_dc, base, ad_seen, domain, dc_host=None):
     """Reprueba cada credencial del pool contra todos los servicios detectados y, si abre uno
     smb/ldap nuevo, lo enumera (lo que puede volcar MÁS credenciales → nuevas rondas). Escribe
     cada paso/hallazgo en el footprint-dict del protocolo correspondiente (res_by_proto). Ver la
-    cabecera de esta sección para los límites (1 intento/cred/proto, rondas y nº de creds)."""
+    cabecera de esta sección para los límites (1 intento/cred/proto, rondas y nº de creds).
+    `dc_host`: ver provided_creds_check — se pasa tal cual a _creds_enum para el looteo real
+    de smbclient por Kerberos."""
     if not cred_pool:
         return
     if len(cred_pool) > _REUSE_MAX_CREDS:
@@ -17119,13 +17141,13 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                 if np in ("smb", "ldap") and np not in enriched:
                     enriched.add(np)
                     _creds_enum(res, nxc, np, ip, u, secret, ch, local_auth, is_dc, port, dp, base, ad_seen, domain,
-                                use_krb=use_krb)
+                                use_krb=use_krb, dc_host=dc_host)
         if not progressed:
             break
 
 
 def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_hash=False, base=None, domain=None,
-                          known_ad_users=False):
+                          known_ad_users=False, dc_host=None):
     """Fase 5d: prueba las credenciales aportadas contra cada servicio detectado con nxc
     (reutilización entre protocolos). Devuelve UN footprint-dict POR PROTOCOLO REAL usado
     (proto="reuse-smb"/"reuse-ldap"/…, no un único bloque "reuse" mezclando todos como antes)
@@ -17173,7 +17195,16 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
     `known_ad_users`: True si un --resume ANTERIOR (ver run_one) ya dejó constancia de la
     lista COMPLETA de usuarios del dominio (de cualquier credencial/protocolo de esa ejecución
     previa) — siembra `ad_seen` con el marcador para que ni LDAP ni SMB la vuelvan a lanzar
-    tampoco para la credencial NUEVA de este run (ver el salto en _creds_enum)."""
+    tampoco para la credencial NUEVA de este run (ver el salto en _creds_enum).
+
+    `dc_host`: FQDN del objetivo ('netbios.dominio', de netbios_computer_name — ver run_one),
+    si se conoce. Operator-reported en vivo (HTB Voleur): tras el arreglo de Kerberos
+    (_kerberos_fallback/use_krb), el looteo de shares (smbclient REAL, no nxc/impacket) seguía
+    fallando en silencio con la MISMA credencial Kerberos-only — smbclient necesita el
+    HOSTNAME (no la IP) para construir el SPN 'cifs/host' correcto; con la IP como target,
+    confirmado en vivo con smbclient real: 'NT_STATUS_NOT_SUPPORTED' incluso con krb5.conf y
+    reloj ya correctos. nxc/impacket NO tienen este problema (su propio cliente Kerberos en
+    Python no exige ese SPN exacto), así que `dc_host` solo hace falta para _loot_share."""
     import tempfile
     if not creds and not bulk:
         return []
@@ -17505,7 +17536,7 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
             if (ok or pwn) and np in ("smb", "ldap") and np not in enriched:
                 enriched.add(np)
                 _creds_enum(res, nxc, np, ip, u, p, is_hash, local_auth, is_dc, port, dp, base, ad_seen, domain,
-                            use_krb=use_krb)
+                            use_krb=use_krb, dc_host=dc_host)
             elif (ok or pwn) and np == "mssql" and np not in enriched:   # mysql/postgres: ver _db_cred_test arriba
                 enriched.add(np)   # BD: lista bases/tablas no de sistema (+ impersonación/linked/sysadmin en MSSQL)
                 _db_enum(res, np, ip, port, u, p, base, is_hash=is_hash)
@@ -17520,7 +17551,7 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
     # escrito sobrevive igual si _reuse_chain se para a mitad.
     try:
         _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enriched,
-                     nxc, local_auth, is_dc, base, ad_seen, domain)
+                     nxc, local_auth, is_dc, base, ad_seen, domain, dc_host=dc_host)
     except Exception as e:
         _phase_fail("credenciales aportadas (retroalimentación)", e, base)
     # #31: servicios crackeables footprinteados SIN camino automatizado (p. ej. oracle) — se avisa
@@ -21639,6 +21670,31 @@ def selftest():
     assert _smbclient_auth("svc", "P@ss", use_krb=True) == ["-U", "svc%P@ss", "-k"]
     assert _smbclient_auth("adm", "aad3b435b51404eeaad3b435b51404ee:" + "de" * 16, is_hash=True, use_krb=True) \
         == ["-U", "adm%" + "de" * 16, "--pw-nt-hash", "-k"]
+    # _loot_share con smb_target (use_krb=True, ver _creds_enum): el UNC usa el HOSTNAME, no la
+    # IP (smbclient REAL necesita el hostname para el SPN 'cifs/host' — con la IP da
+    # NT_STATUS_NOT_SUPPORTED, operator-reported en vivo contra HTB Voleur), y se añade '-I ip'
+    # para que la conexión TCP siga yendo por la IP (no depende de que el hostname resuelva).
+    _loot_cmds, _real_have_loot, _real_rc_loot = [], globals()["have"], run_capture
+    globals()["have"] = lambda *_a, **_k: True
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (_loot_cmds.append(cmd), (0, ""))[1]
+    try:
+        _loot_share(_fp("loot-test", "x", [445]), "10.129.232.130", "IT",
+                    ["-U", "ryan.naylor%HollowOct31Nyt", "-k"], None,
+                    cred_label="ryan.naylor", smb_target="dc.voleur.htb")
+    finally:
+        globals()["have"], globals()["run_capture"] = _real_have_loot, _real_rc_loot
+    assert _loot_cmds[0][:2] == ["smbclient", "//dc.voleur.htb/IT"]
+    assert "-I" in _loot_cmds[0] and _loot_cmds[0][_loot_cmds[0].index("-I") + 1] == "10.129.232.130"
+    # sin smb_target (comportamiento de siempre, NTLM o sin dc_host conocido): target = ip, sin '-I'.
+    _loot_cmds.clear()
+    globals()["have"] = lambda *_a, **_k: True
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (_loot_cmds.append(cmd), (0, ""))[1]
+    try:
+        _loot_share(_fp("loot-test", "x", [445]), "10.129.232.130", "IT",
+                    ["-U", "ryan.naylor%HollowOct31Nyt"], None, cred_label="ryan.naylor")
+    finally:
+        globals()["have"], globals()["run_capture"] = _real_have_loot, _real_rc_loot
+    assert _loot_cmds[0][:2] == ["smbclient", "//10.129.232.130/IT"] and "-I" not in _loot_cmds[0]
     # _loot_hivalue_hint / _LOOT_HIVALUE_NAME_RE: ficheros de alto valor por NOMBRE (binarios que el
     # grep de texto no vería) + su receta de cracking.
     assert "KeePass" in _loot_hivalue_hint("Backups\\secrets.kdbx")
@@ -23577,7 +23633,7 @@ def selftest():
     _real_reuse_chain = _reuse_chain
 
     def _boom_reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enriched,
-                           nxc, local_auth, is_dc, base, ad_seen, domain):
+                           nxc, local_auth, is_dc, base, ad_seen, domain, dc_host=None):
         next(iter(res_by_proto.values()))["findings"].append(("alta", "hallazgo justo antes de reventar"))
         raise ValueError("embedded null byte")
 
@@ -30246,13 +30302,20 @@ def run_one(ip, name, args, folder=None):
                 if name and name not in _early_domains:
                     _early_domains = sorted(set(_early_domains) | {name})
                 _early_ad_domain = next((d for d in _early_domains if base_domain(d) == d), None)
+                # FQDN del objetivo ('netbios.dominio'), SOLO para que el looteo real de smbclient
+                # (ver _loot_share/provided_creds_check) construya el SPN 'cifs/host' por Kerberos —
+                # operator-reported en vivo (HTB Voleur): con la IP como target, smbclient REAL da
+                # 'NT_STATUS_NOT_SUPPORTED' aunque krb5.conf/reloj ya estén bien. netbios_computer_name
+                # ya lee nbstat/rdp-ntlm-info/smb-os-discovery recogidos en la Fase 2 — sin red extra.
+                _dc_netbios = netbios_computer_name(services, host)
+                _dc_host_guess = f"{_dc_netbios.lower()}.{_early_ad_domain}" if (_dc_netbios and _early_ad_domain) else None
                 # Sin AD, _early_ad_domain sale None — pero nxc SIGUE necesitando un '-d' correcto
                 # para NTLM (ver provided_creds_check): el WORKGROUP NetBIOS es el valor que toca
                 # en ese caso (mismo fallback que ya usa creds_check en Fase 5c).
                 newcreds = provided_creds_check(ip, services, pcreds, bulk=bulk, local_auth=args.local_auth,
                                                 is_hash=bool(args.hash), base=base,
                                                 domain=_early_ad_domain or netbios_workgroup(services, host),
-                                                known_ad_users=_known_ad_users)
+                                                known_ad_users=_known_ad_users, dc_host=_dc_host_guess)
                 for f in newcreds:
                     f["phase"] = "creds_provided"
                 fresh_creds_provided += newcreds

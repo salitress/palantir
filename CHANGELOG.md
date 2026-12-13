@@ -6,6 +6,28 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.29.2] - 2026-12-13
+
+Seguimiento directo de v2.29.1: el looteo de shares (`--loot`) seguía sin funcionar con una
+credencial Kerberos-only pese a que `_smbclient_auth` ya llevaba `-k`. El operador diagnosticó
+el porqué probando `smbclient` real a mano contra el mismo HTB Voleur: con la IP como UNC
+(`//10.129.232.130/IT --use-kerberos`) da `NT_STATUS_NOT_SUPPORTED` aunque `/etc/krb5.conf` y
+el reloj ya estén correctos; con el **hostname** (`//dc.voleur.htb/IT`) autentica bien.
+Confirmado con `kinit`/`klist` aislado (TGT obtenido sin problema) que el fallo no era de
+Kerberos en sí, sino de cómo smbclient construye el SPN `cifs/host` — necesita el hostname del
+DC, no su IP (a diferencia de nxc/impacket, que no tienen este requisito).
+
+### Fixed
+
+- **`_loot_share`/`_smbclient_auth`: el looteo real de shares por Kerberos usaba la IP como
+  UNC.** Ahora `_creds_enum` calcula el FQDN del objetivo (`netbios_computer_name` + dominio,
+  ya recogidos en la Fase 2 — sin red extra) y, cuando la credencial autenticó por Kerberos
+  (`use_krb`), se lo pasa a `_loot_share` como `smb_target`: el UNC pasa a ser
+  `//dc.voleur.htb/share` en vez de `//10.129.232.130/share`, con `-I 10.129.232.130` añadido
+  para que la conexión TCP siga yendo por la IP (no depende de que el hostname resuelva por
+  DNS/hosts, solo hace falta como string para el SPN). Sin Kerberos o sin hostname conocido,
+  se sigue exactamente igual que antes (target = IP).
+
 ## [2.29.1] - 2026-12-13
 
 Seguimiento directo de v2.29.0: probado en vivo contra el MISMO HTB Voleur, el arreglo
