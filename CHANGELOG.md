@@ -6,6 +6,26 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.30.5] - 2026-12-14
+
+Reportado en vivo contra HTB Voleur (2ª confirmación, writeup propio): el auto-fix de Kerberos
+de 2.29.0 ("que palantir haga todo solo") escribía un `/etc/krb5.conf` que, en la práctica,
+seguía fallando con `NT_STATUS_NOT_SUPPORTED` — y lo peor, cuando fallaba lo reportaba como
+"la credencial probablemente está mal" en vez de "mi propio krb5.conf está mal hecho".
+
+### Fixed
+
+- **`kdc`/`admin_server` con la IP del DC, en vez de su FQDN, no basta.** `_krb5_conf_content`
+  usaba la IP a propósito (MIT krb5 la acepta como literal) para no depender de que el FQDN ya
+  estuviera en `/etc/hosts` — pero nxc/impacket traen su PROPIA implementación de Kerberos en
+  Python (no llaman a las librerías del sistema), más estricta con esto que un `kinit` real:
+  con la IP ahí, seguía fallando; solo se arregló con el FQDN. Ahora `_krb5_conf_content` usa el
+  FQDN del DC (`dc_host`, ya capturado antes en el run — ver 2.30.4) cuando se conoce, con la IP
+  como último recurso si no. `_maybe_add_krb5_hosts_entry` (nueva) añade la entrada
+  IP+FQDN+dominio a `/etc/hosts` ella sola si hace falta, sin esperar a `maybe_add_hosts` (que
+  corre más tarde en el run) — mismo patrón no interactivo (`sudo -n`) que el resto del
+  auto-fix. `maybe_setup_krb5`/`_kerberos_fallback` ahora reciben y propagan `dc_host`.
+
 ## [2.30.4] - 2026-12-14
 
 Reportado en vivo contra HTB Cicada (continuación de 2.30.3, mismo objetivo): el fix de

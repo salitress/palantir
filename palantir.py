@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.30.4"
+__version__ = "2.30.5"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -3299,20 +3299,57 @@ def _nxc_kerberos_retry_cmd(nxc, np, ip, user, secret, is_hash, domain):
         f"&& {nxc} {np} {ip} -u {shlex.quote(user)} {auth} -k")
 
 
-def _krb5_conf_content(domain, ip):
-    """Texto completo de /etc/krb5.conf para autenticar por Kerberos contra `domain` SIN DNS:
-    kdc/admin_server = la IP del DC directamente (MIT krb5 acepta un literal de IP ahí) — evita
-    depender de que el FQDN del DC ya esté en /etc/hosts, que en este punto del run puede no
-    estar poblado todavía (maybe_add_hosts corre más tarde, ver run_one). Con
+def _krb5_conf_content(domain, ip, dc_host=None):
+    """Texto completo de /etc/krb5.conf para autenticar por Kerberos contra `domain`: kdc/
+    admin_server = el FQDN del DC (dc_host) cuando se conoce. Un literal de IP ahí parecía
+    razonable (MIT krb5 lo acepta) pero REVIENTA en la práctica con NT_STATUS_NOT_SUPPORTED —
+    operator-reported en vivo, HTB Voleur (2ª confirmación, writeup propio): nxc/impacket traen
+    su PROPIA implementación de Kerberos en Python (no llaman a las librerías del sistema MIT
+    krb5), más estricta con esto que un 'kinit' real; con IP en kdc/admin_server seguía fallando,
+    corregido al cambiar a FQDN. Si no se conoce el FQDN del DC en este punto del run
+    (netbios_computer_name/discover_domains no dieron nada todavía), cae a la IP como último
+    recurso (peor que nada, pero sigue siendo mejor esfuerzo sin ese dato). Con
     dns_lookup_realm/dns_lookup_kdc=false, nxc/impacket usan ESTE fichero tal cual, sin
-    intentar resolver nada por DNS. Puro → testeable sin red ni disco."""
+    intentar resolver nada por DNS — el FQDN en sí se resuelve vía /etc/hosts (ver
+    maybe_setup_krb5, que añade esa línea él solo si hace falta, SIN esperar a
+    maybe_add_hosts que corre más tarde en el run). Puro → testeable sin red ni disco."""
     realm = domain.upper()
+    kdc = dc_host.lower() if dc_host else ip
     return (
         f"[libdefaults]\n    default_realm = {realm}\n    dns_lookup_realm = false\n"
         "    dns_lookup_kdc = false\n\n"
-        f"[realms]\n    {realm} = {{\n        kdc = {ip}\n        admin_server = {ip}\n    }}\n\n"
+        f"[realms]\n    {realm} = {{\n        kdc = {kdc}\n        admin_server = {kdc}\n    }}\n\n"
         f"[domain_realm]\n    .{domain} = {realm}\n    {domain} = {realm}\n"
     )
+
+
+def _maybe_add_krb5_hosts_entry(res, ip, dc_host, domain):
+    """Añade SOLO (sin preguntar, 'sudo -n') la línea 'IP FQDN dominio' a /etc/hosts si el FQDN
+    del DC (dc_host) aún no está ahí — hace falta para que el 'kdc'/'admin_server' en FQDN de
+    _krb5_conf_content resuelva. maybe_add_hosts (la oferta interactiva normal) corre más tarde en
+    el run (ver run_one) — demasiado tarde para este reintento de Kerberos, así que este fix lo
+    hace él solo, sin esperarla. Mismo patrón no interactivo que el resto de _kerberos_fallback:
+    sin sudo cacheado, falla al instante (nunca se queda colgado esperando una contraseña). Solo
+    AÑADE (a diferencia de krb5.conf, /etc/hosts convive con cualquier otro contenido — mismo
+    criterio que maybe_add_hosts)."""
+    path = Path("/etc/hosts")
+    try:
+        current = path.read_text() if path.exists() else ""
+    except OSError:
+        return
+    if _hosts_has(dc_host, current):
+        return
+    line = f"{ip} {dc_host} {domain}"
+    cmd = ["tee", "-a", str(path)] if is_root() else ["sudo", "-n", "tee", "-a", str(path)]
+    rc, out = run_capture(cmd, timeout=10, input_text=line + "\n")
+    shown = f"echo '{line}' | {'tee -a' if is_root() else 'sudo -n tee -a'} {path}"
+    _step(res, shown, rc == 0, out,
+          note="añade la IP+FQDN del DC a /etc/hosts para que el krb5.conf del reintento Kerberos resuelva el KDC por nombre (no por IP, ver _krb5_conf_content)")
+    if rc != 0:
+        res["next"].append(
+            f"echo '{line}' | sudo tee -a /etc/hosts   # no pude añadirlo solo (¿sin sudo cacheado? "
+            "'sudo -v' antes de relanzar) — hazlo a mano para que el reintento con '-k' (kdc/admin_server "
+            "por FQDN) pueda resolver el KDC")
 
 
 # (ip, domain) → True/False ya intentado en ESTE proceso: _kerberos_fallback puede llamar a
@@ -3322,7 +3359,7 @@ def _krb5_conf_content(domain, ip):
 _KRB5_SETUP_CACHE: dict = {}
 
 
-def maybe_setup_krb5(res, ip, domain):
+def maybe_setup_krb5(res, ip, domain, dc_host=None):
     """Escribe /etc/krb5.conf SOLO, para que un reintento con '-k' tras STATUS_NOT_SUPPORTED (ver
     _ntlm_restricted_indeterminate) funcione sin que el operador tenga que tocar nada — pedido en
     vivo ("que palantir haga todo solo"). Si el fichero YA tiene contenido (de otro
@@ -3332,15 +3369,20 @@ def maybe_setup_krb5(res, ip, domain):
     comportamiento ambiguo) — aquí la única opción segura es sobrescribir-con-backup, no
     fusionar. Mismo patrón NO interactivo que _try_clock_sync (ntpdate): 'sudo -n' si no es
     root — si no hay sudo cacheado, falla al instante, nunca se queda el escaneo colgado
-    esperando una contraseña que nadie va a teclear. Devuelve True si al terminar el fichero
-    queda en el estado que hace falta para que '-k' funcione."""
+    esperando una contraseña que nadie va a teclear. `dc_host` (FQDN del DC, ver run_one): si se
+    conoce, _krb5_conf_content lo usa para kdc/admin_server (hace falta de verdad, ver su
+    docstring) y aquí se asegura ANTES su entrada en /etc/hosts (_maybe_add_krb5_hosts_entry),
+    sin esperar a maybe_add_hosts (corre más tarde en el run). Devuelve True si al terminar el
+    fichero queda en el estado que hace falta para que '-k' funcione."""
     if not domain:
         return False
-    key = (ip, domain)
+    key = (ip, domain, dc_host)
     if key in _KRB5_SETUP_CACHE:
         return _KRB5_SETUP_CACHE[key]
+    if dc_host:
+        _maybe_add_krb5_hosts_entry(res, ip, dc_host, domain)
     path = Path("/etc/krb5.conf")
-    content = _krb5_conf_content(domain, ip)
+    content = _krb5_conf_content(domain, ip, dc_host)
     try:
         existing = path.read_text() if path.exists() else ""
     except OSError:
@@ -3367,7 +3409,7 @@ def maybe_setup_krb5(res, ip, domain):
     write_cmd = ["tee", str(path)] if is_root() else ["sudo", "-n", "tee", str(path)]
     rc, out = run_capture(write_cmd, timeout=10, input_text=content)
     ok = rc == 0
-    _step(res, f"{' '.join(write_cmd)} <<KRB5CONF   (realm {domain.upper()}, kdc={ip})", ok, out,
+    _step(res, f"{' '.join(write_cmd)} <<KRB5CONF   (realm {domain.upper()}, kdc={dc_host.lower() if dc_host else ip})", ok, out,
           note="escribe /etc/krb5.conf solo para que el reintento por Kerberos funcione sin tocar nada a mano")
     if not ok:
         res["next"].append(
@@ -3377,7 +3419,7 @@ def maybe_setup_krb5(res, ip, domain):
     return ok
 
 
-def _kerberos_fallback(res, nxc, np, ip, user, secret, is_hash, domain, local_auth):
+def _kerberos_fallback(res, nxc, np, ip, user, secret, is_hash, domain, local_auth, dc_host=None):
     """Tras un STATUS_NOT_SUPPORTED (ver _ntlm_restricted_indeterminate): arregla el problema
     SOLO en el momento, sin que el operador tenga que relanzar nada. 1) krb5.conf
     (maybe_setup_krb5, con backup si ya tenía contenido de otro realm); 2) reintenta la MISMA
@@ -3385,7 +3427,9 @@ def _kerberos_fallback(res, nxc, np, ip, user, secret, is_hash, domain, local_au
     llamada) — el llamante debe entonces pasar use_krb=True a la enumeración que siga
     (_creds_enum) para que TODA la enumeración de esa credencial use Kerberos, no solo este
     login. `local_auth`/sin dominio: Kerberos no aplica (una cuenta local no pasa por el KDC
-    del dominio) y se deja el camino de siempre. Devuelve (ok, pwn, out, attempted). `attempted`
+    del dominio) y se deja el camino de siempre. `dc_host` (FQDN del DC, ver run_one): se pasa
+    tal cual a maybe_setup_krb5 — sin él, kdc/admin_server caen a la IP, que puede NO bastar
+    (ver _krb5_conf_content). Devuelve (ok, pwn, out, attempted). `attempted`
     distingue POR QUÉ salió (False, False, ...): si es False, nunca se llegó a intentar '-k' (sin
     dominio/local_auth, o no se pudo dejar listo krb5.conf) — el llamante debe entonces caer al
     next-step manual de _nxc_kerberos_retry_cmd, igual que antes de que esta función existiera. Si
@@ -3395,7 +3439,7 @@ def _kerberos_fallback(res, nxc, np, ip, user, secret, is_hash, domain, local_au
     probablemente inválida (NTLM Y Kerberos de acuerdo), no como 'NTLM restringido, reintenta'."""
     if local_auth or not domain:
         return False, False, "", False
-    if not maybe_setup_krb5(res, ip, domain):
+    if not maybe_setup_krb5(res, ip, domain, dc_host):
         return False, False, "", False
     auth = ["-H", secret] if is_hash else ["-p", secret]
     cmd = [nxc, np, ip, "-u", user] + auth + ["-k"]
@@ -17217,7 +17261,7 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                     # Mismo arreglo automático que provided_creds_check ("que palantir haga todo
                     # solo"): krb5.conf + reintento con '-k' sin tocar nada a mano; si no se puede
                     # arreglar, cae al next-step manual de siempre.
-                    _krb_ok, _krb_pwn, _krb_out, _krb_tried = _kerberos_fallback(res, nxc, np, ip, u, secret, ch, domain, local_auth)
+                    _krb_ok, _krb_pwn, _krb_out, _krb_tried = _kerberos_fallback(res, nxc, np, ip, u, secret, ch, domain, local_auth, dc_host=dc_host)
                     if _krb_ok or _krb_pwn:
                         ok, safe_out, use_krb = _krb_ok, _mask_out(_krb_out, secret), True
                         pwn = _krb_pwn
@@ -17633,7 +17677,7 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                 # arreglar (sin dominio, krb5.conf ya tenía contenido y sin backup posible, sin
                 # sudo cacheado, el reintento con '-k' también falla…) cae al next-step manual de
                 # siempre (_nxc_kerberos_retry_cmd).
-                _krb_ok, _krb_pwn, _krb_out, _krb_tried = _kerberos_fallback(res, nxc, np, ip, u, p, is_hash, domain, local_auth)
+                _krb_ok, _krb_pwn, _krb_out, _krb_tried = _kerberos_fallback(res, nxc, np, ip, u, p, is_hash, domain, local_auth, dc_host=dc_host)
                 if _krb_ok or _krb_pwn:
                     ok, out, use_krb = _krb_ok, _krb_out, True
                 elif _krb_tried:
@@ -21341,14 +21385,21 @@ def selftest():
     assert any("/etc/krb5.conf" in n and "smb 10.129.232.130 -u ryan.naylor -p HollowOct31Nyt -k" in n
                for n in _ns_fp["next"])
     assert not any("credencial aportada válida" in t for _s, t in _ns_fp["findings"])
-    # _krb5_conf_content: texto puro de /etc/krb5.conf para el reintento con '-k' — kdc/admin_server
-    # = la IP (no un FQDN, ver docstring: /etc/hosts puede no estar poblado aún en este punto del
-    # run) y dns_lookup_realm/dns_lookup_kdc=false para que nxc/impacket no intenten resolver nada.
+    # _krb5_conf_content: texto puro de /etc/krb5.conf para el reintento con '-k'. SIN dc_host
+    # (fallback, caso de no haber podido capturar el FQDN del DC en este punto del run): kdc/
+    # admin_server = la IP, mejor esfuerzo sin ese dato.
     _k5 = _krb5_conf_content("voleur.htb", "10.129.232.130")
     assert "default_realm = VOLEUR.HTB" in _k5, _k5
     assert "kdc = 10.129.232.130" in _k5 and "admin_server = 10.129.232.130" in _k5, _k5
     assert "dns_lookup_realm = false" in _k5 and "dns_lookup_kdc = false" in _k5, _k5
     assert ".voleur.htb = VOLEUR.HTB" in _k5 and "voleur.htb = VOLEUR.HTB" in _k5, _k5
+    # CON dc_host (camino normal): kdc/admin_server = el FQDN del DC, NO la IP — bug real
+    # (operator-reported en vivo, 2ª confirmación HTB Voleur): un literal de IP ahí sigue dando
+    # NT_STATUS_NOT_SUPPORTED contra nxc/impacket (su propia implementación de Kerberos en Python,
+    # no las librerías del sistema), solo se arregla con FQDN.
+    _k5f = _krb5_conf_content("voleur.htb", "10.129.232.130", dc_host="DC.voleur.htb")
+    assert "kdc = dc.voleur.htb" in _k5f and "admin_server = dc.voleur.htb" in _k5f, _k5f
+    assert "10.129.232.130" not in _k5f, _k5f   # la IP no debe colarse en kdc/admin_server
     # provided_creds_check (1-a-1), "que palantir haga todo solo": el MISMO STATUS_NOT_SUPPORTED de
     # arriba, pero ahora con el arreglo automático (_kerberos_fallback) consiguiendo autenticar por
     # Kerberos — krb5.conf (maybe_setup_krb5, monkeypatcheada: su propia escritura real a disco NO
@@ -21358,7 +21409,7 @@ def selftest():
     # añade '-k' al resto de la enumeración (shares/--users/…), no solo al login.
     _real_msk = maybe_setup_krb5
     globals()["nxc_bin"] = lambda: "FAKE_NXC"
-    globals()["maybe_setup_krb5"] = lambda res, ip, domain: True
+    globals()["maybe_setup_krb5"] = lambda res, ip, domain, dc_host=None: True
 
     def _fake_rc_krb_ok(cmd, timeout=None, **kw):
         if "-k" in cmd:
@@ -21389,7 +21440,7 @@ def selftest():
     # probó y falló): debe decir que probablemente la credencial está mal, y NO debe reañadir
     # _nxc_kerberos_retry_cmd (sería sugerir repetir exactamente lo que ya se hizo).
     globals()["nxc_bin"] = lambda: "FAKE_NXC"
-    globals()["maybe_setup_krb5"] = lambda res, ip, domain: True
+    globals()["maybe_setup_krb5"] = lambda res, ip, domain, dc_host=None: True
     globals()["run_capture"] = lambda cmd, timeout=None, **kw: (
         1, "SMB         10.129.232.130  445    DC               [-] voleur.htb\\svc_winrm:AFireInsidedeOzarctica980219afi "
         "STATUS_NOT_SUPPORTED (The request is not supported.)")
