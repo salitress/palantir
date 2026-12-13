@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.26.0"
+__version__ = "2.27.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -3582,6 +3582,45 @@ def _parse_rodc_ldap(out):
             "revealed": _ldif_all(block, "msDS-RevealedUsers"),
         })
     return rodcs
+
+
+def _ldif_samaccountnames(out):
+    """Lista de sAMAccountName de una salida LDIF genérica (un bloque por objeto, separados por
+    línea en blanco). Se usa para los filtros LDAP cuyo propio criterio ya selecciona lo
+    interesante (krbtgt del RODC, RBCD ya configurado, Shadow Credentials ya puestas): basta con
+    el NOMBRE, el resto del hallazgo lo pone el llamante. Dedup preservando el orden. []
+    si no hay ninguno. Puro → testeable sin red."""
+    names = []
+    for block in re.split(r"\n\s*\n", out or ""):
+        m = re.search(r"(?mi)^sAMAccountName:\s*(\S+)", block)
+        if m and m.group(1) not in names:
+            names.append(m.group(1))
+    return names
+
+
+# TRUSTED_TO_AUTH_FOR_DELEGATION (0x1000000 = 16777216): el bit de userAccountControl que marca
+# "constrained delegation CON transición de protocolo" (S4U2Self sin restricción) — mucho peor que
+# la constrained normal: la cuenta puede pedir un ticket a nombre de CUALQUIERA sin que la víctima
+# se autentique primero. Va LITERAL donde se usa; documentado aquí.
+def _parse_constrained_deleg(out):
+    """Cuentas con delegación RESTRINGIDA (constrained, atributo msDS-AllowedToDelegateTo) de la
+    salida de `ldapsearch ... (msDS-AllowedToDelegateTo=*)` (LDIF). Cada bloque es una cuenta que
+    puede suplantar a otros usuarios SOLO contra los SPN que lista ese atributo. Si además lleva el
+    flag TRUSTED_TO_AUTH_FOR_DELEGATION (userAccountControl & 0x1000000) es con TRANSICIÓN DE
+    PROTOCOLO (S4U2Self): puede forjar el ticket de la víctima sin que esta se autentique —
+    bastante peor. Devuelve [{"name","targets":[spn,…],"protocol_transition":bool}]. Solo LECTURA;
+    pedir el ticket (getST -impersonate) es la escalada activa, queda como sugerencia manual. []
+    si no hay ninguna. Puro → testeable sin red."""
+    accts = []
+    for block in re.split(r"\n\s*\n", out or ""):
+        m = re.search(r"(?mi)^sAMAccountName:\s*(\S+)", block)
+        if not m:
+            continue
+        targets = _ldif_all(block, "msDS-AllowedToDelegateTo")
+        uac = re.search(r"(?mi)^userAccountControl:\s*(\d+)", block)
+        pt = bool(int(uac.group(1)) & 0x1000000) if uac else False
+        accts.append({"name": m.group(1), "targets": targets, "protocol_transition": pt})
+    return accts
 
 
 def nxc_auth(nxc, proto, ip, res):
@@ -15006,6 +15045,23 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                                     f"{_impacket_suggest_bin('secretsdump')} '{domain}/{u}:{_url_sec(secret)}'@{_rohost}"
                                     "   # con admin/replicación EN el RODC, vuelca lo que tiene cacheado (las "
                                     "cuentas de msDS-RevealedUsers) — pon el FQDN real del RODC; NO da el krbtgt del dominio"])
+                                # R1: las cuentas cacheadas son reales y de alto valor → al pool de
+                                # identidades (ad_users.txt, igual que SMTP/cert/rid-brute) para
+                                # spray/relay posteriores. Solo los nombres con forma de sAMAccountName
+                                # (un token, sin espacios): un CN de persona ('Jim Davis') NO es un
+                                # login, no ensucia el wordlist. El fichero puede no existir todavía
+                                # (base None en pruebas): best-effort, como el resto de escrituras.
+                                _revtok = [c for c in _revn if re.fullmatch(r"[A-Za-z0-9._$-]{1,64}", c)]
+                                if _revtok and base:
+                                    try:
+                                        _merge_write_ad_users(base, _revtok)
+                                    except OSError:
+                                        pass
+                                res["next"].append(
+                                    f"# RODC {_roname}: las cuentas cacheadas ({', '.join(_revn[:10])}) son "
+                                    "objetivos reales de spray/relay"
+                                    + (" — añadidas a ad_users.txt" if _revtok else "")
+                                    + "; si alguna es privilegiada (Domain Admins, etc.) es ruta DIRECTA a DA")
                         # managedBy: quién administra el objeto equipo del RODC (vía de control de la PRP).
                         if ro["managedby"]:
                             res["next"].append(
@@ -15018,6 +15074,108 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                             "   # PASO MANUAL (cadena Garfield): SOLO con escritura sobre el grupo/atributo — mete "
                             "un objetivo privilegiado en la lista cacheable, fuerza que el RODC cachee su secreto "
                             "(una autenticación suya contra el RODC) y vuélcalo con el secretsdump de arriba")
+                    # krbtgt del RODC (krbtgt_NNNNN): cada RODC tiene su PROPIA cuenta krbtgt (una por
+                    # RODC, 'krbtgt_<número>'), distinta de la krbtgt del dominio. Detectarla (1)
+                    # CONFIRMA que hay un RODC aunque la consulta de arriba fallara por permisos y (2)
+                    # marca que, si comprometes ese RODC, su hash forja tickets RODC-scoped (un Golden
+                    # Ticket LIMITADO al alcance de replicación del RODC, no al dominio entero). Lectura.
+                    rc, rkout = _run_capture_retry(
+                        ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                         "-b", base_dn, "(&(objectClass=user)(sAMAccountName=krbtgt_*))", "sAMAccountName"],
+                        timeout=30, quiet=True)
+                    rk_shown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
+                                f"-b {shlex.quote(base_dn)} '(&(objectClass=user)(sAMAccountName=krbtgt_*))'")
+                    rodc_krbtgt = _ldif_samaccountnames(rkout)
+                    _step(res, rk_shown, bool(rodc_krbtgt), mask(rkout),
+                          note="¿cuentas krbtgt_NNNNN (la krbtgt PROPIA de un RODC)? — confirma RODC y abre tickets RODC-scoped — solo lectura")
+                    if rodc_krbtgt:
+                        _add_once(res, "info",
+                                  f"AD (cred {u}): cuenta(s) krbtgt de RODC: " + ", ".join(rodc_krbtgt)
+                                  + " — cada una es la krbtgt PROPIA de un RODC (no la del dominio). Si "
+                                  "comprometes ese RODC, su hash forja tickets RODC-scoped (Golden Ticket "
+                                  "limitado al alcance de replicación del RODC, no al dominio entero)",
+                                  "rodc-krbtgt", seen)
+                    # Delegación RESTRINGIDA (constrained, msDS-AllowedToDelegateTo): la cuenta puede
+                    # suplantar a CUALQUIER usuario — incluido un Domain Admin — pero SOLO contra los
+                    # SPN que lista el atributo. Con su hash/TGT: getST -impersonate. Si además lleva
+                    # TRUSTED_TO_AUTH_FOR_DELEGATION (transición de protocolo) no hace falta que la
+                    # víctima se autentique. palantir ya detecta la UNconstrained; esta es la hermana
+                    # restringida, igual de explotable. Solo lectura (pedir el ticket es activo).
+                    rc, cdout = _run_capture_retry(
+                        ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                         "-b", base_dn, "(msDS-AllowedToDelegateTo=*)",
+                         "sAMAccountName", "msDS-AllowedToDelegateTo", "userAccountControl"], timeout=30, quiet=True)
+                    cd_shown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
+                                f"-b {shlex.quote(base_dn)} '(msDS-AllowedToDelegateTo=*)'")
+                    cdeleg = _parse_constrained_deleg(cdout)
+                    _step(res, cd_shown, bool(cdeleg), mask(cdout),
+                          note="¿alguna cuenta tiene delegación RESTRINGIDA (constrained)? — puede suplantar a cualquiera contra los SPN que lista — solo lectura")
+                    for cd in cdeleg:
+                        _cdname = cd["name"]
+                        _tgt = cd["targets"][0] if cd["targets"] else "cifs/OBJETIVO"
+                        _pt = cd["protocol_transition"]
+                        _cd_f = (f"AD (cred {u}): delegación RESTRINGIDA en {_cdname}"
+                                 + (" CON transición de protocolo (S4U2Self, no necesita que la víctima se "
+                                    "autentique)" if _pt else "")
+                                 + " → puede suplantar a cualquier usuario (incl. un Domain Admin) contra: "
+                                 + ", ".join(cd["targets"][:6] or ["(sin SPN legible)"]))
+                        if _add_once(res, "critica" if _pt else "alta", _cd_f, f"constrained-deleg {_cdname}", seen):
+                            res["next"].append(
+                                f"{_impacket_suggest_bin('getST')} -spn '{_tgt}' -impersonate administrator "
+                                f"-dc-ip {ip} '{domain}/{_cdname}:CONTRASEÑA_O_HASH_DE_{_cdname}'"
+                                "   # PASO MANUAL: necesitas el secreto/hash de ESA cuenta (no el tuyo); pide un "
+                                "ticket a nombre de 'administrator' contra el SPN delegado → psexec -k con el .ccache")
+                    # RBCD YA configurado (msDS-AllowedToActOnBehalfOfOtherIdentity poblado): alguien
+                    # YA puede actuar en nombre de ese equipo — ruta de ataque existente o backdoor de
+                    # persistencia. El atributo es un descriptor de seguridad binario (no se resuelve
+                    # QUIÉN desde ldapsearch): se detecta que está puesto y se recomienda resolverlo con
+                    # bloodyAD. Solo lectura.
+                    rc, rbout = _run_capture_retry(
+                        ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                         "-b", base_dn, "(msDS-AllowedToActOnBehalfOfOtherIdentity=*)", "sAMAccountName"],
+                        timeout=30, quiet=True)
+                    rb_shown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
+                                f"-b {shlex.quote(base_dn)} '(msDS-AllowedToActOnBehalfOfOtherIdentity=*)'")
+                    rbcd_set = _ldif_samaccountnames(rbout)
+                    _step(res, rb_shown, bool(rbcd_set), mask(rbout),
+                          note="¿algún equipo tiene RBCD YA configurado (msDS-AllowedToActOnBehalfOfOtherIdentity)? — ruta existente o backdoor — solo lectura")
+                    if rbcd_set:
+                        _rb_f = (f"AD (cred {u}): RBCD YA configurado en: " + ", ".join(rbcd_set[:10])
+                                 + (" …" if len(rbcd_set) > 10 else "")
+                                 + " — alguien ya puede actuar en nombre de ese equipo (ruta existente o "
+                                 "backdoor de persistencia). Resuelve QUIÉN tiene el permiso")
+                        if _add_once(res, "alta", _rb_f, "rbcd-existing", seen):
+                            res["next"].append(
+                                f"bloodyAD -u {shlex.quote(u)} -p '{_sec_disp(secret)}' -d {domain} --host {ip} "
+                                f"get object '{rbcd_set[0]}' --attr msDS-AllowedToActOnBehalfOfOtherIdentity"
+                                "   # resuelve el SID que tiene RBCD sobre ese equipo (el atributo es un SD binario); "
+                                "si controlas esa cuenta, getST -impersonate administrator contra el equipo")
+                    # Shadow Credentials YA puestas (msDS-KeyCredentialLink poblado en una cuenta de
+                    # usuario): o es Windows Hello for Business legítimo, o es un backdoor de Shadow
+                    # Credentials (una clave añadida para autenticarse como esa cuenta vía PKINIT). Se
+                    # acota a cuentas de PERSONA (los equipos lo llevan legítimamente) para bajar el
+                    # ruido. Solo lectura — listar/abusar la clave es activo.
+                    rc, scout = _run_capture_retry(
+                        ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                         "-b", base_dn, "(&(objectCategory=person)(objectClass=user)(msDS-KeyCredentialLink=*))", "sAMAccountName"],
+                        timeout=30, quiet=True)
+                    sc_shown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
+                                f"-b {shlex.quote(base_dn)} '(&(objectCategory=person)(objectClass=user)(msDS-KeyCredentialLink=*))'")
+                    shadow_set = _ldif_samaccountnames(scout)
+                    _step(res, sc_shown, bool(shadow_set), mask(scout),
+                          note="¿alguna cuenta de usuario tiene msDS-KeyCredentialLink poblado? — WHfB legítimo o backdoor de Shadow Credentials — solo lectura")
+                    if shadow_set:
+                        _sc_f = (f"AD (cred {u}): cuenta(s) con msDS-KeyCredentialLink poblado: "
+                                 + ", ".join(shadow_set[:10]) + (" …" if len(shadow_set) > 10 else "")
+                                 + " — puede ser Windows Hello for Business legítimo O un backdoor de Shadow "
+                                 "Credentials (clave para autenticarse como esa cuenta vía PKINIT); si no "
+                                 "esperas WHfB en el entorno, es persistencia")
+                        if _add_once(res, "media", _sc_f, "shadow-creds-existing", seen):
+                            res["next"].append(
+                                f"certipy shadow list -u {shlex.quote(u + '@' + domain)} -p '{_sec_disp(secret)}' "
+                                f"-dc-ip {ip} -account '{shadow_set[0]}'"
+                                "   # lista las claves del KeyCredentialLink de esa cuenta; con escritura sobre "
+                                "ella, 'certipy shadow auto' añade la tuya y saca su hash NT vía PKINIT")
                 # PSO/FGPP (Fine-Grained Password Policy): política de contraseñas POR GRUPO/USUARIO,
                 # que puede ser MÁS LAXA que la del dominio entero (--pass-pol de arriba) — p. ej. una
                 # cuenta de servicio con una FGPP sin complejidad aunque el dominio sí la exija. Ya no
@@ -23642,6 +23800,17 @@ def selftest():
                            "msDS-RevealOnDemandGroup: CN=Allowed RODC Password Replication Group,CN=Users,DC=child,DC=corp,DC=local\n"
                            "msDS-NeverRevealGroup: CN=Denied RODC Password Replication Group,CN=Users,DC=child,DC=corp,DC=local\n"
                            "msDS-RevealedUsers: CN=svc_backup,CN=Users,DC=child,DC=corp,DC=local\n\n")
+            if "sAMAccountName=krbtgt_*" in joined:   # R2: krbtgt PROPIA del RODC
+                return 0, "dn: CN=krbtgt_55123,CN=Users,DC=child,DC=corp,DC=local\nsAMAccountName: krbtgt_55123\n\n"
+            if "msDS-AllowedToDelegateTo=*" in joined:   # D1: constrained deleg CON transición de protocolo
+                return 0, ("dn: CN=WEB01,CN=Computers,DC=child,DC=corp,DC=local\n"
+                           "sAMAccountName: WEB01$\n"
+                           "msDS-AllowedToDelegateTo: cifs/dc01.child.corp.local\n"
+                           "userAccountControl: 16843264\n\n")   # 0x1010200: WORKSTATION_TRUST | TRUSTED_TO_AUTH_FOR_DELEGATION
+            if "msDS-AllowedToActOnBehalfOfOtherIdentity=*" in joined:   # D2: RBCD ya configurado
+                return 0, "dn: CN=SQL01,CN=Computers,DC=child,DC=corp,DC=local\nsAMAccountName: SQL01$\n\n"
+            if "msDS-KeyCredentialLink=*" in joined:   # D3: Shadow Credentials ya puestas
+                return 0, "dn: CN=Alice,CN=Users,DC=child,DC=corp,DC=local\nsAMAccountName: alice\n\n"
             return 0, ""   # trustedDomain: vacío, sin trusts en este fixture
         if "-M" in cmd and "maq" in cmd:
             return 0, "LDAP 10.0.0.1 389 DC01 [+] MachineAccountQuota: 0"
@@ -23701,6 +23870,38 @@ def selftest():
     assert _ldif_all("cn:: Sm9zw6k=", "cn") == []            # base64 ('::') se omite, no se decodifica mal
     assert _rdn_cn("CN=Jim Davis,CN=Users,DC=g,DC=htb") == "Jim Davis"
     assert _rdn_cn("svc_backup") == "svc_backup" and _rdn_cn("") == ""
+
+    # R1: las cuentas cacheadas del RODC (svc_backup) → pool de identidades + nota de spray/relay.
+    assert any("cuentas cacheadas" in n and "svc_backup" in n and "spray/relay" in n for n in _p2find["next"]), _p2find["next"]
+    # R2: krbtgt_NNNNN (la krbtgt PROPIA del RODC) → hallazgo 'info' (confirma RODC + tickets scoped).
+    assert any(s == "info" and "krbtgt de RODC" in t and "krbtgt_55123" in t for s, t in _p2find["findings"]), _p2find["findings"]
+    # D1: delegación restringida CON transición de protocolo (UAC 16843264 lleva el bit 0x1000000)
+    # → 'critica', con el getST -impersonate contra el SPN delegado real.
+    assert any(s == "critica" and "delegación RESTRINGIDA" in t and "WEB01$" in t and "transición de protocolo" in t
+               for s, t in _p2find["findings"]), _p2find["findings"]
+    assert any("getST" in n and "-impersonate administrator" in n and "cifs/dc01.child.corp.local" in n
+               for n in _p2find["next"]), _p2find["next"]
+    # D2: RBCD YA configurado (msDS-AllowedToActOnBehalfOfOtherIdentity poblado) → 'alta' + bloodyAD get.
+    assert any(s == "alta" and "RBCD YA configurado" in t and "SQL01$" in t for s, t in _p2find["findings"]), _p2find["findings"]
+    assert any("AllowedToActOnBehalfOfOtherIdentity" in n and "SQL01$" in n for n in _p2find["next"]), _p2find["next"]
+    # D3: Shadow Credentials ya puestas (msDS-KeyCredentialLink en cuenta de persona) → 'media' + certipy.
+    assert any(s == "media" and "KeyCredentialLink" in t and "alice" in t for s, t in _p2find["findings"]), _p2find["findings"]
+    # 'certipy' se reescribe al binario resuelto (certipy-ad por defecto): se casa por 'shadow list'.
+    assert any("shadow list" in n and "alice" in n for n in _p2find["next"]), _p2find["next"]
+
+    # _ldif_samaccountnames en frío: nombres de sAMAccountName por bloque, dedup preservando orden.
+    assert _ldif_samaccountnames("dn: x\nsAMAccountName: A$\n\ndn: y\nsAMAccountName: B$\n\n") == ["A$", "B$"]
+    assert _ldif_samaccountnames("dn: x\nsAMAccountName: A$\n\ndn: y\nsAMAccountName: A$\n\n") == ["A$"]   # dedup
+    assert _ldif_samaccountnames("") == [] and _ldif_samaccountnames("dn: x\ndNSHostName: x\n\n") == []
+    # _parse_constrained_deleg: nombre + SPN objetivo (multivaluado) + transición de protocolo (bit 0x1000000).
+    _cd = _parse_constrained_deleg(
+        "dn: CN=WEB01\nsAMAccountName: WEB01$\nmsDS-AllowedToDelegateTo: cifs/dc\n"
+        "msDS-AllowedToDelegateTo: http/dc\nuserAccountControl: 16843264\n\n")
+    assert len(_cd) == 1 and _cd[0]["name"] == "WEB01$" and _cd[0]["targets"] == ["cifs/dc", "http/dc"]
+    assert _cd[0]["protocol_transition"] is True   # 16843264 & 0x1000000 (TRUSTED_TO_AUTH_FOR_DELEGATION)
+    _cd2 = _parse_constrained_deleg("dn: x\nsAMAccountName: SVC$\nmsDS-AllowedToDelegateTo: cifs/x\nuserAccountControl: 4096\n\n")
+    assert _cd2[0]["protocol_transition"] is False and _cd2[0]["targets"] == ["cifs/x"]   # 4096 sin el bit
+    assert _parse_constrained_deleg("") == [] and _parse_constrained_deleg("dn: x\nsAMAccountName: Y$\n\n")[0]["targets"] == []
 
     # _parse_ldap_pre2k en frío (sin red): [] si no hay ningún bloque con sAMAccountName.
     assert _parse_ldap_pre2k("dn: CN=x,DC=y\ntrustPartner: z\n\n") == []

@@ -6,6 +6,37 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.27.0] - 2026-12-13
+
+Lote de **detección de delegaciones y backdoors de AD**, todo READ-ONLY / recommend-only. Cubre
+el hueco de detectar lo que YA está configurado (palantir cubría bien estos vectores como
+*ataques que ejecutas*, no como *cosas que ya existen en el dominio*), más el deepening de RODC.
+Todas las consultas van por el mismo bind cleartext que trusts/pre2k, cada una con su entrada en
+el ledger de cobertura ("ausente ≠ limpio").
+
+### Added
+
+- **RODC — cuentas cacheadas al pool de identidades (R1).** Las cuentas de `msDS-RevealedUsers`
+  (credenciales reales cacheadas en el RODC) con forma de `sAMAccountName` se añaden a
+  `ad_users.txt` para spray/relay y se marca que, si alguna es privilegiada, es ruta DIRECTA a DA.
+- **RODC — detección de su `krbtgt_NNNNN` propio (R2).** `ldapsearch (sAMAccountName=krbtgt_*)`:
+  cada RODC tiene su krbtgt propia (distinta de la del dominio). Confirma el RODC aunque la
+  consulta principal falle por permisos y marca que su hash forja tickets *RODC-scoped* (Golden
+  Ticket limitado al alcance de replicación del RODC, no al dominio).
+- **Delegación RESTRINGIDA (constrained, `msDS-AllowedToDelegateTo`) (D1).** Hermana de la
+  UNconstrained que palantir ya detectaba: la cuenta puede suplantar a cualquiera (incl. un DA)
+  contra los SPN que lista. `alta`, o `critica` si lleva `TRUSTED_TO_AUTH_FOR_DELEGATION`
+  (transición de protocolo, S4U2Self). Next-step `getST -impersonate` contra el SPN real. Parser
+  puro `_parse_constrained_deleg` con selftest.
+- **RBCD YA configurado (`msDS-AllowedToActOnBehalfOfOtherIdentity` poblado) (D2).** Detecta un RBCD
+  existente (ruta de ataque viva o backdoor de persistencia) y recomienda resolver QUIÉN tiene el
+  permiso con bloodyAD (el atributo es un SD binario). `alta`.
+- **Shadow Credentials YA puestas (`msDS-KeyCredentialLink` poblado) (D3).** Acotado a cuentas de
+  persona para bajar el ruido: puede ser Windows Hello for Business legítimo o un backdoor de
+  Shadow Credentials. `media`, con el caveat de WHfB y el next-step `certipy shadow list`.
+- Helpers puros `_ldif_samaccountnames` / `_parse_constrained_deleg` con selftest de parser +
+  end-to-end sobre `provided_creds_check`.
+
 ## [2.26.0] - 2026-12-13
 
 Detección de **RODC** (Read-Only Domain Controllers) y su superficie de *Password Replication
