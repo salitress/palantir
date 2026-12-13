@@ -242,6 +242,10 @@ CASES = [
             s["name"] == "rootfile" and any("UID=0" in r for r in s["reasons"])
             for s in P._nfs_sensitive_files_from_ls(o)), True),
     ]),
+    # ── 4ª tanda (vectores de AD pendientes · v2.28.0) ──────────────────────────────
+    ("nxc_ldap_gmsa_rebound.txt", "netexec ldap --gmsa → hash NT de gMSA (HTB Rebound)", [
+        ("parse", lambda P, o: P._parse_gmsa_hits(o), [("delegator$", "e1630b0e18242439a50e9d8b5f5b7524")]),
+    ]),
 ]
 
 

@@ -29,6 +29,7 @@ tools imprimen de verdad, no solo con fixtures sintéticos.
 | `nxc_ldap_signing_haze.txt` | netexec ldap (banner signing/CBT) | HTB Haze | https://0xdf.gitlab.io/2025/06/28/htb-haze.html |
 | `getnpusers_asrep_forest.txt` | impacket GetNPUsers (AS-REP `$krb5asrep$`) | HTB Forest | https://0xdf.gitlab.io/2020/03/21/htb-forest.html |
 | `nmap_nfs_ls_canonical.txt` | nmap NSE `nfs-ls` (†) | — (muestra canónica de nmap) | https://raw.githubusercontent.com/nmap/nmap/master/scripts/nfs-ls.nse |
+| `nxc_ldap_gmsa_rebound.txt` | netexec ldap --gmsa | HTB Rebound | https://0xdf.gitlab.io/2024/03/30/htb-rebound.html |
 
 > `crackmapexec` (cme) es la herramienta predecesora de `netexec` (nxc); el formato de
 > salida es idéntico, así que los mismos parsers sirven para ambos. Incluimos los dos a
@@ -56,3 +57,21 @@ salida real, porque no existe salida pública verbatim de la herramienta cruda:
   equipo con `sAMAccountName$` + `userAccountControl` a la vez. Un volcado de usuarios no sirve:
   el parser confía en que el filtro `ldapsearch` ya seleccionó solo lo pre2k/delegado, así que
   alimentarle un dump genérico daría un "pass" semánticamente falso. Mejor hueco honesto que FP.
+- `_parse_laps_hits` — el formato exacto de `nxc ldap -M laps` ('Computer:X User:Y Password:Z') está
+  **confirmado contra el código fuente** de nxc (`nxc/modules/laps.py`, ver comentario junto al
+  parser), pero no se encontró ningún writeup público que capture esa salida verbatim: los que
+  tocan LAPS (HTB Timelapse, StreamIO, PivotAPI, Napper, Mist…) la leen con PowerView
+  (`Get-ADComputer -property ms-Mcs-AdmPwd`) o `ldapsearch` directo, no con el módulo de nxc.
+- `_parse_pwd_not_required` — mismo caso: formato confirmado contra fuente
+  (`nxc/protocols/ldap.py::password_not_required`, 'User: X Status: Y'), pero ningún writeup público
+  encontrado que ejecute `--password-not-required` y muestre la salida cruda.
+- `_parse_gpos` / `_parse_stale_computers` — estos SÍ son consultas propias de palantir (`ldapsearch
+  (objectClass=groupPolicyContainer)` / `(objectClass=computer)` con `pwdLastSet`), no un módulo de
+  nxc, así que no hay "fuente canónica" de una tool a la que recurrir. No se encontró ningún writeup
+  con el LDIF crudo de ninguna de las dos consultas (los que tocan GPOs lo hacen vía
+  PowerView/SharpGPOAbuse/pyGPOAbuse sin mostrar la enumeración LDAP previa; los que tocan
+  `pwdLastSet` lo hacen vía `Get-ADComputer`/`nxc --query` sobre un USUARIO, no un equipo abandonado).
+
+Investigado a fondo (índice de búsqueda completo de 0xdf.gitlab.io, ~1250 posts, más búsquedas
+generales) antes de dejarlos como hueco — ver commit que añade esta nota para el detalle. Mejor
+hueco honesto que un fixture inventado etiquetado como "real".
