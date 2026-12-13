@@ -6,6 +6,36 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.29.0] - 2026-12-13
+
+Seguimiento directo de v2.28.2 (STATUS_NOT_SUPPORTED en HTB Voleur): el next-step de Kerberos
+quedaba manual, y el operador señaló que si palantir no lo arregla solo, hay que relanzar el
+análisis entero a mano para que el resto de la Fase 5d (shares/grupos/LAPS/gMSA/ACLs/AD
+CS/DCSync…) use Kerberos también. Pedido en vivo, tres puntos: que si `/etc/krb5.conf` ya tiene
+contenido se haga una copia de seguridad antes de sobrescribirlo, que palantir haga todo solo
+(sin tocar nada a mano ni confirmar nada), y actualizar el README.
+
+### Added
+
+- **Arreglo automático de `STATUS_NOT_SUPPORTED` (NTLM restringido en el DC).** Cuando nxc
+  rechaza una credencial aportada o reutilizada con este status (SMB/LDAP/WinRM/MSSQL), palantir
+  ya no se limita a dejar el next-step manual: escribe `/etc/krb5.conf` él solo (mismo patrón NO
+  interactivo que el `ntpdate` de `_try_clock_sync`: `sudo -n`, nunca espera una contraseña que
+  nadie va a teclear) y reintenta la MISMA credencial con `-k`. Si autentica, el hallazgo lo deja
+  explícito ("arreglado solo") y el resto de la enumeración de esa credencial (shares, grupos,
+  pass-pol, rid-brute, LAPS, gMSA, PSO, obsolete, maq, daclread, `certipy find`…) sigue entera
+  por Kerberos, no solo el login. Si no se pudo arreglar (sin dominio, sin sudo cacheado, el
+  reintento con `-k` también falla…) cae al next-step manual de siempre, igual que antes de
+  existir este arreglo.
+- **Copia de seguridad de `/etc/krb5.conf` si ya tenía contenido.** A diferencia de `/etc/hosts`
+  (que solo AÑADE una línea y convive con cualquier otro contenido), un `krb5.conf` con
+  `[realms]`/`[libdefaults]` duplicados da comportamiento ambiguo — no se puede fusionar. Si el
+  fichero ya tiene contenido (de otro engagement/realm), palantir hace `cp -p` a una copia con
+  timestamp (`/etc/krb5.conf.palantir-bak.<fecha-hora>`) ANTES de sobrescribirlo, y lo deja dicho
+  como hallazgo `info`. El `kdc`/`admin_server` que escribe es la IP del DC directamente (MIT
+  krb5 acepta un literal de IP ahí), no un FQDN — evita depender de que `/etc/hosts` ya esté
+  poblado en este punto del run (`maybe_add_hosts` corre más tarde).
+
 ## [2.28.2] - 2026-12-13
 
 Visto en vivo contra **HTB Voleur**: `nxc smb IP -u ryan.naylor -p HollowOct31Nyt` rechazaba una

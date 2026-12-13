@@ -146,7 +146,7 @@ More copy-paste examples in [Usage](#usage).
    - **MSSQL** → `nxc mssql` with `sa`/no password (→ `xp_cmdshell` → RCE) and a null session.
    - **NFS** → `showmount -e` + `nxc nfs --shares` (exports and permissions); if no NFSv3 export is visible but 2049 is listening, suggests the NFSv4 pseudo-root mount path (with an idmap note). Also reads `rpcinfo` output for **NIS/`ypserv`** exposure and, if found, gives the `ypcat` map-dump recipe (NIS maps can leak hashed/plaintext credentials).
    - **DNS** → `version.bind`, `dig axfr` (zone transfer) + `dig any` for every discovered domain or one passed with `--vhost`. If a domain is known (discovered, or via `--vhost`/hostname): **WHOIS** (registrar/creation-expiry dates/name servers), **Certificate Transparency** via `crt.sh` (real subdomains confirmed by an issued certificate, never guessed) and **passive DNS** via hackertarget.com (public, unauthenticated API: subdomains with a seen DNS record, even if they never had HTTPS — complements `crt.sh`) — both sources feed phase 7's vhost fuzzing before the big wordlist. Also reads the domain's `_dmarc.<domain>` TXT record: an absent record or `p=none` flags the domain as **spoofable** (with an authorized `swaks` PoC), `p=quarantine` is informational, `p=reject` is clean.
-   - **Kerberos (88)** → confirms it's a Domain Controller and, if the AD domain is known (discovered, or via `--vhost`/`-D`) and `kerbrute` is installed, **really enumerates users over Kerberos pre-auth** (`kerbrute userenum`): the fallback that finds users on a **hardened DC** where null SMB / anonymous LDAP give you nothing — and it's genuinely a last resort, not the first thing tried: Kerberos (88) is now processed *after* SMB/LDAP in this same phase, so if the anonymous session already enumerated users, kerbrute doesn't even run; and if you passed credentials (`-u`/`-p`/`-H`/`--creds-file`), it waits for phase 5d's authoritative SMB `--rid-brute`/LDAP `--users` with that credential first, only falling back to kerbrute afterward if that credential didn't turn up anyone. It's **read-only with zero lockout risk**: it sends an AS-REQ per name and checks whether the KDC says "unknown principal" or "needs pre-auth" — **it never tries a password, never increments `badPwdCount`, never locks an account** (unlike `passwordspray`). It automatically tries **`jsmith.txt`** first ([insidetrust/statistically-likely-usernames](https://github.com/insidetrust/statistically-likely-usernames): `first.last`/`flast`/`lastf`... patterns built from the most common given/family names — guesses real **employee** accounts, not just the obvious `administrator`-style ones RID cycling/anonymous enum already give you) if it's installed at `/usr/share/wordlists/statistically-likely-usernames/jsmith.txt` (not bundled in seclists; `--install-missing` downloads it on its own — see below — or install it by hand); otherwise it falls back to a **small** seclists wordlist (seconds; jsmith.txt takes minutes, not seconds, but nowhere near the hours an xato-10M run would — the time cap adjusts itself depending on which one is in use). Pass **`--userenum-wordlist`** a big one (e.g. xato-10M) if you want a thorough sweep, and **`--no-userenum`** disables it. Users found get dumped to `ad_users.txt` (ready for AS-REP roasting / spraying) and accounts with **no pre-auth** get flagged as **AS-REP roastable** (a crackable hash with zero credentials). With **`--spray PASS`** (see the flags table) palantir automatically sprays that password against those same `ad_users.txt` entries with `kerbrute passwordspray --safe` right after footprinting — no need to give it `-u`. **Docker API (2375/2376)** → a read-only GET to `/version`; if it answers unauthenticated, a CRITICAL finding with the host-mount command ready (trivial RCE).
+   - **Kerberos (88)** → confirms it's a Domain Controller and, before anything else in this block, **auto-syncs the local clock** against it (`sudo -n ntpdate <target>`, non-interactive — fails instantly with no cached `sudo` rather than hanging on a password prompt): Kerberos rejects tickets with more than ~5 minutes of clock skew (`MaxClockSkew`), and a stale clock is the #1 reason `kerbrute`/`GetNPUsers`/`GetUserSPNs`/`secretsdump -k` fail here with `KRB_AP_ERR_SKEW` even when the credentials/attack are otherwise correct; on success it's logged as an `info` finding, on failure it falls back to a manual `ntpdate`/`rdate` suggestion. Then, if the AD domain is known (discovered, or via `--vhost`/`-D`) and `kerbrute` is installed, **really enumerates users over Kerberos pre-auth** (`kerbrute userenum`): the fallback that finds users on a **hardened DC** where null SMB / anonymous LDAP give you nothing — and it's genuinely a last resort, not the first thing tried: Kerberos (88) is now processed *after* SMB/LDAP in this same phase, so if the anonymous session already enumerated users, kerbrute doesn't even run; and if you passed credentials (`-u`/`-p`/`-H`/`--creds-file`), it waits for phase 5d's authoritative SMB `--rid-brute`/LDAP `--users` with that credential first, only falling back to kerbrute afterward if that credential didn't turn up anyone. It's **read-only with zero lockout risk**: it sends an AS-REQ per name and checks whether the KDC says "unknown principal" or "needs pre-auth" — **it never tries a password, never increments `badPwdCount`, never locks an account** (unlike `passwordspray`). It automatically tries **`jsmith.txt`** first ([insidetrust/statistically-likely-usernames](https://github.com/insidetrust/statistically-likely-usernames): `first.last`/`flast`/`lastf`... patterns built from the most common given/family names — guesses real **employee** accounts, not just the obvious `administrator`-style ones RID cycling/anonymous enum already give you) if it's installed at `/usr/share/wordlists/statistically-likely-usernames/jsmith.txt` (not bundled in seclists; `--install-missing` downloads it on its own — see below — or install it by hand); otherwise it falls back to a **small** seclists wordlist (seconds; jsmith.txt takes minutes, not seconds, but nowhere near the hours an xato-10M run would — the time cap adjusts itself depending on which one is in use). Pass **`--userenum-wordlist`** a big one (e.g. xato-10M) if you want a thorough sweep, and **`--no-userenum`** disables it. Users found get dumped to `ad_users.txt` (ready for AS-REP roasting / spraying) and accounts with **no pre-auth** get flagged as **AS-REP roastable** (a crackable hash with zero credentials). With **`--spray PASS`** (see the flags table) palantir automatically sprays that password against those same `ad_users.txt` entries with `kerbrute passwordspray --safe` right after footprinting — no need to give it `-u`. **Docker API (2375/2376)** → a read-only GET to `/version`; if it answers unauthenticated, a CRITICAL finding with the host-mount command ready (trivial RCE).
    - **SMTP** → `EHLO` + `VRFY` (via `smtplib`); detects user enumeration and open relay.
    - **IMAP/POP3** → banner + a plaintext-mail warning (no TLS). **SSH** → algorithms/methods/hostkeys (NSE) + next steps; from that same `ssh2-enum-algos` output it also flags **Terrapin** (CVE-2023-48795) and weak CBC/MAC/host-key/KEX algorithms, with an `ssh-audit` follow-up. After a confirmed SSH credential, adds **post-foothold** enumeration recommendations (`linpeas`/`pspy`/`lse.sh`).
    - **SNMP** → `snmpwalk -c public` and, if it answers, a **targeted walk of juicy OIDs**: processes and **their arguments** (credentials on the command line), installed software, Windows users and local ports; with `--aggressive`, `onesixtyone` (community brute force).
@@ -214,7 +214,27 @@ More copy-paste examples in [Usage](#usage).
     **Kerberoasting** (`impacket-GetUserSPNs ... -request`) — both query the
     DC directly for every vulnerable account, no wordlist needed, and dump
     hashcat-ready hashes to a file — and, with `certipy` installed and the
-    domain already resolved, `certipy find -vulnerable` (AD CS). With
+    domain already resolved, `certipy find -vulnerable` (AD CS). **If the DC
+    has NTLM restricted/disabled** (GPO `Network security: Restrict NTLM`),
+    `nxc` rejects an otherwise-CORRECT credential with `STATUS_NOT_SUPPORTED`
+    instead of a normal `STATUS_LOGON_FAILURE` — palantir recognizes this
+    distinct failure and **fixes it on its own, in the same run, no prompts**:
+    it writes `/etc/krb5.conf` itself (realm/KDC derived from the already-
+    known domain and the target's own IP — no FQDN or `/etc/hosts` entry
+    needed), same non-interactive `sudo -n` pattern as the automatic clock
+    sync in the Kerberos (88) section below (fails instantly with no cached
+    `sudo`, never hangs waiting on a password nobody will type), and retries
+    the **same** credential with `-k`. If **`/etc/krb5.conf` already has content** (another engagement's
+    realm), it's backed up first to a timestamped copy
+    (`/etc/krb5.conf.palantir-bak.<date>-<time>`) before being overwritten —
+    its `[realms]`/`[libdefaults]` sections can't be safely merged the way an
+    `/etc/hosts` line can just be appended. If the retry authenticates, the
+    finding says so explicitly and **the rest of that credential's
+    enumeration (shares, groups, pass-pol, rid-brute, LAPS, gMSA, PSO,
+    `certipy find`, …) switches to Kerberos too**, not just the login; if it
+    can't be fixed (no domain known yet, no cached `sudo`, the retry also
+    fails…), it falls back to a **manual** next-step with the full
+    `/etc/krb5.conf` content and the exact `-k` command to run by hand. With
     **`--hash`/`-H`** it's **pass-the-hash** (an NTLM hash instead of a
     password), applied to the login, the enumeration, and the dump alike —
     it goes literally on the argv while `nxc` runs (its `-H` doesn't support
@@ -924,7 +944,21 @@ impersonating with `noPac.py`, or a full NTDS dump
 (`secretsdump.py -just-dc`) after a confirmed DCSync — palantir **never**
 runs on its own: it's always left as a manual suggestion with the ready
 command, so you decide when to take that step (same criterion as the NTDS
-dump, see [CHANGELOG.md](CHANGELOG.md)). The **💡 tips** in the Quick Wins
+dump, see [CHANGELOG.md](CHANGELOG.md)). **Writing `/etc/krb5.conf`** (the
+automatic Kerberos fallback after `STATUS_NOT_SUPPORTED`, phase 5d) and
+**auto-syncing the clock** with `ntpdate` (Kerberos, phase 5) are the one
+pair of exceptions to "nothing runs without your say-so": both touch your
+**own attacking machine's** local config, not the target, only run
+non-interactively when `sudo` is already cached (never prompt for a
+password), and exist purely to let a credential **you already provided**
+authenticate the way it's actually configured to (Kerberos instead of
+NTLM) — no different in kind from palantir choosing which flag to pass
+`nxc`. Existing content in `/etc/krb5.conf` is always backed up first,
+never silently discarded. What's still never automated is what you DO once
+Kerberos authenticates: the rest of phase 5d's enumeration for that
+credential switches to `-k` on its own, but requesting a certificate,
+forging a ticket, or dumping NTDS stays manual exactly as above. The
+**💡 tips** in the Quick Wins
 box (what approach to follow for a finding category — AXFR, Zerologon,
 writable shares...) are just as passive as everything above: plain text
 explaining the reasoning, never a new command or a suggestion palantir
