@@ -6,6 +6,39 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.26.0] - 2026-12-13
+
+Detección de **RODC** (Read-Only Domain Controllers) y su superficie de *Password Replication
+Policy*, más el arreglo de una fuga de ruido de `nxc --verbose` en el informe. La detección de
+RODC nace de la MV **Garfield** de HTB (abuso de ACL + manipulación de atributos del RODC para
+volcar credenciales privilegiadas).
+
+### Added
+
+- **Detección de RODC (Read-Only Domain Controller), solo lectura.** Con una credencial de dominio
+  en claro, un `ldapsearch` por el bit `userAccountControl:...:=67108864` (PARTIAL_SECRETS_ACCOUNT,
+  el flag que SOLO llevan los RODC) encuentra los RODC del dominio y lee su *Password Replication
+  Policy* (PRP): quién SÍ se puede cachear (`msDS-RevealOnDemandGroup`), quién NUNCA
+  (`msDS-NeverRevealGroup`), quién YA está cacheado (`msDS-RevealedUsers`) y quién lo administra
+  (`managedBy`). Emite un hallazgo `media` que **corrige la expectativa del DCSync** (un
+  secretsdump contra un RODC NO devuelve el krbtgt del dominio, solo su `krbtgt_NNNNN` propio) y,
+  si ya hay cuentas cacheadas, un hallazgo `critica` (sus hashes NT son extraíbles volcando el
+  RODC). Los next-steps enseñan a enumerar la PRP (`nxc ldap --query`) y la cadena de manipulación
+  de la MV Garfield (meter un objetivo privilegiado en la lista cacheable → forzar el cacheo →
+  volcar), SIEMPRE como pasos MANUALES. Parsers puros `_parse_rodc_ldap` / `_ldif_all` /
+  `_ldif_first` / `_rdn_cn` con selftest de parser + end-to-end sobre `provided_creds_check`.
+
+### Fixed
+
+- **Fuga de reprs de objetos de `nxc --verbose` en el informe (visto en vivo: administrator.htb).**
+  El `--verbose` que palantir fuerza para fiabilidad del parser vuelca a veces un log de depuración
+  tipo `Shares returned: [<impacket.dcerpc.v5.srvs.SHARE_INFO_1 object at 0x…>, …] smb.py:1390`. El
+  RichHandler PARTE ese mensaje largo en varias líneas y SOLO la primera lleva el sufijo
+  `fichero.py:NNN` que ya se filtraba; las de continuación (llenas de `<… object at 0x…>` y la cola
+  `0x…>]`) se colaban al `report.html`/`report.md`. `_strip_nxc_noise` ahora quita también cualquier
+  línea con un repr por defecto de Python, conservando intacta la tabla de shares real. Selftest
+  ampliado con el bloque envuelto real.
+
 ## [2.25.0] - 2026-12-12
 
 Lote salido de dos runs reales en HTB (tombwatcher, administrator): 6 bugs de campo

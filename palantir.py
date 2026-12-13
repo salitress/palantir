@@ -161,7 +161,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.25.0"
+__version__ = "2.26.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -2556,18 +2556,31 @@ def _fp(proto, title, ports):
 # en commands.log (ver _log_nxc_output) — esto solo limpia lo que se guarda para el informe
 # HTML/Markdown.
 _NXC_NOISE_RE = re.compile(r"\S+\.py:\d+\s*$")
+# nxc --verbose (que forzamos para fiabilidad del parser, ver _force_nxc_verbose) vuelca a veces un
+# log de depuración con reprs de objetos Python, p. ej.:
+#   Shares returned: [<impacket.dcerpc.v5.srvs.SHARE_INFO_1 object at 0x...>, ...]   smb.py:1390
+# El RichHandler PARTE ese mensaje largo en varias líneas visuales y SOLO la primera lleva el
+# sufijo 'fichero.py:NNN' (la corta _NXC_NOISE_RE); las de continuación —llenas de
+# '<... object at 0x...>' y rematadas por la cola envuelta '0x...>]'— se colaban al informe
+# HTML/Markdown (visto en vivo: administrator.htb, `nxc smb --shares --verbose`). Un repr por
+# defecto de Python NUNCA es contenido útil para un humano, así que se quita la línea entera:
+# la 1ª alternativa pilla cualquier línea con un repr; la 2ª, la cola '  0x<hex>>...' que queda
+# cuando el repr parte justo por la dirección. La salida de shares de verdad (la tabla
+# 'Share  Permissions  Remark' que imprime display()) no contiene ninguno de los dos, y se queda.
+_NXC_OBJREPR_RE = re.compile(r"object at 0x[0-9a-fA-F]+|^\s*0x[0-9a-fA-F]+>")
 
 
 def _strip_nxc_noise(cmd, output):
     """Quita del 'output' de una invocación de nxc (ver _NXC_BASENAMES) las líneas de log
-    interno de la librería (ver el comentario de _NXC_NOISE_RE). Para cualquier otro comando,
-    devuelve 'output' sin tocar. Puro → testeable sin red."""
+    interno de la librería (ver los comentarios de _NXC_NOISE_RE y _NXC_OBJREPR_RE). Para
+    cualquier otro comando, devuelve 'output' sin tocar. Puro → testeable sin red."""
     if not output:
         return output
     first = (cmd or "").split(None, 1)
     if not first or Path(first[0]).name not in _NXC_BASENAMES:
         return output
-    kept = [line for line in output.splitlines() if not _NXC_NOISE_RE.search(line)]
+    kept = [line for line in output.splitlines()
+            if not _NXC_NOISE_RE.search(line) and not _NXC_OBJREPR_RE.search(line)]
     return "\n".join(kept)
 
 
@@ -3513,6 +3526,62 @@ def _parse_unconstrained_delegation(out):
         if m:
             names.append(m.group(1))
     return names
+
+
+# Referencia RODC (los números van LITERALES donde se usan, documentados aquí): el bit de
+# userAccountControl PARTIAL_SECRETS_ACCOUNT = 0x4000000 = 67108864 es el que SOLO llevan los RODC
+# (Read-Only Domain Controllers) — por eso el filtro LDAP con ese valor ya garantiza que todo lo que
+# devuelve es un RODC. Los dos grupos por defecto de la Password Replication Policy (PRP) son
+# 'Allowed RODC Password Replication Group' (RID 571) y 'Denied RODC Password Replication Group'
+# (RID 572); aquí se referencian por NOMBRE (en el comando bloodyAD), no por RID.
+def _ldif_all(block, attr):
+    """Todos los valores de un atributo en un bloque LDIF ('attr: valor' por línea, puede ser
+    multivaluado). Case-insensitive en el nombre (LDIF no distingue mayúsculas) y SALTA los valores
+    en base64 ('attr:: …', dos puntos) — aquí los valores solo se usan para explicar el hallazgo, así
+    que es preferible omitir un DN con caracteres raros a mostrar su base64 crudo. Puro."""
+    return [v.strip() for v in re.findall(rf"(?mi)^{re.escape(attr)}:(?!:)[ \t]*(.+)$", block) if v.strip()]
+
+
+def _ldif_first(block, attr):
+    """Primer valor de un atributo LDIF en un bloque, o '' si no está. Puro."""
+    vals = _ldif_all(block, attr)
+    return vals[0] if vals else ""
+
+
+def _rdn_cn(dn):
+    """CN de un DN LDAP ('CN=Jim Davis,CN=Users,DC=…' → 'Jim Davis'). Si no hay 'CN=' (p. ej. ya es
+    un nombre suelto) devuelve la cadena tal cual. Solo para mostrar el hallazgo legible. Puro."""
+    m = re.search(r"CN=([^,]+)", dn or "", re.I)
+    return m.group(1) if m else (dn or "")
+
+
+def _parse_rodc_ldap(out):
+    """RODC (Read-Only Domain Controllers) de la salida de `ldapsearch ... (&(objectClass=computer)
+    (userAccountControl:1.2.840.113556.1.4.803:=67108864))` (LDIF). 67108864 = 0x4000000 =
+    PARTIAL_SECRETS_ACCOUNT, el flag que SOLO llevan los RODC — el propio filtro ya garantiza que
+    cada bloque devuelto ES un RODC (no hace falta recomprobar el UAC). Por cada uno extrae el
+    nombre y, si están presentes, los atributos de la Password Replication Policy (PRP): quién SÍ se
+    puede cachear (msDS-RevealOnDemandGroup), quién NUNCA (msDS-NeverRevealGroup), quién YA está
+    cacheado (msDS-RevealedUsers → su hash NT es extraíble volcando el RODC) y managedBy (quién
+    administra el objeto equipo del RODC — vía de la cadena de la MV 'Garfield' de HTB: controlar esa
+    cuenta para manipular la PRP). Devuelve [{"name","dns","managedby","reveal_on_demand":[…],
+    "never_reveal":[…],"revealed":[…]}]. Solo LECTURA de atributos; manipular la PRP o cachear/volcar
+    es la escalada activa, queda como sugerencia manual. [] si no hay ninguno (sin RODC, o lectura
+    denegada). Puro → testeable sin red."""
+    rodcs = []
+    for block in re.split(r"\n\s*\n", out or ""):
+        m = re.search(r"(?mi)^sAMAccountName:\s*(\S+)", block)
+        if not m:
+            continue
+        rodcs.append({
+            "name": m.group(1),
+            "dns": _ldif_first(block, "dNSHostName"),
+            "managedby": _ldif_first(block, "managedBy"),
+            "reveal_on_demand": _ldif_all(block, "msDS-RevealOnDemandGroup"),
+            "never_reveal": _ldif_all(block, "msDS-NeverRevealGroup"),
+            "revealed": _ldif_all(block, "msDS-RevealedUsers"),
+        })
+    return rodcs
 
 
 def nxc_auth(nxc, proto, ip, res):
@@ -14880,6 +14949,75 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                                 "Rubeus.exe monitor /interval:5 /nowrap   # en el equipo con delegación sin "
                                 "restricciones, mientras coaccionas (coercer/coerce_plus, ver Spooler arriba) "
                                 "a un DC para que se autentique contra él — captura su TGT y haz DCSync con él")
+                    # RODC (Read-Only Domain Controller): un DC de SOLO LECTURA — flag
+                    # PARTIAL_SECRETS_ACCOUNT (0x4000000 = 67108864) de userAccountControl, mismo
+                    # matching rule 1.2.840.113556.1.4.803 (AND bit a bit) que la delegación de
+                    # arriba. Importa por DOS motivos OPUESTOS: (1) un secretsdump/DCSync contra un
+                    # RODC NO devuelve el krbtgt del dominio (solo su krbtgt_NNNNN propio) → que el
+                    # operador no pierda el tiempo esperando un Golden Ticket completo que de ahí no
+                    # sale (puro "ausente ≠ limpio", pero al revés: presente ≠ lo que esperas); (2) su
+                    # Password Replication Policy (PRP) es superficie de escalada — si una cuenta
+                    # privilegiada es cacheable (msDS-RevealOnDemandGroup) o YA está cacheada
+                    # (msDS-RevealedUsers), su hash NT es extraíble del RODC, y con escritura sobre
+                    # esos atributos (o sobre el objeto equipo del RODC / su managedBy) se FUERZA el
+                    # cacheo de un objetivo privilegiado (cadena de la MV 'Garfield' de HTB: reset de
+                    # contraseña + abuso de scriptPath + manipulación de atributos del RODC → volcado
+                    # de credenciales privilegiadas). Mismo bind cleartext que trusts/pre2k
+                    # (is_hash nunca llega aquí). Solo LECTURA — manipular la PRP o volcar el RODC es
+                    # escalada activa, queda como sugerencia MANUAL.
+                    rc, roout = _run_capture_retry(
+                        ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                         "-b", base_dn,
+                         "(&(objectClass=computer)(userAccountControl:1.2.840.113556.1.4.803:=67108864))",
+                         "sAMAccountName", "dNSHostName", "managedBy", "msDS-RevealOnDemandGroup",
+                         "msDS-NeverRevealGroup", "msDS-RevealedUsers"], timeout=30, quiet=True)
+                    roshown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
+                               f"-b {shlex.quote(base_dn)} "
+                               "'(&(objectClass=computer)(userAccountControl:...:=67108864))'")
+                    rodcs = _parse_rodc_ldap(roout)
+                    _step(res, roshown, bool(rodcs), mask(roout),
+                          note="¿hay algún RODC (Read-Only DC, flag PARTIAL_SECRETS_ACCOUNT)? — su PRP es "
+                               "superficie de escalada y un DCSync contra él NO da el krbtgt del dominio — solo lectura")
+                    for ro in rodcs:
+                        _roname = ro["name"]
+                        _rohost = ro["dns"] or "<FQDN_RODC>"   # el RODC es OTRA máquina que el DC consultado
+                        _ro_f = (f"AD (cred {u}): RODC detectado → {_roname}"
+                                 + (f" ({ro['dns']})" if ro["dns"] else "")
+                                 + " — DC de SOLO LECTURA (PARTIAL_SECRETS_ACCOUNT). OJO: un secretsdump/"
+                                 "DCSync contra él NO devuelve el krbtgt del dominio (solo su krbtgt_NNNNN "
+                                 "propio); su Password Replication Policy es superficie de escalada")
+                        _add_once(res, "media", _ro_f, f"rodc {_roname}", seen)
+                        # Enumerar la PRP (quién se puede / ya está cacheado) — siempre útil, solo lectura.
+                        res["next"].append(
+                            f"nxc ldap {ip} {shown_auth} --query "
+                            f"'(sAMAccountName={_roname})' "
+                            "'msDS-RevealOnDemandGroup msDS-NeverRevealGroup msDS-RevealedUsers'"
+                            f"   # PRP del RODC {_roname}: quién SÍ se puede cachear, quién NUNCA y quién YA "
+                            "está cacheado (su hash NT sería extraíble volcando el RODC)")
+                        # Si YA hay cuentas cacheadas → crítico: sus hashes son extraíbles del RODC ahora.
+                        if ro["revealed"]:
+                            _revn = [_rdn_cn(x) for x in ro["revealed"]]
+                            _rev_f = (f"AD (cred {u}): el RODC {_roname} YA tiene credenciales CACHEADAS "
+                                      "(msDS-RevealedUsers): " + ", ".join(_revn[:10])
+                                      + (" …" if len(_revn) > 10 else "")
+                                      + " — sus hashes NT son extraíbles volcando ESTE RODC (no el DC escribible)")
+                            if _add_once(res, "critica", _rev_f, f"rodc-revealed {_roname}", seen):
+                                _attach_cmd(res, _rev_f, [
+                                    f"{_impacket_suggest_bin('secretsdump')} '{domain}/{u}:{_url_sec(secret)}'@{_rohost}"
+                                    "   # con admin/replicación EN el RODC, vuelca lo que tiene cacheado (las "
+                                    "cuentas de msDS-RevealedUsers) — pon el FQDN real del RODC; NO da el krbtgt del dominio"])
+                        # managedBy: quién administra el objeto equipo del RODC (vía de control de la PRP).
+                        if ro["managedby"]:
+                            res["next"].append(
+                                f"# RODC {_roname}: lo administra '{_rdn_cn(ro['managedby'])}' (atributo managedBy) — "
+                                "si controlas esa cuenta (reset de contraseña, ACL abusable…) puedes manipular su PRP")
+                        # Cadena de manipulación de la PRP (Garfield) — SIEMPRE manual, no se ejecuta nada.
+                        res["next"].append(
+                            f"bloodyAD -u {shlex.quote(u)} -p '{_sec_disp(secret)}' -d {domain} --host {ip} "
+                            "add groupMember 'Allowed RODC Password Replication Group' 'OBJETIVO_PRIVILEGIADO'"
+                            "   # PASO MANUAL (cadena Garfield): SOLO con escritura sobre el grupo/atributo — mete "
+                            "un objetivo privilegiado en la lista cacheable, fuerza que el RODC cachee su secreto "
+                            "(una autenticación suya contra el RODC) y vuélcalo con el secretsdump de arriba")
                 # PSO/FGPP (Fine-Grained Password Policy): política de contraseñas POR GRUPO/USUARIO,
                 # que puede ser MÁS LAXA que la del dominio entero (--pass-pol de arriba) — p. ej. una
                 # cuenta de servicio con una FGPP sin complejidad aunque el dominio sí la exija. Ya no
@@ -23496,6 +23634,14 @@ def selftest():
                 return 0, "dn: CN=LEGACY01,CN=Computers,DC=child,DC=corp,DC=local\nsAMAccountName: LEGACY01$\n\n"
             if "1.4.803:=524288" in joined:
                 return 0, "dn: CN=FILE01,CN=Computers,DC=child,DC=corp,DC=local\nsAMAccountName: FILE01$\n\n"
+            if "1.4.803:=67108864" in joined:   # PARTIAL_SECRETS_ACCOUNT → RODC, con PRP + cuenta ya cacheada
+                return 0, ("dn: CN=RODC01,OU=Domain Controllers,DC=child,DC=corp,DC=local\n"
+                           "sAMAccountName: RODC01$\n"
+                           "dNSHostName: rodc01.child.corp.local\n"
+                           "managedBy: CN=Jim Davis,CN=Users,DC=child,DC=corp,DC=local\n"
+                           "msDS-RevealOnDemandGroup: CN=Allowed RODC Password Replication Group,CN=Users,DC=child,DC=corp,DC=local\n"
+                           "msDS-NeverRevealGroup: CN=Denied RODC Password Replication Group,CN=Users,DC=child,DC=corp,DC=local\n"
+                           "msDS-RevealedUsers: CN=svc_backup,CN=Users,DC=child,DC=corp,DC=local\n\n")
             return 0, ""   # trustedDomain: vacío, sin trusts en este fixture
         if "-M" in cmd and "maq" in cmd:
             return 0, "LDAP 10.0.0.1 389 DC01 [+] MachineAccountQuota: 0"
@@ -23519,6 +23665,42 @@ def selftest():
     # Delegación sin restricciones: mismo fixture, misma pasada — FILE01$ (NO DC) con el flag.
     assert any(s == "critica" and "delegación SIN RESTRICCIONES" in t and "FILE01$" in t for s, t in _p2find["findings"])
     assert any("Rubeus.exe monitor" in n for n in _p2find["next"])
+    # RODC: ldapsearch con userAccountControl:...:=67108864 (PARTIAL_SECRETS_ACCOUNT) → hallazgo
+    # 'media' (existe un RODC + corrige la expectativa del DCSync: NO da el krbtgt del dominio) y,
+    # como el fixture trae msDS-RevealedUsers, 'critica' (hay credenciales YA cacheadas en el RODC).
+    assert any(s == "media" and "RODC detectado" in t and "RODC01$" in t and "krbtgt" in t
+               for s, t in _p2find["findings"]), _p2find["findings"]
+    assert any(s == "critica" and "CACHEADAS" in t and "svc_backup" in t and "RODC01$" in t
+               for s, t in _p2find["findings"]), _p2find["findings"]
+    assert any("--query" in n and "RODC01$" in n and "RevealOnDemand" in n for n in _p2find["next"]), _p2find["next"]
+    assert any("secretsdump" in n.lower() and "rodc01.child.corp.local" in n for n in _p2find["next"]), _p2find["next"]
+    assert any("Allowed RODC Password Replication Group" in n and "OBJETIVO_PRIVILEGIADO" in n
+               for n in _p2find["next"]), _p2find["next"]
+    assert any("managedBy" in n and "Jim Davis" in n for n in _p2find["next"]), _p2find["next"]
+
+    # _parse_rodc_ldap en frío (sin red): el filtro ya garantiza que cada bloque ES un RODC; extrae
+    # nombre + atributos de la PRP (multivaluados) + managedBy. [] si no hay bloque con sAMAccountName.
+    _rodc_ldif = ("dn: CN=RODC01,OU=Domain Controllers,DC=garfield,DC=htb\n"
+                  "sAMAccountName: RODC01$\n"
+                  "dNSHostName: rodc01.garfield.htb\n"
+                  "managedBy: CN=Jim Davis,CN=Users,DC=garfield,DC=htb\n"
+                  "msDS-RevealOnDemandGroup: CN=Allowed RODC Password Replication Group,CN=Users,DC=garfield,DC=htb\n"
+                  "msDS-RevealedUsers: CN=svc_sql,CN=Users,DC=garfield,DC=htb\n"
+                  "msDS-RevealedUsers: CN=helpdesk,CN=Users,DC=garfield,DC=htb\n\n")
+    _rodc = _parse_rodc_ldap(_rodc_ldif)
+    assert len(_rodc) == 1 and _rodc[0]["name"] == "RODC01$"
+    assert _rodc[0]["dns"] == "rodc01.garfield.htb"
+    assert _rodc[0]["managedby"] == "CN=Jim Davis,CN=Users,DC=garfield,DC=htb"
+    assert _rodc[0]["revealed"] == ["CN=svc_sql,CN=Users,DC=garfield,DC=htb", "CN=helpdesk,CN=Users,DC=garfield,DC=htb"]
+    assert _rodc[0]["reveal_on_demand"] == ["CN=Allowed RODC Password Replication Group,CN=Users,DC=garfield,DC=htb"]
+    assert _rodc[0]["never_reveal"] == []   # ausente en el fixture → lista vacía, no revienta
+    assert _parse_rodc_ldap("") == [] and _parse_rodc_ldap("dn: CN=x\ndNSHostName: x\n\n") == []  # sin sAMAccountName
+    # Helpers LDIF: multivaluado, primer valor, y SALTAR base64 ('attr:: …') para no mostrar basura.
+    assert _ldif_all("a: 1\nA: 2\nb: 3", "a") == ["1", "2"]   # case-insensitive
+    assert _ldif_first("x: uno\nx: dos", "x") == "uno" and _ldif_first("y: 1", "x") == ""
+    assert _ldif_all("cn:: Sm9zw6k=", "cn") == []            # base64 ('::') se omite, no se decodifica mal
+    assert _rdn_cn("CN=Jim Davis,CN=Users,DC=g,DC=htb") == "Jim Davis"
+    assert _rdn_cn("svc_backup") == "svc_backup" and _rdn_cn("") == ""
 
     # _parse_ldap_pre2k en frío (sin red): [] si no hay ningún bloque con sAMAccountName.
     assert _parse_ldap_pre2k("dn: CN=x,DC=y\ntrustPartner: z\n\n") == []
@@ -27308,7 +27490,23 @@ def selftest():
         "(name:DISCOVER) (domain: ) (signing:True) (SMBv1:None) (Null Auth:True)\n"
         "SMB                      192.168.1.234   445    DISCOVER         [+]  \\guest: (Guest)\n"
         "SMB                      192.168.1.234   445    DISCOVER         [-] Error enumerating "
-        "shares: STATUS_ACCESS_DENIED"
+        "shares: STATUS_ACCESS_DENIED\n"
+        # nxc --verbose: bloque 'Shares returned' con reprs de objetos que el RichHandler PARTE en
+        # 3 líneas (solo la 1ª lleva 'smb.py:1390'; las otras dos se colaban al informe). Texto REAL
+        # de un commands.log real (administrator.htb). Fixture sintético: concatena un escenario de
+        # acceso denegado con otro de shares enumerados para ejercitar el scrubber en una pasada.
+        "[22:54:19] INFO     Shares returned: [<impacket.dcerpc.v5.srvs.SHARE_INFO_1 object at "
+        "0x736032b0f610>, <impacket.dcerpc.v5.srvs.SHARE_INFO_1 object at 0x736032b0f750>,          "
+        "smb.py:1390\n"
+        "                     <impacket.dcerpc.v5.srvs.SHARE_INFO_1 object at 0x736032b54770>, "
+        "<impacket.dcerpc.v5.srvs.SHARE_INFO_1 object at 0x736032b548a0>, "
+        "<impacket.dcerpc.v5.srvs.SHARE_INFO_1 object at\n"
+        "                     0x736032dbf9b0>]\n"
+        "SMB                      10.129.1.178    445    DC               [*] Enumerated shares\n"
+        "SMB                      10.129.1.178    445    DC               Share           "
+        "Permissions     Remark\n"
+        "SMB                      10.129.1.178    445    DC               ADMIN$                      "
+        "    Remote Admin"
     )
     _nxc_clean = _strip_nxc_noise("nxc smb 192.168.1.234 -u guest -p '' --shares --verbose", _nxc_raw)
     assert "connection.py:174" not in _nxc_clean and "smb.py:555" not in _nxc_clean
@@ -27317,6 +27515,14 @@ def selftest():
     # "[-] Error enumerating..." SÍ contiene la palabra 'Error', pero NO termina en '.py:NNN' —
     # es salida REAL del módulo (display()/success()/fail()), nunca se toca.
     assert "[-] Error enumerating shares: STATUS_ACCESS_DENIED" in _nxc_clean
+    # Bloque 'Shares returned' envuelto por el RichHandler: NADA de los reprs sobrevive (ni la 1ª
+    # línea cortada por smb.py:1390, ni las de continuación con '<... object at 0x...>', ni la cola
+    # '0x...>]'), pero la tabla de shares de verdad (la que imprime display()) se queda entera.
+    assert "smb.py:1390" not in _nxc_clean
+    assert "object at 0x" not in _nxc_clean and "SHARE_INFO_1" not in _nxc_clean
+    assert "0x736032dbf9b0>]" not in _nxc_clean
+    assert "[*] Enumerated shares" in _nxc_clean
+    assert "ADMIN$" in _nxc_clean and "Remote Admin" in _nxc_clean
     # Un comando que NO es nxc se queda intacto, aunque su salida por casualidad termine en algo.py:1
     assert _strip_nxc_noise("python3 script.py:1", "cualquier salida.py:1") == "cualquier salida.py:1"
     assert _strip_nxc_noise("nxc smb x", "") == ""   # sin salida: no revienta
