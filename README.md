@@ -350,8 +350,25 @@ More copy-paste examples in [Usage](#usage).
    the server** (IIS→`asp,aspx,...`; PHP→`php`; Tomcat→`jsp`; Apache→`cgi,
    php`). `-ac -ic -maxtime`. Wordlists via `--profile` or `-w`. If the
    target has **several web ports**, they're fuzzed **in parallel** (up to 4
-   at once; ffuf runs in silent mode, so it doesn't flood the screen); under
-   `--stealth` or with a single port, one at a time.
+   at once); under `--stealth` or with a single port, one at a time.
+   **Live feedback:** ffuf runs with `-json` and palantir reads its stdout as
+   it goes, so every hit lands in `report.html`/`report.md`/`findings.json`
+   within seconds (throttled to one refresh per ~5 s) and a one-line progress
+   notice shows the newest paths — a `Ctrl-C` mid-fuzz keeps everything found
+   so far (it only ends the directory fuzzing; a 2nd `Ctrl-C` aborts the whole
+   run). **CGI follow-up (HTB Shocker):** ffuf only recurses into redirects,
+   so a `403 /cgi-bin/` is found but never entered, and Apache's default
+   extension list has no `.sh`. When the root pass finds a CGI directory
+   (`cgi-bin`, `cgi`, …), palantir fuzzes **inside** it (short CGI wordlist ∪
+   `dirb/common.txt`, extensions `.sh,.pl,.cgi,.py`) and turns each script into
+   a finding — `.sh` → **[high] Shellshock candidate (CVE-2014-6271)** — with
+   manual commands (`curl`, the `User-Agent: () { :; }; …` probe via
+   `/bin/bash -c "id"`, and `nmap --script http-shellshock --script-args
+   uri=…`). palantir never fires the exploit itself.
+   **Order:** discovery runs *before* the opt-in scanners (phase 5e), which are
+   then **seeded** with what ffuf found: `nuclei` and `katana` also get the
+   discovered directories/interesting paths as extra targets (`nikto` stays on
+   the root).
 7. **Vhost / subdomains** — `ffuf -H "Host: FUZZ.domain" -ac`. The
    **domain is auto-discovered** from certificates/redirects/enumerated
    SMB; can be forced with `--vhost`. If phase 5 pulled subdomains from
@@ -393,7 +410,8 @@ More copy-paste examples in [Usage](#usage).
      (the longest phase) starts, `report.html`/`report.md`/`findings.json`
      already get written with everything found so far. The preliminary HTML
      carries a banner and **auto-refreshes every 60s**, and **keeps
-     growing** with every port/vhost fuzzing finds; the final report (no
+     growing** with every path/port/vhost fuzzing finds (live, while ffuf is
+     still running); the final report (no
      banner) replaces it once everything's done. That final report is
      **always** written, even if you `Ctrl-C` or a fuzzing command fails —
      you never end up without a report.
@@ -671,10 +689,10 @@ python3 tests/test_golden.py
 | `--install-missing` | Installs whatever's missing without asking: `apt` for what's in the repos, and automatically for what isn't (pip/pipx, or downloading a binary/file from GitHub — jsmith.txt, kerbrute, certipy, adidnsdump, crt.sh), always naming what's about to be downloaded and from where before doing it. `mongosh`/`joomscan` stay manual-install instructions (too environment-dependent to automate with confidence). **With no target**, it acts as an installer: checks everything, installs, and exits. |
 | `--check-tools` | Only lists what's missing and how to install it (apt / automatic download / manual) — doesn't install, doesn't scan — and exits. Takes priority over `--install-missing` if you pass both. |
 | `--no-preflight` | Skip the startup check for missing tools (continues straight away). |
-| `--nikto` | Actually runs `nikto` against every web service (phase 5), not just suggests it. OFF by default: slow (several minutes per service) and noisy. |
+| `--nikto` | Actually runs `nikto` against every web service (phase 5e, after fuzzing), not just suggests it. OFF by default: slow (several minutes per service) and noisy. |
 | `--cms-scan` | If `whatweb` detected WordPress/Joomla, runs `wpscan`/`joomscan` (plugins/themes/users/vulns). OFF by default: just as slow/noisy as `--nikto`. |
-| `--crawl` | Real crawling with `katana`: real links/JS/forms (not guessed). Capped (`-d 2`, max 60 pages). OFF by default. |
-| `--nuclei` | Runs `nuclei` (ProjectDiscovery) against every web service: CVE/exposure/misconfig templates, filtered to `low+` severity. OFF by default: a full template scan is slow/noisy — opt-in. **Templates:** auto-downloaded the first time (needs internet; or `nuclei -update-templates` by hand); once on disk, palantir adds `-duc` to skip the update check on every run (no network needed). If it runs with no templates, it warns with the fix. No API key needed. |
+| `--crawl` | Real crawling with `katana`: real links/JS/forms (not guessed). Capped (`-d 2`, max 60 pages). Runs after fuzzing, seeded with the directories ffuf discovered. OFF by default. |
+| `--nuclei` | Runs `nuclei` (ProjectDiscovery) against every web service: CVE/exposure/misconfig templates, filtered to `low+` severity (runs after fuzzing, seeded with the directories ffuf discovered). OFF by default: a full template scan is slow/noisy — opt-in. **Templates:** auto-downloaded the first time (needs internet; or `nuclei -update-templates` by hand); once on disk, palantir adds `-duc` to skip the update check on every run (no network needed). If it runs with no templates, it warns with the fix. No API key needed. |
 | `--no-scripts` / `--no-banner` / `--no-footprint` / `--no-searchsploit` / `--no-fuzz` / `--no-html` | Skip that phase. |
 | `-o DIR` / `--outdir DIR` | Base output folder (default `~/htb`). |
 | `--selftest` | Runs the internal test suite (parsers + HTML/Markdown generator, no network) and exits. |

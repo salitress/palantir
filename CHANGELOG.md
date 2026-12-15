@@ -6,6 +6,41 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.31.0] - 2026-12-15
+
+Reportado en vivo contra HTB Shocker (`--crawl --nuclei --nikto --cms-scan`, Ctrl-C durante ffuf):
+el informe final salió SIN ningún resultado de ffuf — los escáneres lentos corrían antes, ffuf solo
+volcaba su JSON al terminar cada lista (3 listas × hasta 600 s) y un Ctrl-C lo tiraba todo. Y aun
+dejando acabar, `/cgi-bin/user.sh` (el foothold de Shocker) era **imposible de encontrar**: ffuf solo
+recursa ante un redirect (un `403 /cgi-bin/` no se entra) y la lista de extensiones de Apache no
+tenía `.sh`. Verificado con ffuf 2.1.0 real contra un servidor estilo Shocker.
+
+### Added
+- **ffuf en vivo → informe.** ffuf corre con `-json` y palantir lee su stdout según llega: cada ruta
+  nueva entra en `report.html`/`report.md`/`findings.json` en segundos (refresco limitado a 1 cada
+  ~5 s) y una línea de progreso en terminal resume lo más nuevo. Si esa ffuf no soporta `-json`
+  (exit 2) cae al modo clásico. El `-o` JSON sigue siendo la lista autoritativa (merge sin duplicar).
+- **Seguimiento CGI.** Si el fuzzing raíz descubre un directorio CGI (`cgi-bin`, `cgi`, `cgi-sys`,
+  `cgi-local`), palantir fuzzea DENTRO con extensiones de script (`.sh,.pl,.cgi,.py`; en Windows
+  `.pl,.cgi,.py,.bat,.cmd,.exe`) y una lista CGI corta ∪ `dirb/common.txt`. Cada script hallado es un
+  hallazgo (`.sh` → **alta**, candidato directo a Shellshock CVE-2014-6271; resto → media) con comandos
+  para probar A MANO (`curl`, sonda `User-Agent: () { :; }; …` vía `/bin/bash -c "id"` —`/bin/id` no
+  existe en Ubuntu 16.04—, y `nmap --script http-shellshock --script-args uri=…`). palantir no lanza
+  el exploit.
+- **Sembrado de nuclei y katana** con los directorios/rutas interesantes que ffuf descubrió (hasta 12
+  `-u` extra por puerto). nikto sigue sobre la raíz.
+
+### Changed
+- **Orden de fases: descubrimiento antes de escaneo.** La Fase 6 (ffuf) corre ahora ANTES de la 5e
+  (nikto/nuclei/cms-scan/crawl) para poder sembrarlos; la 7/7b (vhosts) sigue después.
+- **Ctrl-C durante el fuzzing de directorios** corta SOLO esa fase y conserva lo hallado (antes
+  abortaba y se perdía); el run sigue con el resto de fases. Un 2º Ctrl-C aborta el run entero.
+
+### Tests
+- `--selftest`: `_ffuf_parse_stream_line` (ANSI, avisos, basura), `_ffuf_rec_to_hit`, `_FuzzLive`
+  (dedup, throttle con reloj inyectado, merge sin catch-all), `_live_sample`, `_cgi_dirs_from_hits`,
+  `_cgi_scripts_from_hits`, `_cgi_findings`, `_cgi_wordlist`, `_seed_urls`.
+
 ## [2.30.5] - 2026-12-14
 
 Reportado en vivo contra HTB Voleur (2ª confirmación, writeup propio): el auto-fix de Kerberos
