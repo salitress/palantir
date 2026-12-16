@@ -239,7 +239,7 @@ More copy-paste examples in [Usage](#usage).
     its `[realms]`/`[libdefaults]` sections can't be safely merged the way an
     `/etc/hosts` line can just be appended. If the retry authenticates, the
     finding says so explicitly and **the rest of that credential's
-    enumeration (shares, groups, pass-pol, rid-brute, LAPS, gMSA, PSO,
+    enumeration (shares, groups, pass-pol, rid-brute, LAPS, gMSA, PSO, deleted AD objects,
     `certipy find`, …) switches to Kerberos too**, not just the login; if it
     can't be fixed (no domain known yet, no cached `sudo`, the retry also
     fails…), it falls back to a **manual** next-step with the full
@@ -707,6 +707,8 @@ python3 tests/test_golden.py
 | `--nvd-key APIKEY` | Free NVD API key (nvd.nist.gov/developers/request-an-api-key) — with `--cve`, raises the rate limit from 5 to 50 requests/30s. Without it `--cve` still works, just slower on a target with many distinct services. |
 | `--no-scripts` / `--no-banner` / `--no-footprint` / `--no-searchsploit` / `--no-fuzz` / `--no-html` | Skip that phase. |
 | `-o DIR` / `--outdir DIR` | Base output folder (default `~/htb`). |
+| `--winpeas FILE` | Offline, post-foothold: distils a saved winPEAS dump (or raw pastes of `whoami /priv`, `whoami /groups`, `reg query`, `sc qc`) into the Windows privesc vectors and exits. Understands winPEASexe's own format, old and current: token privileges (including held-but-disabled ones), services you can modify, writable service binaries and PATH folders, unquoted paths as flagged by winPEAS, AlwaysInstallElevated, cleartext AutoLogon, privileged groups by SID, cleartext secrets anywhere in the dump. Reads UTF-16 files (what PowerShell's `>` writes). Scans nothing. |
+| `--linpeas FILE` | Linux sibling: distils a linPEAS dump (or pastes of `sudo -l`, `id`, `getcap -r /`, SUID `ls -l`) and exits. Besides sudo/groups/capabilities/SUID: what linPEAS itself highlights as a "95% PE vector", sudo keeping `LD_PRELOAD`, sudo version inside a CVE range (heuristic), world-writable `/etc/passwd`/`docker.sock`, readable `/etc/shadow`, NFS `no_root_squash`, root cron jobs in writable-looking paths, high-exposure CVEs from the embedded linux-exploit-suggester, cleartext secrets. Scans nothing. |
 | `--selftest` | Runs the internal test suite (parsers + HTML/Markdown generator, no network) and exits. |
 | `--diff OLD NEW` | Compares two scans and prints what changed — ports/services that appeared, closed or changed version; findings added, resolved or with a different severity; and the exposure delta — then exits, without scanning anything. Each argument is a path to a `findings.json` or to a run's `<outdir>/<target>/` folder. For re-tests and campaigns: see what showed up or got closed since the previous run. |
 

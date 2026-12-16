@@ -6,6 +6,56 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.35.0] - 2026-12-16
+
+Objetos eliminados de AD por LDAP y repaso a fondo de `--winpeas` / `--linpeas`, contrastado
+contra el código real de NetExec y de PEASS-ng (versiones de 2021 a hoy).
+
+### Added
+
+- **Objetos ELIMINADOS de AD** en la enumeración LDAP con credencial (Fase 5d): se consulta el
+  contenedor `Deleted Objects` con `nxc ldap -M tombstone` (solo lectura). Si la credencial puede
+  leerlo y hay objetos, sale un hallazgo (`alta` si alguno es una cuenta, `media` si no) con el
+  nombre, su ubicación anterior y su descripción. La restauración ESCRIBE en AD, así que queda
+  como paso MANUAL (`-M tombstone -o ACTION=restore ID=<guid>` / `Restore-ADObject`), nunca se
+  ejecuta. Tres desenlaces distintos y sin mezclar: contenedor legible con objetos, legible y
+  vacío, y **no legible** — lo normal sin privilegios, que se anota como "no comprobable" y
+  jamás como "no hay objetos eliminados". Si el NetExec instalado no trae el módulo, se sugiere
+  el `ldapsearch` equivalente con el control Show Deleted (`-E '!1.2.840.113556.1.4.417'`).
+- `--winpeas`: debilidades de servicio que el propio winPEAS marca sobre permisos reales
+  (`YOU CAN MODIFY THIS SERVICE`, `File Permissions`, `Possible DLL Hijacking in binary folder`,
+  la lista de "Modifiable Services"), carpetas del PATH escribibles, AutoLogon con contraseña en
+  claro, grupos privilegiados de un `whoami /groups` por su SID fijo (incluido el administrador
+  con token filtrado por UAC) y secretos en claro en cualquier parte del volcado (mismo motor
+  que `--loot`).
+- `--linpeas`: lo que linPEAS marca como «95% vector de escalada» (rojo sobre amarillo), `sudo`
+  que conserva `LD_PRELOAD`/`LD_LIBRARY_PATH`, versión de sudo dentro de un rango con CVE
+  (heurístico, avisando de los parches retroportados), `/etc/passwd`, `/etc/shadow` y
+  `docker.sock` con permisos abiertos, exports NFS con `no_root_squash`, cron de root que
+  ejecuta algo en una ruta típicamente escribible, las CVE de exposición alta del
+  linux-exploit-suggester que linPEAS lleva dentro, y secretos en claro.
+
+### Fixed
+
+- `--winpeas` no reconocía el formato propio de winPEASexe en casi nada: los privilegios
+  (`SeXxxPrivilege: SE_PRIVILEGE_ENABLED`) no casaban con ningún patrón y AlwaysInstallElevated
+  solo se entendía como volcado de registro, no con la frase de winPEAS (ni la antigua
+  `AlwaysInstallElevated set to 1 in HKLM!` ni la actual `HKLM policy value: 1`). Un volcado
+  real salía prácticamente vacío.
+- Un volcado guardado desde PowerShell con `>` es UTF-16: se leía como UTF-8 y no casaba
+  ningún patrón. Ahora se detecta la codificación (BOM o NULs alternos).
+- Los privilegios presentes pero `Disabled` se descartaban en silencio. El token los posee y el
+  proceso puede activarlos; ahora salen, indicando que hay que activarlos antes.
+- Sobre un volcado entero de winPEAS, cualquier proceso, autorun o tarea bajo `C:\Program
+  Files\…` se reportaba como "ruta de servicio sin comillas". En un volcado de winPEAS se usa
+  ahora su veredicto por servicio (`No quotes and Space detected`); el barrido genérico queda
+  solo para pegados sueltos de `sc qc` / `wmic service`.
+
+### Notes
+
+- Sin test dedicado: la detección de winPEAS por cabecera `[+]` de `winPEAS.bat` (solo se ha
+  verificado el formato del ejecutable C#).
+
 ## [2.34.2] - 2026-12-16
 
 Revisión a fondo de la integración con certipy (AD CS), contrastada contra el código real de

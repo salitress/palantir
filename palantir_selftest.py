@@ -3078,6 +3078,51 @@ def _selftest_impl():
     assert _maq0[0] == "info" and "MachineAccountQuota = 0" in _maq0[1]
     assert _maq_finding(None) is None
 
+    # _parse_nxc_tombstone / _tombstone_finding: objetos ELIMINADOS de AD vía 'nxc ldap -M tombstone'.
+    # Fixtures con el formato real del módulo (claves rellenadas a 20 columnas, bloque por objeto,
+    # 'Found N deleted objects'), montados a mano con datos inventados. Un objeto es una cuenta
+    # (sAMAccountName) y el otro no (una OU: sAMAccountName vacío).
+    _tomb_pfx = "TOMBSTONE   10.0.0.1        389    DC01             "
+    _tomb_found = "\n".join([
+        "LDAP        10.0.0.1        389    DC01             [+] corp.local\\svc_restore:Secret123",
+        _tomb_pfx,
+        _tomb_pfx + "sAMAccountName      : j.doe",
+        _tomb_pfx + "description         : Soporte de segunda línea",
+        _tomb_pfx + "dn                  : CN=John Doe\\0ADEL:1c6b1deb-c372-4cbb-87b1-15031de169db,CN=Deleted Objects,DC=corp,DC=local",
+        _tomb_pfx + "ID                  : 1c6b1deb-c372-4cbb-87b1-15031de169db",
+        _tomb_pfx + "isDeleted           : TRUE",
+        _tomb_pfx + "lastKnownParent     : OU=Soporte,DC=corp,DC=local",
+        _tomb_pfx,
+        _tomb_pfx + "sAMAccountName      :",
+        _tomb_pfx + "description         :",
+        _tomb_pfx + "dn                  : OU=Antiguos\\0ADEL:9f2c3a10-0000-4111-8222-333344445555,CN=Deleted Objects,DC=corp,DC=local",
+        _tomb_pfx + "ID                  : 9f2c3a10-0000-4111-8222-333344445555",
+        _tomb_pfx + "isDeleted           : TRUE",
+        _tomb_pfx + "lastKnownParent     : DC=corp,DC=local",
+        _tomb_pfx,
+        _tomb_pfx + "Found 2 deleted objects",
+    ])
+    _tomb = _parse_nxc_tombstone(_tomb_found)
+    assert _tomb["status"] == "found" and len(_tomb["objects"]) == 2, _tomb
+    assert _tomb["objects"][0] == {
+        "sam": "j.doe", "name": "John Doe", "description": "Soporte de segunda línea",
+        "dn": "CN=John Doe\\0ADEL:1c6b1deb-c372-4cbb-87b1-15031de169db,CN=Deleted Objects,DC=corp,DC=local",
+        "id": "1c6b1deb-c372-4cbb-87b1-15031de169db", "parent": "OU=Soporte,DC=corp,DC=local"}, _tomb["objects"][0]
+    assert _tomb["objects"][1]["sam"] == "" and _tomb["objects"][1]["name"] == "Antiguos", _tomb["objects"][1]
+    _tomb_empty = _tomb_pfx + "No objects are in a tombstone state"
+    _tomb_hidden = _tomb_pfx + "Could not find the Deleted Objects container, AD recycle bin might not be active"
+    assert _parse_nxc_tombstone(_tomb_empty) == {"status": "empty", "objects": []}
+    assert _parse_nxc_tombstone(_tomb_hidden) == {"status": "hidden", "objects": []}
+    assert _parse_nxc_tombstone("[-] Module not found: tombstone")["status"] == "nomodule"
+    assert _parse_nxc_tombstone("")["status"] == "unknown" and _parse_nxc_tombstone(None)["status"] == "unknown"
+    assert _parse_nxc_tombstone("LDAP 10.0.0.1 389 DC01 [-] corp.local\\u:p STATUS_LOGON_FAILURE")["status"] == "unknown"
+    # Hay una cuenta → 'alta'; solo objetos que no son cuenta → 'media'; nada → None.
+    _tomb_f = _tombstone_finding(_tomb["objects"], "svc_restore")
+    assert _tomb_f[0] == "alta" and "2 objeto(s) ELIMINADO(S)" in _tomb_f[1] and "1 de ellos cuenta(s)" in _tomb_f[1], _tomb_f
+    assert "j.doe (antes en OU=Soporte,DC=corp,DC=local; «Soporte de segunda línea»)" in _tomb_f[1], _tomb_f
+    assert _tombstone_finding(_tomb["objects"][1:], "svc_restore")[0] == "media"
+    assert _tombstone_finding([], "svc_restore") is None
+
     # _parse_ldap_trusts: formato LDIF de ldapsearch (bloques separados por línea en blanco).
     # Un trust bidireccional forest-transitive (0x8|0x20=0x28=40) y otro entrante no-transitivo (0x1).
     _trust_ldif = (
@@ -5012,6 +5057,58 @@ def _selftest_impl():
     assert any(sv == "media" and "no llegó a enumerar" in t and "timeout" in t and "-dc-only" in t
                for sv, t in _cto_res["findings"]), _cto_res["findings"]
     assert sum(1 for s in _certfail_res["steps"] if "certipy find" in s["cmd"]) == 1, _certfail_res["steps"]   # KDC_ERR_*: sin reintento
+
+    # Objetos ELIMINADOS de AD dentro de la enum LDAP con credencial: se CONSULTA ('-M tombstone',
+    # solo lectura) y la restauración queda como paso MANUAL — nunca se ejecuta ACTION=restore.
+    # Tres desenlaces: legible con objetos (hallazgo), no legible (NADA de hallazgo, y la nota dice
+    # que eso no equivale a "no hay") y un nxc sin el módulo (ldapsearch manual con el control).
+    def _tomb_run(tomb_out):
+        cmds = []
+
+        def _fake(cmd, timeout=None, quiet=False, **kw):
+            cmds.append(cmd)
+            if "tombstone" in cmd:
+                return 0, tomb_out
+            if any(m in cmd for m in _ENUM_MODS):
+                return 0, "LDAP 10.0.0.1 389 DC01 [+] (enum ok)"
+            return 0, "LDAP 10.0.0.1 389 DC01 [+] corp.local\\svc_restore:Secret123"
+        globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
+            (lambda: "FAKE_NXC"), _fake, (lambda: None))
+        res = _fp("reuse-ldap", "x", [389])
+        try:
+            _creds_enum(res, "FAKE_NXC", "ldap", "10.0.0.1", "svc_restore", "Secret123",
+                        False, False, True, 389, 389, None, domain="corp.local")
+        finally:
+            globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
+                _real_nxc_bin2, _real_run_capture, _real_certipy_bin)
+        return res, cmds
+
+    _tres, _tcmds = _tomb_run(_tomb_found)
+    assert sum(1 for c in _tcmds if "tombstone" in c) == 1, _tcmds
+    assert not any("ACTION=restore" in " ".join(c) or "ACTION=delete" in " ".join(c) for c in _tcmds), _tcmds
+    _tstep = next(s for s in _tres["steps"] if "-M tombstone" in s["cmd"])
+    assert _tstep["ok"] is True and _tstep["cmd"].endswith("-M tombstone"), _tstep
+    assert any(sv == "alta" and "ELIMINADO(S)" in t and "j.doe" in t for sv, t in _tres["findings"]), _tres["findings"]
+    _trest = [n for n in _tres["next"] if "ACTION=restore" in n]
+    assert len(_trest) == 2 and "ID=1c6b1deb-c372-4cbb-87b1-15031de169db" in _trest[0] and "paso MANUAL" in _trest[0], _trest
+    assert "Restore-ADObject -Identity '1c6b1deb-c372-4cbb-87b1-15031de169db'" in _trest[0], _trest[0]
+    assert any("Get-ADOptionalFeature" in n for n in _tres["next"]), _tres["next"]
+
+    _tres_h, _ = _tomb_run(_tomb_hidden)
+    _tstep_h = next(s for s in _tres_h["steps"] if "-M tombstone" in s["cmd"])
+    assert _tstep_h["ok"] is False and "NO significa" in _tstep_h["note"], _tstep_h
+    assert not any("ELIMINADO" in t for _s, t in _tres_h["findings"]), _tres_h["findings"]
+    assert not any("tombstone" in n or "Deleted Objects" in n for n in _tres_h["next"]), _tres_h["next"]
+
+    _tres_e, _ = _tomb_run(_tomb_empty)
+    assert next(s for s in _tres_e["steps"] if "-M tombstone" in s["cmd"])["ok"] is True
+    assert not any("ELIMINADO" in t for _s, t in _tres_e["findings"]), _tres_e["findings"]
+
+    _tres_n, _ = _tomb_run("[-] Module not found: tombstone")
+    assert not any("ELIMINADO" in t for _s, t in _tres_n["findings"]), _tres_n["findings"]
+    _tman = [n for n in _tres_n["next"] if n.startswith("ldapsearch") and "1.2.840.113556.1.4.417" in n]
+    assert len(_tman) == 1 and "'CN=Deleted Objects,DC=corp,DC=local'" in _tman[0] and "svc_restore@corp.local" in _tman[0], _tman
+    assert "Secret123" not in _tman[0], _tman[0]
 
     # Fixture multi-ESC (2.10.0 G6/7/8 + 2.20.0 G9/10 + 2.21.0 G11-15): ESC2/3/4/7/9/11/13/15/16 →
     # agente Any-Purpose on-behalf-of (ESC2), agente de inscripción (ESC3), reescritura a ESC1 (ESC4),
@@ -9183,6 +9280,135 @@ def _selftest_impl():
     assert any(s == "critica" and "NOPASSWD: ALL" in t for s, t in _linpeas_findings("    (ALL : ALL) NOPASSWD: ALL\n")["findings"])
     _lp_none = _linpeas_findings("solo texto de linpeas sin nada reconocible\n")
     assert len(_lp_none["findings"]) == 1 and _lp_none["findings"][0][0] == "info"   # sin vectores → un único info
+
+    # ── --winpeas sobre un volcado REAL de winPEASexe (formatos confirmados en su código, ver los
+    # comentarios de cada parser). Antes un volcado así salía casi vacío: ni los privilegios
+    # ('SePriv: SE_PRIVILEGE_ENABLED'), ni AlwaysInstallElevated (frase propia de winPEAS), ni las
+    # debilidades de servicio que el propio winPEAS marca se reconocían — y en cambio cualquier
+    # proceso bajo 'C:\Program Files\…' se reportaba como "servicio sin comillas".
+    _wpe = "\n".join([
+        "╔══════════╣ Current process token privileges (T1134.001)",
+        "    SeImpersonatePrivilege: SE_PRIVILEGE_ENABLED_BY_DEFAULT, SE_PRIVILEGE_ENABLED",
+        "    SeBackupPrivilege: DISABLED",
+        "    SeChangeNotifyPrivilege: SE_PRIVILEGE_ENABLED_BY_DEFAULT, SE_PRIVILEGE_ENABLED",
+        "╔══════════╣ Checking AlwaysInstallElevated (T1548.002)",
+        "    HKLM policy value: 1",
+        "    HKCU policy value: 1",
+        "╔══════════╣ Looking for AutoLogon credentials (T1552.002)",
+        "    DefaultDomainName             :  CORP",
+        "    DefaultUserName               :  svc_kiosk",
+        "    DefaultPassword               :  K10sk!2024",
+        "╔══════════╣ Interesting Services -non Microsoft- (T1007)",
+        "    VulnSvc(Acme - Vuln Service)[C:\\Program Files\\Acme Tools\\svc.exe] - Auto - Running - No quotes and Space detected",
+        "    YOU CAN MODIFY THIS SERVICE: AllAccess",
+        "    File Permissions: Users [AllAccess]",
+        "    Possible DLL Hijacking in binary folder: C:\\Program Files\\Acme Tools (Users [AllAccess])",
+        "   =================================================================================================",
+        "    OkSvc(Acme - Fine)[\"C:\\Program Files\\Acme Tools\\ok.exe\"] - Auto - Running",
+        "╔══════════╣ Modifiable Services (T1543.003)",
+        "    LOOKS LIKE YOU CAN MODIFY OR START/STOP SOME SERVICE/s:",
+        "    OtherSvc: AllAccess",
+        "    StartOnly: Start",
+        "",
+        "╔══════════╣ Checking write permissions in PATH folders (DLL Hijacking) (T1574.001)",
+        "    (DLL Hijacking) C:\\Tools\\bin: Authenticated Users [WriteData/CreateFiles]",
+        "╔══════════╣ Running processes",
+        "    vmtoolsd(1234)[C:\\Program Files\\VMware\\VMware Tools\\vmtoolsd.exe] -- POwn: SYSTEM",
+        ""])
+    _wpe_privs = _parse_win_privs(_wpe)
+    assert _wpe_privs == {"SeImpersonatePrivilege": True, "SeBackupPrivilege": False, "SeChangeNotifyPrivilege": True}, _wpe_privs
+    assert _parse_always_install_elevated_dump(_wpe) == {"HKLM", "HKCU"}
+    # Redacción de winPEAS hasta principios de 2026 + cabecera '[+]' antigua.
+    assert _parse_always_install_elevated_dump("  [+] Checking AlwaysInstallElevated\n    AlwaysInstallElevated set to 1 in HKLM!\n"
+                                               "    AlwaysInstallElevated set to 1 in HKCU!\n") == {"HKLM", "HKCU"}
+    assert _parse_always_install_elevated_dump("    HKLM policy value: 1\n    HKCU policy value: missing\n") == {"HKLM"}
+    assert _parse_always_install_elevated_dump("    HKLM policy value: 0\n    HKCU policy value: 0\n") == set()
+    _wsf = _winpeas_service_flags(_wpe)
+    assert [x["name"] for x in _wsf["services"]] == ["VulnSvc", "OtherSvc"], _wsf   # OkSvc/StartOnly/vmtoolsd fuera
+    assert _wsf["services"][0] == {"name": "VulnSvc", "path": "C:\\Program Files\\Acme Tools\\svc.exe", "unquoted": True,
+                                   "modify": "AllAccess", "file": "Users [AllAccess]",
+                                   "dll": "C:\\Program Files\\Acme Tools (Users [AllAccess])"}, _wsf["services"][0]
+    assert _wsf["services"][1]["modify"] == "AllAccess" and _wsf["path_dirs"] == [("C:\\Tools\\bin", "Authenticated Users [WriteData/CreateFiles]")]
+    assert _is_winpeas_dump(_wpe) and _is_winpeas_dump("ÉÍÍÍÍÍÍÍÍÍÍ¹ Interesting Services -non Microsoft-\n")   # cabecera rota por la codepage
+    assert not _is_winpeas_dump("SERVICE_NAME: x\n        BINARY_PATH_NAME   : C:\\Program Files\\A B\\s.exe\n")
+    _wpe_res = _winpeas_findings(_wpe)
+    _wpe_f = _wpe_res["findings"]
+    assert any(sv == "critica" and "«SeImpersonatePrivilege» habilitado" in t for sv, t in _wpe_f), _wpe_f
+    assert any(sv == "critica" and "«SeBackupPrivilege» en el token (deshabilitado" in t for sv, t in _wpe_f), _wpe_f
+    assert not any("SeChangeNotifyPrivilege" in t for _s, t in _wpe_f)
+    assert any(sv == "critica" and "AlwaysInstallElevated habilitado en HKLM y HKCU" in t for sv, t in _wpe_f), _wpe_f
+    assert any(sv == "critica" and "AutoLogon" in t and "CORP\\svc_kiosk:K10sk!2024" in t for sv, t in _wpe_f), _wpe_f
+    assert any(sv == "critica" and "servicio «VulnSvc» MODIFICABLE" in t for sv, t in _wpe_f), _wpe_f
+    assert any(sv == "critica" and "servicio «OtherSvc» MODIFICABLE" in t for sv, t in _wpe_f), _wpe_f
+    assert any(sv == "critica" and "BINARIO del servicio «VulnSvc» es escribible" in t for sv, t in _wpe_f), _wpe_f
+    assert any(sv == "alta" and "carpeta del PATH escribible — C:\\Tools\\bin" in t for sv, t in _wpe_f), _wpe_f
+    _wpe_unq = [t for _s, t in _wpe_f if "SIN comillas" in t]
+    assert _wpe_unq == ["privesc Windows: ruta de servicio SIN comillas con espacios — C:\\Program Files\\Acme Tools\\svc.exe"], _wpe_unq   # ni OkSvc (entrecomillado) ni el PROCESO vmtoolsd
+    assert not any("StartOnly" in t or "OkSvc" in t or "vmtoolsd" in t for _s, t in _wpe_f), _wpe_f
+    assert any(n.startswith('sc qc "VulnSvc"') for n in _wpe_res["next"]), _wpe_res["next"]
+    # Un pegado suelto de 'sc qc' (sin cabeceras de winPEAS) sigue usando el barrido genérico.
+    assert any("SIN comillas" in t for _s, t in _winpeas_findings("BINARY_PATH_NAME : C:\\Program Files\\Some Dir\\svc.exe\n")["findings"])
+    # 'whoami /groups': grupos privilegiados por SID fijo; Administrators 'deny only' = token filtrado por UAC.
+    _wg = _win_group_findings("BUILTIN\\Administrators                     Alias            S-1-5-32-544 Group used for deny only\n"
+                              "BUILTIN\\Backup Operators                   Alias            S-1-5-32-551 Mandatory group, Enabled by default, Enabled group\n"
+                              "BUILTIN\\Users                              Alias            S-1-5-32-545 Mandatory group, Enabled by default, Enabled group\n"
+                              "    Identity: S-1-5-32-551 mencionado fuera de la tabla\n")
+    assert [sv for sv, _t in _wg] == ["media", "alta"] and "FILTRADO por UAC" in _wg[0][1] and "«Backup Operators»" in _wg[1][1], _wg
+    # Volcado guardado desde PowerShell 5 (UTF-16LE con BOM), UTF-16 sin BOM, UTF-8 con BOM y normal.
+    assert _decode_dump_bytes(_wpe.encode("utf-16")) == _wpe
+    assert _decode_dump_bytes(_wpe.encode("utf-16-le")) == _wpe
+    assert _decode_dump_bytes(b"\xef\xbb\xbf" + _wpe.encode("utf-8")) == _wpe and _decode_dump_bytes(_wpe.encode("utf-8")) == _wpe
+    assert _decode_dump_bytes(b"") == "" and _decode_dump_bytes(None) == ""
+    assert any("«SeImpersonatePrivilege» habilitado" in t for _s, t in _winpeas_findings(_decode_dump_bytes(_wpe.encode("utf-16")))["findings"])
+
+    # ── --linpeas: señales nuevas, todas sobre líneas de formato fijo (sudo -V, 'ls -l',
+    # /etc/exports, crontab, linux-exploit-suggester) + la marca rojo/amarillo de linPEAS.
+    assert _sudo_ver_key("1.8.31p2") == (1, 8, 31, 2) and _sudo_ver_key("1.9.5") == (1, 9, 5, 0) and _sudo_ver_key("x") is None
+    assert _sudo_version_cves("Sudo version 1.8.31\n") == ("1.8.31", [("CVE-2021-3156", "Baron Samedit")])
+    assert _sudo_version_cves("Sudo version 1.9.5p2\n") == ("1.9.5p2", [])                       # ya parcheada
+    assert _sudo_version_cves("Sudo version 1.9.16p2\n")[1] == [("CVE-2025-32463", "opción --chroot")]
+    assert _sudo_version_cves("Sudo version 1.9.17p1\n")[1] == []
+    assert [c for c, _n in _sudo_version_cves("Sudo version 1.8.21p2\n    (ALL, !root) /bin/bash\n")[1]] == ["CVE-2021-3156", "CVE-2019-14287"]
+    assert _sudo_version_cves("sin versión\n") == (None, [])
+    _lpe = "\n".join([
+        "  \x1b[1;31;103mRED/YELLOW\x1b[0m: 95% a PE vector",
+        "Sudo version 1.8.31",
+        "Matching Defaults entries for bob on host:",
+        "    env_reset, env_keep+=LD_PRELOAD, secure_path=/usr/sbin\\:/usr/bin",
+        "User bob may run the following commands on host:",
+        "    (root) NOPASSWD: /usr/bin/find",
+        "-rw-r--rw- 1 root root 1843 Jan  1  2024 /etc/passwd",
+        "-rw-r--r-- 1 root shadow 1200 Jan  1  2024 /etc/shadow",
+        "-r--r----- 1 root root 755 Jan  1  2024 /etc/sudoers",
+        "srw-rw-rw- 1 root docker 0 Jan  1 10:00 /var/run/docker.sock",
+        "/srv/share 10.0.0.0/24(rw,sync,no_root_squash)",
+        "*/5 * * * * root /opt/scripts/backup.sh",
+        "17 *\t* * *\troot    cd / && run-parts --report /etc/cron.hourly",
+        "[+] [CVE-2021-4034] PwnKit",
+        "",
+        "   Details: https://www.qualys.com/2022/01/25/cve-2021-4034/pwnkit.txt",
+        "   Exposure: highly probable",
+        "   Tags: [ ubuntu=20.04 ]",
+        "",
+        "[+] [CVE-2017-5618] setuid screen v4.5.0 LPE",
+        "",
+        "   Details: https://seclists.org/oss-sec/2017/q1/184",
+        "   Exposure: less probable",
+        "",
+        "-rwsr-xr-x 1 root root 31032 Jan  1  2024 \x1b[1;31;103m/usr/bin/pkexec\x1b[0m",
+        ""])
+    assert _linpeas_pe_marks(_lpe) == ["/usr/bin/pkexec"] and _linpeas_pe_marks("sin color") == []
+    _lpp = _linux_perm_findings(_ANSI_RE.sub("", _lpe))
+    assert [sv for sv, _t, _c in _lpp] == ["critica", "alta", "critica", "alta", "media"], _lpp
+    assert "/etc/passwd escribible" in _lpp[0][1] and "/etc/shadow legible" in _lpp[1][1] and "docker.sock" in _lpp[2][1]
+    assert "«/srv/share»" in _lpp[3][1] and "«/opt/scripts/backup.sh»" in _lpp[4][1] and "sudoers" not in str(_lpp)
+    _lpe_f = _linpeas_findings(_lpe)["findings"]
+    assert any(sv == "alta" and "sudo conserva LD_PRELOAD" in t for sv, t in _lpe_f), _lpe_f
+    assert any(sv == "media" and "sudo 1.8.31" in t and "CVE-2021-3156" in t and "retroportan" in t for sv, t in _lpe_f), _lpe_f
+    assert any(sv == "alta" and "CVE-2021-4034" in t and "CVE-2017-5618" not in t for sv, t in _lpe_f), _lpe_f   # 'less probable' fuera
+    assert any(sv == "alta" and "95% vector" in t and "/usr/bin/pkexec" in t for sv, t in _lpe_f), _lpe_f
+    assert any(sv == "critica" and "/etc/passwd escribible" in t for sv, t in _lpe_f), _lpe_f
+    assert any("NOPASSWD" in t and "find" in t for _s, t in _lpe_f), _lpe_f                       # lo de antes sigue saliendo
 
     # enum_cve
     _cve_out = ("enum_cve 1.1 445 H CVE-2021-34527 - PrintNightmare - Vulnerable\n"

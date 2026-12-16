@@ -162,7 +162,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.34.2"
+__version__ = "2.35.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -4246,6 +4246,82 @@ def _format_pass_pol_finding(pol, prefix="AD"):
     if not parts:
         return None
     return f"{prefix}: política de contraseñas — " + ", ".join(parts)
+
+
+# ── Objetos ELIMINADOS de AD ('CN=Deleted Objects') ──────────────────────────────
+# Formato de 'nxc ldap -M tombstone' (ACTION=query, por defecto) confirmado en el código del
+# módulo (nxc/modules/tombstone.py): por cada objeto imprime, con la clave rellenada a 20
+# columnas, 'sAMAccountName', 'description', 'dn', 'ID' (el GUID), 'isDeleted' y
+# 'lastKnownParent'; al final 'Found N deleted objects'. Sin objetos: 'No objects are in a
+# tombstone state'. Si la búsqueda no devuelve ni el propio contenedor: 'Could not find the
+# Deleted Objects container, AD recycle bin might not be active' — que es TAMBIÉN lo que sale
+# cuando la credencial no tiene permiso de lectura sobre el contenedor (lo normal: por defecto
+# solo lo leen administradores), así que ese caso nunca se reporta como "no hay nada".
+_TOMBSTONE_KV_RE = re.compile(
+    r"(?:^|\s)(sAMAccountName|description|dn|ID|isDeleted|lastKnownParent) +: ?(.*)$")
+
+
+def _parse_nxc_tombstone(out):
+    """Salida de 'nxc ldap -M tombstone' → {"status", "objects"}. status: 'found' (hay objetos),
+    'empty' (contenedor legible y vacío), 'hidden' (contenedor no visible con esta credencial o
+    sin papelera), 'nomodule' (el nxc instalado no trae el módulo) o 'unknown' (login fallido,
+    timeout…). Cada objeto: {sam, name, description, dn, id, parent}. Puro → testeable sin red."""
+    out = out or ""
+    objs, cur = [], None
+    for line in out.splitlines():
+        m = _TOMBSTONE_KV_RE.search(line.rstrip())
+        if not m:
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        if key == "sAMAccountName":
+            cur = {"sam": val, "name": "", "description": "", "dn": "", "id": "", "parent": ""}
+            objs.append(cur)
+        elif cur is not None:
+            if key == "dn":
+                cur["dn"] = val
+                nm = re.match(r"(?:CN|OU)=(.*?)\\0ADEL:", val)
+                cur["name"] = nm.group(1) if nm else ""
+            elif key == "description":
+                cur["description"] = val
+            elif key == "ID":
+                cur["id"] = val
+            elif key == "lastKnownParent":
+                cur["parent"] = val
+    objs = [o for o in objs if o["id"] or o["dn"]]
+    if "Module not found" in out:
+        status = "nomodule"
+    elif objs:
+        status = "found"
+    elif "No objects are in a tombstone state" in out:
+        status = "empty"
+    elif "Could not find the Deleted Objects container" in out:
+        status = "hidden"
+    else:
+        status = "unknown"
+    return {"status": status, "objects": objs}
+
+
+def _tombstone_finding(objs, u):
+    """(severidad, texto) del hallazgo de objetos eliminados legibles, o None si no hay. 'alta' si
+    alguno es una CUENTA (tiene sAMAccountName), 'media' si solo hay otros objetos. Puro."""
+    if not objs:
+        return None
+    accounts = [o for o in objs if o["sam"]]
+
+    def _lbl(o):
+        who = o["sam"] or o["name"] or o["id"]
+        extra = [x for x in ((f"antes en {o['parent']}" if o["parent"] else ""),
+                             (f"«{o['description'][:60]}»" if o["description"] else "")) if x]
+        return who + (f" ({'; '.join(extra)})" if extra else "")
+    shown = "; ".join(_lbl(o) for o in (accounts + [o for o in objs if not o["sam"]])[:6])
+    return ("alta" if accounts else "media",
+            f"AD (cred {u}): {len(objs)} objeto(s) ELIMINADO(S) legibles en 'Deleted Objects'"
+            + (f", {len(accounts)} de ellos cuenta(s)" if accounts else "") + f" — {shown}"
+            + (" …" if len(objs) > 6 else "")
+            + ". Leer ese contenedor NO es lo habitual (por defecto solo administradores): esta "
+            "credencial tiene permisos delegados sobre objetos eliminados. Si la Papelera de "
+            "reciclaje de AD está activa, un objeto restaurado recupera TODOS sus atributos "
+            "(contraseña y grupos incluidos); sin ella vuelve sin casi nada")
 
 
 def _parse_maq(out):
@@ -14057,6 +14133,9 @@ _WINPEAS_PRIV_EXPLOIT = {
 _WIN_PRIV_STATE_RE = re.compile(r"(Se[A-Za-z]+Privilege)\b.*?\b(Enabled|Disabled)\b")
 
 
+_WINPEAS_PRIV_KV_RE = re.compile(r"(Se[A-Za-z]+Privilege)\s*:\s*((?:SE_PRIVILEGE_[A-Z_]+|DISABLED)(?:\s*,\s*SE_PRIVILEGE_[A-Z_]+)*)")
+
+
 def _parse_win_privs(out):
     """{privilegio: habilitado?} de un volcado Windows. Dos formas: (1) la tabla de 'whoami /priv'
     (nombre + Enabled/Disabled en la misma línea, autoritativa); (2) una lista suelta donde el
@@ -14075,6 +14154,17 @@ def _parse_win_privs(out):
         s = line.strip().lstrip("*-•·>+\t ").strip()
         if re.fullmatch(r"Se[A-Za-z]+Privilege", s) and s not in state and "disabled" not in line.lower():
             state[s] = True
+    # (3) winPEASexe ('Current [process] token privileges', igual en las versiones de 2021 y en
+    # las actuales): Beaprint.DictPrint → '    SePriv: <LuidAttributes>', donde el valor es el enum
+    # de flags tal cual ('SE_PRIVILEGE_ENABLED_BY_DEFAULT, SE_PRIVILEGE_ENABLED' / 'DISABLED').
+    # Confirmado en Info/UserInfo/Token/Token.cs + Enums.cs. Antes NO se reconocía: ni la tabla
+    # (1) ni el nombre suelto (2) casan con esa línea, así que un volcado real de winPEASexe salía
+    # sin un solo privilegio.
+    for line in lines:
+        m = _WINPEAS_PRIV_KV_RE.search(line)
+        if m:
+            en = bool(re.search(r"\bSE_PRIVILEGE_ENABLED\b", m.group(2)))
+            state[m.group(1)] = state.get(m.group(1), False) or en
     return state
 
 
@@ -14087,6 +14177,15 @@ def _parse_always_install_elevated_dump(out):
     val_re = re.compile(r"AlwaysInstallElevated\b[^0-9A-Za-z]*(?:REG_DWORD)?[^0-9A-Za-z]*(0x0*[01]|[01])\b", re.I)
     hives, cur = set(), None
     for line in text.splitlines():
+        # winPEASexe no vuelca la clave de registro: da su propia frase. Hasta principios de 2026,
+        # 'AlwaysInstallElevated set to 1 in HKLM!' (y '… in HKCU!'); las versiones actuales,
+        # 'HKLM policy value: 1' / 'HKCU policy value: 1' (frase que solo usa esa comprobación).
+        # Ambas confirmadas en Checks/SystemInfo.cs (PrintAlwaysInstallElevated) de cada época.
+        mw = (re.search(r"AlwaysInstallElevated set to 1 in (HKLM|HKCU)", line)
+              or re.search(r"\b(HKLM|HKCU) policy value:\s*1\s*$", line))
+        if mw:
+            hives.add(mw.group(1))
+            continue
         u = line.upper()
         if "HKEY_LOCAL_MACHINE" in u or re.search(r"\bHKLM\b", u):
             cur = "HKLM"
@@ -14149,16 +14248,192 @@ def _unquoted_service_hijacks(out):
     return list(found.items())
 
 
+# Línea de AutoLogon de winPEAS — formato CONFIRMADO en su fuente real (winPEASexe/winPEAS/
+# Checks/UserInfo.cs, PrintAutoLogin: 'string.Format("    {0,-30}:  {1}", entry.Key, entry.Value)'
+# para cada valor NO VACÍO leído de HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon).
+# Se empareja por NOMBRE de clave, no por el espaciado exacto (tolerante a ajustes de formato
+# entre versiones de winPEAS, que es justo la clase de cambio que rompería un match literal).
+_WINPEAS_AUTOLOGON_RE = re.compile(
+    r"^\s*(AutoAdminLogon|DefaultDomainName|DefaultUserName|DefaultPassword|"
+    r"AltDefaultDomainName|AltDefaultUserName|AltDefaultPassword)\s*:\s*(.+?)\s*$", re.M)
+
+
+def _parse_winpeas_autologon(out):
+    """{clave: valor} de las líneas de AutoLogon de un volcado winPEAS (ver _WINPEAS_AUTOLOGON_RE
+    para la confirmación contra su código fuente). Solo las claves con valor no vacío aparecen en
+    el volcado real (winPEAS las omite si están vacías), así que cualquier match ya es una
+    credencial/config real, no ruido. Puro → testeable sin red."""
+    text = _ANSI_RE.sub("", out or "")
+    return {m.group(1): m.group(2).strip() for m in _WINPEAS_AUTOLOGON_RE.finditer(text)}
+
+
+# --winpeas/--linpeas: grep LOCAL del CONTENIDO del volcado buscando secretos, con el MISMO motor
+# de alta confianza que --loot (_LOOT_PATTERNS / _loot_grep) — catches lo que una sección a secas
+# (privilegios / sudo -l / grupos / SUID) no ve: un /etc/shadow legible que linPEAS volcó verbatim,
+# un config con contraseña en claro, un .bash_history, una clave privada pegada a mano… Exige un
+# VALOR real (no la palabra suelta), así que sigue habiendo pocos falsos positivos incluso sobre
+# un volcado entero de miles de líneas.
+def _distill_dump_secrets(res, text):
+    """Añade a `res` (si los hay) los secretos de alta confianza encontrados en TODO el volcado
+    winPEAS/linPEAS, reutilizando _loot_grep/_loot_crack_cmds de --loot. Puro → testeable sin red."""
+    hits = _loot_grep(text)
+    if not hits:
+        return
+    tags = sorted({lbl for lbl, _ in hits})
+    vals = _loot_value_summary(hits, limit=5)
+    txt = f"secreto(s) detectado(s) en el volcado — {', '.join(tags)}"
+    if vals:
+        txt += ": " + " · ".join(vals)
+    txt = txt[:400]
+    res["findings"].append(("alta", txt))
+    cmds, _crack_tags = _loot_crack_cmds("", text)
+    if cmds:
+        res["next"] += cmds
+        _attach_cmd(res, txt, cmds)
+
+
+def _decode_dump_bytes(raw):
+    """Bytes de un volcado guardado → texto. Un 'winPEASx64.exe > out.txt' desde PowerShell 5
+    escribe UTF-16LE con BOM: leído como UTF-8 queda un NUL entre cada letra y NINGÚN patrón casa
+    (el volcado entero salía como "sin vectores"). Se decide por BOM y, sin BOM, por la proporción
+    de NULs en posiciones alternas. Puro → testeable sin red."""
+    raw = raw or b""
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le", errors="replace")
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    head = raw[:4096]
+    if len(head) >= 16:
+        if head[1::2].count(0) > len(head) // 4:
+            return raw.decode("utf-16-le", errors="replace")
+        if head[0::2].count(0) > len(head) // 4:
+            return raw.decode("utf-16-be", errors="replace")
+    return raw.decode("utf-8", errors="replace").replace("\x00", "")
+
+
+def _is_winpeas_dump(text):
+    """¿El volcado es de winPEAS (y no un pegado suelto de 'sc qc'/'whoami')? Por sus cabeceras de
+    sección: '╔══════════╣ Título' (actual), la misma cabecera rota por la página de códigos de la
+    consola al redirigir ('ÉÍÍÍÍÍÍÍÍÍÍ¹'), o '  [+] Título' (winPEAS.bat y versiones antiguas del
+    exe) acompañada de alguna de sus frases fijas. Puro."""
+    return bool(re.search(r"(?m)^\s*(?:╔═+╣|ÉÍ+¹) ", text)
+                or ("[+] " in text and re.search(r"(?i)winpeas|Interesting Services -non Microsoft-", text)))
+
+
+# Bloque de servicio de winPEASexe ('Interesting Services -non Microsoft-'), confirmado en
+# Checks/ServicesInfo.cs (mismo formato en 2025 y hoy): cabecera '    Nombre(Compañía - Display)
+# [ruta] - Auto - Running - No quotes and Space detected' y, debajo, una línea por debilidad:
+# 'YOU CAN MODIFY THIS SERVICE: <derechos>', 'File Permissions: <quién [derechos]>' y 'Possible DLL
+# Hijacking in binary folder: <carpeta> (<quién [derechos]>)'. Son los veredictos del PROPIO
+# winPEAS sobre permisos reales, no una suposición por el aspecto de la ruta.
+_WINPEAS_SVC_HEAD_RE = re.compile(r"^\s{2,}([\w .$@-]+?)\((.*)\)\[(.*?)\](.*)$")
+_WINPEAS_SVC_MARKS = (("modify", re.compile(r"YOU CAN MODIFY THIS SERVICE:\s*(.+?)\s*$")),
+                      ("file", re.compile(r"^\s*File Permissions:\s*(.+?)\s*$")),
+                      ("dll", re.compile(r"Possible DLL Hijacking in binary folder:\s*(.+?)\s*$")))
+
+
+def _winpeas_service_flags(out):
+    """Debilidades de servicios que winPEAS marcó → {"services": [{name, path, unquoted, modify,
+    file, dll}], "path_dirs": [(carpeta, permisos)]}. Solo entran servicios con ALGUNA marca.
+    'path_dirs' son las carpetas del PATH escribibles ('(DLL Hijacking) <carpeta>: <permisos>').
+    También recoge la lista 'LOOKS LIKE YOU CAN MODIFY OR START/STOP SOME SERVICE/s:' (sección
+    'Modifiable Services'), ignorando los que solo se pueden arrancar. Puro → testeable sin red."""
+    text = _ANSI_RE.sub("", out or "")
+    svcs, order, path_dirs, cur, in_modlist = {}, [], [], None, False
+
+    def _get(name, path=""):
+        if name not in svcs:
+            svcs[name] = {"name": name, "path": path, "unquoted": False, "modify": "", "file": "", "dll": ""}
+            order.append(name)
+        elif path and not svcs[name]["path"]:
+            svcs[name]["path"] = path
+        return svcs[name]
+    for line in text.splitlines():
+        if "LOOKS LIKE YOU CAN MODIFY OR START/STOP SOME SERVICE/s:" in line:
+            in_modlist = True
+            continue
+        if in_modlist:
+            mm = re.match(r"^\s{2,}([\w .$@-]+?):\s*(\S.*?)\s*$", line)
+            if mm:
+                if mm.group(2).strip().lower() != "start":
+                    _get(mm.group(1).strip())["modify"] = mm.group(2).strip()
+                continue
+            in_modlist = False
+        mp = re.search(r"\(DLL Hijacking\)\s*(.+?):\s+(\S.*?)\s*$", line)   # ': ' con espacio: no cortar en 'C:'
+        if mp:
+            if (mp.group(1), mp.group(2)) not in path_dirs:
+                path_dirs.append((mp.group(1), mp.group(2)))
+            continue
+        mh = _WINPEAS_SVC_HEAD_RE.match(line)
+        if mh:
+            cur = (mh.group(1).strip(), mh.group(3).strip())
+            if "No quotes and Space detected" in mh.group(4):
+                _get(*cur)["unquoted"] = True
+            continue
+        for key, rx in _WINPEAS_SVC_MARKS:
+            mk = rx.search(line)
+            if mk and cur:
+                _get(*cur)[key] = mk.group(1)
+    return {"services": [svcs[n] for n in order
+                         if svcs[n]["unquoted"] or svcs[n]["modify"] or svcs[n]["file"] or svcs[n]["dll"]],
+            "path_dirs": path_dirs}
+
+
+# Grupos locales privilegiados por su SID bien conocido (fijo en todo Windows, en cualquier
+# idioma) en una fila de 'whoami /groups': '<nombre>  Alias  S-1-5-32-NNN  <atributos>'.
+_WIN_GROUP_SID_PRIV = {
+    "S-1-5-32-551": ("Backup Operators", "leer cualquier fichero saltándose su ACL (SAM/SYSTEM; NTDS.dit en un DC)"),
+    "S-1-5-32-549": ("Server Operators", "gestionar servicios del servidor/DC"),
+    "S-1-5-32-548": ("Account Operators", "crear y modificar cuentas y grupos no protegidos del dominio"),
+    "S-1-5-32-550": ("Print Operators", "cargar drivers en el DC (SeLoadDriver)"),
+    "S-1-5-32-578": ("Hyper-V Administrators", "control total de las máquinas virtuales (incluido un DC virtual)"),
+}
+_WIN_GROUPS_ROW_RE = re.compile(
+    r"\b(?:Alias|Group|Well-known group)\s+(S-1-5-32-\d+)\s+(.*(?:Mandatory group|deny only|Enabled).*)$")
+
+
+def _win_group_findings(out):
+    """[(sev, texto)] de pertenencia a grupos privilegiados en un pegado de 'whoami /groups'. El
+    caso de Administradores distingue el token FILTRADO por UAC ('Group used for deny only': eres
+    admin pero el proceso no lo es) del ya elevado. Puro → testeable sin red."""
+    found, seen = [], set()
+    for line in _ANSI_RE.sub("", out or "").splitlines():
+        m = _WIN_GROUPS_ROW_RE.search(line)
+        if not m or m.group(1) in seen:
+            continue
+        sid, attrs = m.group(1), m.group(2)
+        if sid == "S-1-5-32-544":
+            seen.add(sid)
+            if "deny only" in attrs:
+                found.append(("media", "privesc Windows: eres administrador local pero con el token FILTRADO por UAC "
+                              "(Administrators como 'deny only') → hace falta una sesión elevada o saltarse UAC"))
+            else:
+                found.append(("alta", "privesc Windows: el token YA es de administrador local elevado "
+                              "(Administrators habilitado) — no hace falta escalar, solo usarlo"))
+        elif sid in _WIN_GROUP_SID_PRIV:
+            seen.add(sid)
+            name, why = _WIN_GROUP_SID_PRIV[sid]
+            found.append(("alta", f"privesc Windows: miembro de «{name}» ({sid}) → {why}"))
+    return found
+
+
 def _winpeas_findings(out):
     """Distila un volcado de privesc Windows (winPEAS / pegas de 'whoami /priv', 'reg query',
     'sc qc') en un resultado _fp con hallazgos + comandos de explotación concretos. Solo señales
     de formato ESTABLE (ver el comentario de _WINPEAS_PRIV_EXPLOIT). Puro → testeable sin red."""
     res = _fp("winpeas", "Privesc Windows (winPEAS / enum offline)", [])
     for priv, enabled in sorted(_parse_win_privs(out).items()):
-        if not enabled or priv not in _WINPEAS_PRIV_EXPLOIT:
+        if priv not in _WINPEAS_PRIV_EXPLOIT:
             continue
         sev, why, cmds = _WINPEAS_PRIV_EXPLOIT[priv]
-        txt = f"privesc Windows: «{priv}» habilitado → {why}"
+        # 'Disabled' NO es "no lo tienes": el token lo POSEE y el propio proceso puede activarlo
+        # (AdjustTokenPrivileges); solo un privilegio ausente de la lista no se tiene. Antes los
+        # deshabilitados se descartaban en silencio — p. ej. SeBackupPrivilege en una consola normal.
+        txt = (f"privesc Windows: «{priv}» habilitado → {why}" if enabled else
+               f"privesc Windows: «{priv}» en el token (deshabilitado en este proceso: hay que "
+               f"activarlo antes de usarlo, p. ej. con EnableAllTokenPrivs.ps1) → {why}")
         res["findings"].append((sev, txt))
         res["next"] += cmds
         _attach_cmd(res, txt, cmds[:3])
@@ -14176,7 +14451,44 @@ def _winpeas_findings(out):
     elif aie:
         res["findings"].append(("info", f"privesc Windows: AlwaysInstallElevated=1 solo en {' y '.join(sorted(aie))} "
             "— hacen falta LAS DOS claves (HKLM y HKCU) para explotarlo; por sí sola no basta"))
-    for path, points in _unquoted_service_hijacks(out):
+    _text = _ANSI_RE.sub("", out or "")
+    _svc = _winpeas_service_flags(_text)
+    for sv in _svc["services"]:
+        if sv["modify"]:
+            txt = (f"privesc Windows: servicio «{sv['name']}» MODIFICABLE por tu usuario "
+                   f"({sv['modify']}) — lo dice winPEAS sobre sus permisos reales")
+            res["findings"].append(("critica", txt))
+            c = (f"sc qc \"{sv['name']}\"   # ¿corre como LocalSystem? Si sí, cambiar su binPath y "
+                 "reiniciarlo ejecuta lo que pongas como SYSTEM (paso MANUAL)")
+            res["next"].append(c); _attach_cmd(res, txt, [c])
+        if sv["file"]:
+            txt = (f"privesc Windows: el BINARIO del servicio «{sv['name']}» es escribible "
+                   f"({sv['file']})" + (f" — {sv['path']}" if sv["path"] else ""))
+            res["findings"].append(("critica", txt))
+            c = (f"sc qc \"{sv['name']}\"   # cuenta con la que corre; sustituir ese binario y "
+                 "reiniciar el servicio = ejecución con esa cuenta (paso MANUAL)")
+            res["next"].append(c); _attach_cmd(res, txt, [c])
+        if sv["dll"]:
+            txt = (f"privesc Windows: la carpeta del binario de «{sv['name']}» es escribible "
+                   f"({sv['dll']}) → DLL hijacking del servicio")
+            res["findings"].append(("alta", txt))
+    for folder, perms in _svc["path_dirs"]:
+        res["findings"].append(("alta", f"privesc Windows: carpeta del PATH escribible — {folder} ({perms}) "
+                                        "→ DLL hijacking de cualquier proceso privilegiado que busque ahí una DLL"))
+    res["findings"] += _win_group_findings(_text)
+    # Rutas sin comillas. En un volcado de winPEAS se usa SU veredicto por servicio ('No quotes and
+    # Space detected'); el barrido genérico de cualquier 'X:\…\algo.exe' con espacios queda SOLO para
+    # pegados sueltos de 'sc qc'/'wmic service', porque sobre un winPEAS entero marcaba como
+    # "servicio sin comillas" cada proceso, autorun o tarea bajo 'C:\Program Files\…' (ruido puro).
+    if _is_winpeas_dump(_text):
+        _unq = []
+        for sv in _svc["services"]:
+            _mexe = re.match(r"(.*?\.exe)\b", sv["path"], re.I)
+            if sv["unquoted"] and _mexe:
+                _unq.append((_mexe.group(1), _unquoted_hijack_points(_mexe.group(1))))
+    else:
+        _unq = _unquoted_service_hijacks(out)
+    for path, points in _unq:
         txt = f"privesc Windows: ruta de servicio SIN comillas con espacios — {path}"
         res["findings"].append(("alta", txt))
         if points:
@@ -14194,10 +14506,25 @@ def _winpeas_findings(out):
                  + f"   # ¿alguna carpeta escribible? planta tu exe como: {' ; '.join(points)} y reinicia el servicio")
             res["next"].append(c)
             _attach_cmd(res, txt, [c])
+    autologon = _parse_winpeas_autologon(out)
+    pwd = autologon.get("DefaultPassword") or autologon.get("AltDefaultPassword")
+    if pwd:
+        user = autologon.get("DefaultUserName") or autologon.get("AltDefaultUserName") or "?"
+        dom = autologon.get("DefaultDomainName") or autologon.get("AltDefaultDomainName")
+        who = f"{dom}\\{user}" if dom else user
+        txt = f"privesc Windows: AutoLogon con contraseña EN CLARO en el registro — {who}:{pwd}"
+        res["findings"].append(("critica", txt))
+        c = f"reutiliza «{who}:{pwd}» — HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon en claro (AutoAdminLogon)"
+        res["next"].append(c); _attach_cmd(res, txt, [c])
+    elif autologon.get("AutoAdminLogon") == "1":
+        res["findings"].append(("media", "privesc Windows: AutoAdminLogon=1 en Winlogon sin contraseña en claro "
+            "legible — posible almacenamiento respaldado por LSA; revisa a mano (p. ej. mimikatz lsadump::secrets)"))
+    _distill_dump_secrets(res, out or "")
     if not res["findings"]:
         res["findings"].append(("info", "enum de privesc Windows: sin vectores de formato estable reconocidos "
-            "(privilegios de token / AlwaysInstallElevated / rutas sin comillas) — revisa el volcado a mano "
-            "para servicios modificables, credenciales guardadas (cmdkey/Autologon/unattend) y DLL hijacking"))
+            "(privilegios de token / AlwaysInstallElevated / rutas sin comillas / AutoLogon / secretos en el "
+            "volcado) — revisa el volcado a mano para servicios modificables, credenciales guardadas "
+            "(cmdkey/unattend) y DLL hijacking"))
     return res
 
 
@@ -14219,6 +14546,109 @@ def _linpeas_suid_paths(out):
             if m:
                 paths.append(m.group(1))
     return paths
+
+
+# linPEAS envuelve en rojo-sobre-amarillo lo que considera "95% a PE vector" (su propia leyenda):
+# la secuencia exacta es ESC[1;31;103m … ESC[0m (RED_YELLOW / SED_RED_YELLOW en
+# builder/linpeas_parts/linpeas_base/0_variables_base.sh). Es el veredicto más curado que da la
+# herramienta; con '-N' (sin colores) no hay marcas y esto simplemente no devuelve nada.
+_LINPEAS_PE_MARK_RE = re.compile(r"\x1b\[1;31;103m(.+?)\x1b\[0m")
+
+
+def _linpeas_pe_marks(raw):
+    """Fragmentos que linPEAS marcó como «95% vector de escalada», sin repetir y en orden de
+    aparición. Se salta su propia leyenda ('RED/YELLOW: 95% a PE vector'). Puro → testeable."""
+    marks = []
+    for m in _LINPEAS_PE_MARK_RE.finditer(raw or ""):
+        frag = _ANSI_RE.sub("", m.group(1)).strip()
+        if frag and frag != "RED/YELLOW" and frag not in marks:
+            marks.append(frag)
+    return marks
+
+
+def _sudo_ver_key(v):
+    """'1.8.31p2' → (1, 8, 31, 2); '1.9.5' → (1, 9, 5, 0); None si no es una versión de sudo."""
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:p(\d+))?", (v or "").strip())
+    return tuple(int(x or 0) for x in m.groups()) if m else None
+
+
+# Rangos de versión de sudo afectados (avisos del propio proyecto sudo). 'needs' = condición
+# extra que debe verse en el 'sudo -l' del volcado para que el fallo sea aprovechable; None =
+# no depende de las reglas del usuario.
+_SUDO_VER_CVES = (
+    ("CVE-2021-3156", "Baron Samedit", ((1, 8, 2, 0), (1, 8, 31, 2)), None),
+    ("CVE-2021-3156", "Baron Samedit", ((1, 9, 0, 0), (1, 9, 5, 1)), None),
+    ("CVE-2025-32463", "opción --chroot", ((1, 9, 14, 0), (1, 9, 17, 0)), None),
+    ("CVE-2019-14287", "regla '(ALL, !root)' saltable con -u#-1", ((1, 0, 0, 0), (1, 8, 27, 99)), r"!root\b"),
+    ("CVE-2023-22809", "sudoedit con EDITOR manipulado", ((1, 8, 0, 0), (1, 9, 12, 1)), r"\bsudoedit\b"),
+)
+
+
+def _sudo_version_cves(text):
+    """(versión, [(cve, nombre)]) si el volcado trae 'Sudo version X' (salida de 'sudo -V') y cae
+    en algún rango de _SUDO_VER_CVES; (versión|None, []) si no. Solo por versión → heurístico: las
+    distribuciones retroportan parches sin cambiar el número. Puro → testeable sin red."""
+    m = re.search(r"\bSudo version (\d+\.\d+\.\d+(?:p\d+)?)\b", text or "")
+    key = _sudo_ver_key(m.group(1)) if m else None
+    if not key:
+        return None, []
+    hits = []
+    for cve, name, (lo, hi), needs in _SUDO_VER_CVES:
+        if lo <= key <= hi and (needs is None or re.search(needs, text)) and (cve, name) not in hits:
+            hits.append((cve, name))
+    return m.group(1), hits
+
+
+_LS_SENSITIVE_RE = re.compile(
+    r"^([-s][rwxsStT-]{9})[.+@]?\s+\d+\s+\S+\s+\S+\s.*?\s(/etc/(?:passwd|shadow|sudoers)|\S*/docker\.sock)\s*$")
+_CRON_ROOT_RE = re.compile(
+    r"^\s*(?:@\w+|(?:[\d*/,-]+\s+){4}[\d*/,A-Za-z-]+)\s+root\s+(.+?)\s*$")
+_CRON_LOOSE_PATH_RE = re.compile(r"(/(?:home|tmp|var/tmp|dev/shm|opt|srv|mnt|var/www|usr/local)/[^\s;|&'\"]+)")
+
+
+def _linux_perm_findings(text):
+    """[(sev, texto, comando|None)] de permisos peligrosos vistos en líneas de formato fijo del
+    volcado: 'ls -l' de /etc/passwd, /etc/shadow, /etc/sudoers y docker.sock (bit de escritura o
+    lectura para "otros"), exportaciones NFS con no_root_squash (formato de /etc/exports) y tareas
+    cron de root que ejecutan algo bajo una ruta típicamente escribible. Puro → testeable."""
+    found, seen = [], set()
+    for line in (text or "").splitlines():
+        s = line.strip()
+        m = _LS_SENSITIVE_RE.match(s)
+        if m and m.group(2) not in seen:
+            perms, path = m.group(1), m.group(2)
+            if path.endswith("docker.sock"):
+                if perms[8] == "w":
+                    seen.add(path)
+                    found.append(("critica", f"privesc Linux: {path} escribible por cualquiera ({perms}) → "
+                                  "control del demonio Docker = root en el host", None))
+            elif perms[8] == "w":
+                seen.add(path)
+                found.append(("critica", f"privesc Linux: {path} escribible por cualquiera ({perms}) → root directo", None))
+            elif path == "/etc/shadow" and perms[7] == "r":
+                seen.add(path)
+                found.append(("alta", f"privesc Linux: /etc/shadow legible por cualquiera ({perms}) → hashes de "
+                              "todas las cuentas para crackear en local",
+                              "hashcat -m 1800 shadow.txt /usr/share/wordlists/rockyou.txt   # EN LOCAL, con las "
+                              "líneas de /etc/shadow ($6$ = sha512crypt; $y$ = yescrypt → john --format=crypt)"))
+            continue
+        if s.startswith("/") and "no_root_squash" in s and "(" in s:
+            exp = s.split()[0]
+            if ("nfs", exp) not in seen:
+                seen.add(("nfs", exp))
+                found.append(("alta", f"privesc Linux: export NFS «{exp}» con no_root_squash → un root remoto "
+                              "escribe ahí como root (SUID plantable desde tu máquina)",
+                              f"showmount -e <IP>   # confirma que «{exp}» se exporta a tu red (paso MANUAL)"))
+            continue
+        mc = _CRON_ROOT_RE.match(s)
+        if mc:
+            mp = _CRON_LOOSE_PATH_RE.search(mc.group(1))
+            if mp and ("cron", mp.group(1)) not in seen:
+                seen.add(("cron", mp.group(1)))
+                found.append(("media", f"privesc Linux: cron de ROOT ejecuta «{mp.group(1)}» (ruta fuera de las "
+                              "de sistema) — si tú puedes escribir en ese fichero o en su carpeta, es root",
+                              f"ls -la {mp.group(1)} $(dirname {mp.group(1)})   # ¿escribible por ti?"))
+    return found
 
 
 def _linpeas_findings(out):
@@ -14280,6 +14710,42 @@ def _linpeas_findings(out):
             _cc = f"https://gtfobins.github.io/gtfobins/{Path(p).name}/#suid   # SUID confirmado: {p}"
             res["next"].append(_cc); _cmds.append(_cc)
         _attach_cmd(res, txt, _cmds[:3])
+    # 5) sudo conserva variables de carga de librerías (línea 'Matching Defaults entries' de 'sudo -l')
+    _mkeep = re.search(r"env_keep\s*\+?=\s*\"?[^\"\n]*\b(LD_PRELOAD|LD_LIBRARY_PATH)\b", text)
+    if _mkeep and (all_nopasswd or all_pw or sudo_bins or "may run the following" in text):
+        res["findings"].append(("alta", f"privesc Linux: sudo conserva {_mkeep.group(1)} (env_keep) → cualquier "
+                                "orden permitida por sudo carga una librería tuya como root"))
+    # 6) versión de sudo dentro de un rango con CVE (solo por versión → heurístico)
+    _sver, _scves = _sudo_version_cves(text)
+    if _scves:
+        txt = (f"privesc Linux: sudo {_sver} está en el rango de versiones de "
+               + ", ".join(f"{c} ({n})" for c, n in _scves)
+               + " — solo por número de versión: las distros retroportan parches, compruébalo antes")
+        res["findings"].append(("media", txt))
+        _c = "apt changelog sudo 2>/dev/null | head -40 || rpm -q --changelog sudo | head -40   # ¿ya trae el parche de ese CVE?"
+        res["next"].append(_c); _attach_cmd(res, txt, [_c])
+    # 7) permisos peligrosos en líneas de formato fijo (ls -l, /etc/exports, crontab)
+    for _sev, _txt, _cmd in _linux_perm_findings(text):
+        res["findings"].append((_sev, _txt))
+        if _cmd:
+            res["next"].append(_cmd); _attach_cmd(res, _txt, [_cmd])
+    # 8) el linux-exploit-suggester que linPEAS ejecuta por dentro: solo exposición alta/probable
+    _les = [(c, n, e) for c, n, e in _parse_les(text) if e.lower() in ("highly probable", "probable")]
+    if _les:
+        _hi = [x for x in _les if x[2].lower() == "highly probable"]
+        txt = ("privesc Linux: linux-exploit-suggester (dentro del volcado) da "
+               f"{len(_les)} CVE de kernel/sistema con exposición probable — "
+               + ", ".join(f"{c} ({n}; {e})" for c, n, e in (_hi + [x for x in _les if x not in _hi])[:6])
+               + (" …" if len(_les) > 6 else "") + " — coincidencia por versión, sin verificar")
+        res["findings"].append(("alta" if _hi else "media", txt))
+    # 9) lo que el propio linPEAS marcó como «95% vector de escalada» (rojo sobre amarillo)
+    _marks = _linpeas_pe_marks(out)
+    if _marks:
+        res["findings"].append(("alta", f"privesc Linux: linPEAS marcó {len(_marks)} elemento(s) como «95% vector "
+                                "de escalada» (rojo/amarillo) — " + " · ".join(x[:70] for x in _marks[:8])
+                                + (" …" if len(_marks) > 8 else "")))
+    # 10) secretos en claro en cualquier parte del volcado (mismo motor que --loot)
+    _distill_dump_secrets(res, text)
     if not res["findings"]:
         res["findings"].append(("info", "enum de privesc Linux: sin vectores de formato estable reconocidos "
             "(sudo -l / grupos / capabilities / SUID) — revisa el volcado a mano para cron escribible, ficheros "
@@ -14292,7 +14758,7 @@ def _run_privesc_distill(path, builder, label):
     'builder' (_winpeas_findings/_linpeas_findings) e imprime los vectores + comandos. No toca la
     red ni el objetivo. Devuelve 0 (o 1 si no puede leer el fichero)."""
     try:
-        out = Path(path).read_text(encoding="utf-8", errors="replace")
+        out = _decode_dump_bytes(Path(path).read_bytes())
     except OSError as e:
         err(f"no pude leer {path}: {e}")
         return 1
@@ -15979,6 +16445,49 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                     f"{_impacket_suggest_bin('rbcd')} -delegate-to 'EQUIPO_OBJETIVO$' -delegate-from 'EVIL$' -action write "
                     f"{hs}{ident} -dc-ip {ip}   # RBCD: con la cuenta de equipo de arriba ya creada, "
                     "delega sobre EQUIPO_OBJETIVO para pedir un ticket a su nombre (paso MANUAL)")
+        # Objetos ELIMINADOS (contenedor 'Deleted Objects', control Show Deleted): SOLO LECTURA.
+        # Cuentas borradas que esta credencial puede VER — y quizá restaurar — son una identidad
+        # más del dominio que ninguna otra enumeración enseña (operator-asked, HTB Voleur: una
+        # cuenta de soporte eliminada era el siguiente paso). Restaurar ESCRIBE en AD → nunca se
+        # ejecuta aquí, queda como paso manual. Ver _parse_nxc_tombstone para los tres desenlaces
+        # ("no legible" jamás se reporta como "no hay").
+        rc, out = _run_capture_retry([nxc, "ldap", ip] + A() + ["-M", "tombstone"], timeout=60, quiet=True)
+        _tomb = _parse_nxc_tombstone(out)
+        _tomb_note = {
+            "found": "objetos eliminados de AD legibles con esta credencial — solo lectura",
+            "empty": "contenedor 'Deleted Objects' legible y sin objetos eliminados — solo lectura",
+            "hidden": "'Deleted Objects' NO es legible con esta credencial (lo normal sin privilegios) "
+                      "— esto NO significa que no haya objetos eliminados",
+            "nomodule": "este NetExec no trae el módulo 'tombstone' (actualízalo) — no se pudo comprobar",
+            "unknown": "objetos eliminados de AD: sin respuesta interpretable — no se pudo comprobar",
+        }[_tomb["status"]]
+        _step(res, f"{nxc} ldap {ip} {shown_auth} -M tombstone", _tomb["status"] in ("found", "empty"),
+              mask(out), note=_tomb_note)
+        _tomb_f = _tombstone_finding(_tomb["objects"], u)
+        if _tomb_f and _add_once(res, _tomb_f[0], _tomb_f[1], "objetos eliminados", seen):
+            _tomb_cmds = []
+            for _o in ([o for o in _tomb["objects"] if o["sam"]] + [o for o in _tomb["objects"] if not o["sam"]])[:5]:
+                if not _o["id"]:
+                    continue
+                _tomb_cmds.append(
+                    f"{nxc} ldap {ip} {shown_auth} -M tombstone -o ACTION=restore ID={_o['id']}   # RESTAURA "
+                    f"«{_o['sam'] or _o['name'] or _o['id']}»"
+                    + (f" en {_o['parent']}" if _o["parent"] else "")
+                    + " (paso MANUAL: ESCRIBE en AD). Equivalente en una sesión Windows del dominio: "
+                    f"Restore-ADObject -Identity '{_o['id']}'")
+            if _tomb_cmds:
+                _tomb_cmds.append(
+                    "Get-ADOptionalFeature -Filter 'name -like \"Recycle Bin Feature\"'   # (PowerShell en el "
+                    "dominio) ¿Papelera de reciclaje activa? EnabledScopes con contenido = sí → lo restaurado "
+                    "conserva contraseña y grupos; vacío = se restaura sin casi atributos")
+                res["next"] += _tomb_cmds
+                _attach_cmd(res, _tomb_f[1], _tomb_cmds[:2])
+        elif _tomb["status"] == "nomodule" and domain:
+            res["next"].append(
+                f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -W -E '!1.2.840.113556.1.4.417' "
+                f"-b {shlex.quote('CN=Deleted Objects,' + ','.join('DC=' + p for p in domain.split('.')))} "
+                "'(isDeleted=TRUE)' sAMAccountName description lastKnownParent   # objetos eliminados de AD a "
+                "mano (control Show Deleted): este NetExec no trae el módulo 'tombstone'")
         # Trusts de dominio/bosque: con una credencial YA validada (bind simple sobre
         # LDAP, no SASL) se lee donde el anónimo de fp_ldap casi nunca llega. nxc NO
         # tiene un flag '--trusts' (confirmado leyendo su código fuente: el método que
@@ -23779,13 +24288,21 @@ def _build_argparser():
                          "DIRECTOS de 'whoami /priv', 'reg query …\\Installer AlwaysInstallElevated' "
                          "o 'sc qc') en los vectores de privesc Windows con el comando de "
                          "explotación concreto (SeImpersonate→PrintSpoofer/GodPotato, "
-                         "AlwaysInstallElevated→MSI, rutas de servicio sin comillas…) y sale. No "
-                         "escanea nada: se apoya en formatos ESTABLES, no en el coloreado de winPEAS.")
+                         "AlwaysInstallElevated→MSI, rutas de servicio sin comillas…) y sale. Entiende "
+                         "el formato propio de winPEASexe (antiguo y actual): privilegios del token, "
+                         "servicios modificables/binarios escribibles, carpetas del PATH escribibles, "
+                         "AutoLogon en claro; grupos privilegiados de 'whoami /groups'; secretos en "
+                         "claro en cualquier parte del volcado. Lee ficheros UTF-16 (los que deja "
+                         "PowerShell con '>'). No escanea nada.")
     g_informe.add_argument("--linpeas", metavar="FICHERO",
                     help="Hermano Linux de --winpeas: distila un volcado de linPEAS (o pegas de "
                          "'sudo -l', 'id', 'getcap -r /', el 'ls -l' de SUID) en los vectores de "
                          "privesc Linux con GTFOBins/comando concreto (sudo NOPASSWD, grupos "
-                         "docker/lxd/disk, capabilities, SUID fuera de fábrica…) y sale. No escanea nada.")
+                         "docker/lxd/disk, capabilities, SUID fuera de fábrica…) y sale. También: "
+                         "lo que linPEAS marca como «95%% vector» (rojo/amarillo), versión de sudo en "
+                         "rango de CVE, /etc/passwd|shadow|docker.sock con permisos abiertos, NFS "
+                         "no_root_squash, cron de root en rutas escribibles, CVEs del "
+                         "linux-exploit-suggester interno y secretos en claro. No escanea nada.")
     return ap
 
 
