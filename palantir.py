@@ -162,7 +162,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.32.0"
+__version__ = "2.33.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -18635,6 +18635,247 @@ def vuln_search(services, host=None, whatweb_by_port=None):
     return out
 
 
+# ═══════════════ CVEs vía NVD (Fase 5b-bis, --cve, v2.33.0) ═══════════════
+# Complementa searchsploit (Fase 5b, offline): ese solo ve exploits con PoC público en
+# exploit-db y su "criticidad" es una ESTIMACIÓN por título (no CVSS oficial). Esta fase
+# consulta la API 2.0 de NVD (services.nvd.nist.gov) — CVEs con exploit público o sin él,
+# severidad CVSS real (v3.1/v3.0/v2), y datos de CPE que permiten decir si la versión
+# detectada por nmap cae DENTRO del rango vulnerable que NIST documentó para ese CVE, en
+# vez de solo "el nombre del producto coincide". Opt-in (--cve): hace peticiones de red
+# reales contra un servicio de terceros y respeta su rate-limit público.
+
+NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+# Límite público documentado por NIST: 5 peticiones/30s sin clave, 50/30s con una (--nvd-key).
+NVD_RATE_WINDOW_S = 30.0
+NVD_RATE_MAX_NOKEY = 5
+NVD_RATE_MAX_KEY = 50
+# CVSS no tiene "severidad palantir" (critica/alta/media/baja/info) — se traduce con el
+# mismo vocabulario que el resto del informe para que colores/orden sean consistentes.
+# CVSS v2 no trae 'LOW' para todo lo de severidad mínima: NVD la llama 'LOW' igual que v3,
+# así que el mapeo vale para los tres esquemas (v3.1/v3.0/v2) sin distinguir cuál originó el dato.
+NVD_SEV_MAP = {"critical": "critica", "high": "alta", "medium": "media", "low": "baja"}
+# Orden de 'status' dentro de un mismo CVE/severidad: lo confirmado dentro de rango primero,
+# luego lo que no se pudo verificar, lo descartado por estar fuera de rango al final (se
+# sigue guardando — nunca se descarta el dato — pero no debe salir por encima de algo real).
+_NVD_STATUS_ORDER = {"en_rango": 0, "sin_verificar": 1, "fuera_de_rango": 2}
+
+
+class _NvdThrottle:
+    """Ventana deslizante de NVD_RATE_WINDOW_S segundos: como máximo NVD_RATE_MAX_NOKEY
+    peticiones (o NVD_RATE_MAX_KEY con --nvd-key) dentro de esa ventana — por debajo del
+    límite público de NVD, nunca lo toca exacto (sin margen, un reloj algo desincronizado
+    con el de NIST daría 429). `clock`/`sleep` inyectables: el --selftest comprueba el
+    conteo/la espera calculada sin dormir de verdad (ver _run_ffuf_stream/_FuzzLive, mismo
+    patrón)."""
+
+    def __init__(self, has_key=False, window_s=NVD_RATE_WINDOW_S, clock=time.monotonic, sleep=time.sleep):
+        self.max_req = NVD_RATE_MAX_KEY if has_key else NVD_RATE_MAX_NOKEY
+        self.window = window_s
+        self._clock = clock
+        self._sleep = sleep
+        self._hist = []
+
+    def wait(self):
+        """Bloquea lo justo para que la petición que viene no rompa el límite. Se llama
+        SIEMPRE antes de disparar la petición (incluida la primera, barata: historial vacío
+        → espera 0)."""
+        now = self._clock()
+        self._hist = [t for t in self._hist if now - t < self.window]
+        if len(self._hist) >= self.max_req:
+            delay = self.window - (now - self._hist[0]) + 0.05   # margen pequeño, no exacto al límite
+            if delay > 0:
+                self._sleep(delay)
+            now = self._clock()
+            self._hist = [t for t in self._hist if now - t < self.window]
+        self._hist.append(now)
+
+
+def _nvd_cvss(metrics):
+    """(severidad NVD en minúsculas, score) de un bloque 'metrics' de la API 2.0, con
+    preferencia v3.1 > v3.0 > v2 (el más reciente/preciso disponible). CVSS v2 no mete
+    'baseSeverity' dentro de 'cvssData' como v3 — NVD la pone como hermano, en el propio
+    objeto de la métrica — por eso se mira en los dos sitios. Sin ninguna métrica (CVE
+    reservado/rechazado, o aún sin puntuar) devuelve ("", None). Puro → testeable sin red."""
+    for key in ("cvssMetricV31", "cvssMetricV30"):
+        arr = metrics.get(key) or []
+        if arr:
+            data = arr[0].get("cvssData") or {}
+            return (data.get("baseSeverity") or "").lower(), data.get("baseScore")
+    arr = metrics.get("cvssMetricV2") or []
+    if arr:
+        data = arr[0].get("cvssData") or {}
+        sev = (arr[0].get("baseSeverity") or data.get("baseSeverity") or "").lower()
+        return sev, data.get("baseScore")
+    return "", None
+
+
+def _nvd_cpe_version_status(version, cpe_match):
+    """¿La `version` detectada por nmap cae DENTRO del rango vulnerable que marca ESTE
+    cpeMatch de NVD? 'en_rango' / 'fuera_de_rango' / 'sin_verificar' (sin versión propia
+    que comparar, o el cpeMatch no acota ninguna versión concreta — CPE con 'version:*' y
+    sin ningún versionStart/End, el caso habitual cuando NIST solo documentó el producto
+    como afectado en general, sin precisar rango). Puro → testeable con un cpeMatch fijo,
+    sin red. Reusa _ver_tuple/_ver_lt/_ver_le (A#4, ya usados en _VERSION_CVES)."""
+    vt = _ver_tuple(version)
+    if not vt:
+        return "sin_verificar"
+    parts = (cpe_match.get("criteria") or "").split(":")
+    cpe_ver = parts[5] if len(parts) > 5 else "*"   # cpe:2.3:a:vendor:producto:VERSION:...
+    bounds = {k: cpe_match[k] for k in
+              ("versionStartIncluding", "versionStartExcluding",
+               "versionEndIncluding", "versionEndExcluding") if cpe_match.get(k)}
+    if cpe_ver not in ("*", "-") and not bounds:
+        return "en_rango" if _ver_tuple(cpe_ver) == vt else "fuera_de_rango"
+    if not bounds:
+        return "sin_verificar"
+    if "versionStartIncluding" in bounds and _ver_lt(version, bounds["versionStartIncluding"]):
+        return "fuera_de_rango"
+    if "versionStartExcluding" in bounds and not _ver_lt(bounds["versionStartExcluding"], version):
+        return "fuera_de_rango"
+    if "versionEndIncluding" in bounds and not _ver_le(version, bounds["versionEndIncluding"]):
+        return "fuera_de_rango"
+    if "versionEndExcluding" in bounds and not _ver_lt(version, bounds["versionEndExcluding"]):
+        return "fuera_de_rango"
+    return "en_rango"
+
+
+def _nvd_cve_status(version, cve):
+    """Estado agregado de UN CVE completo — puede traer varios cpeMatch en varias
+    'configurations'/'nodes' (varios productos/plataformas afectados por el mismo CVE).
+    'en_rango' si AL MENOS UNO de los cpeMatch marcados vulnerable=true confirma que esta
+    versión aplica; si ninguno la confirma pero alguno no se pudo verificar → 'sin_verificar'
+    (nunca se afirma 'fuera de rango' con el beneficio de la duda); solo si TODOS los
+    cpeMatch vulnerables dicen fuera de rango → 'fuera_de_rango'. Sin cpeMatch en absoluto
+    (CVE sin configuración de CPE todavía, visto en CVEs muy recientes) → 'sin_verificar'.
+    Puro → testeable con un dict de CVE fijo, sin red."""
+    matches = [cm for cfg in (cve.get("configurations") or [])
+               for node in cfg.get("nodes", [])
+               for cm in node.get("cpeMatch", []) if cm.get("vulnerable")]
+    if not matches:
+        return "sin_verificar"
+    statuses = {_nvd_cpe_version_status(version, cm) for cm in matches}
+    if "en_rango" in statuses:
+        return "en_rango"
+    if "sin_verificar" in statuses:
+        return "sin_verificar"
+    return "fuera_de_rango"
+
+
+def _nvd_parse(body, version=""):
+    """Parsea el JSON de 'GET .../cves/2.0?keywordSearch=...' → lista de
+    {id, sev, nvd_sev, score, desc, status}, ordenada por severidad (critica→baja),
+    dentro de cada severidad por 'status' (en_rango primero) y luego por score descendente.
+    'sev' ya está traducido al vocabulario del informe (NVD_SEV_MAP); sin CVSS puntuado
+    cae a 'media' (ni se descarta ni se exagera). 'desc' es la descripción en inglés de
+    NVD (no hay traducción oficial al español). Cuerpo vacío/no-JSON/sin 'vulnerabilities'
+    → []. Puro → testeable con un cuerpo fijo, sin red."""
+    if not body:
+        return []
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    out = []
+    for item in data.get("vulnerabilities") or []:
+        cve = item.get("cve") or {}
+        cid = cve.get("id")
+        if not cid:
+            continue
+        descs = cve.get("descriptions") or []
+        desc = next((d.get("value", "") for d in descs if d.get("lang") == "en"), "")
+        nvd_sev, score = _nvd_cvss(cve.get("metrics") or {})
+        out.append({"id": cid, "nvd_sev": nvd_sev, "sev": NVD_SEV_MAP.get(nvd_sev, "media"),
+                    "score": score, "desc": desc, "status": _nvd_cve_status(version, cve)})
+    out.sort(key=lambda c: (SEV_ORDER.get(c["sev"], 9),
+                            _NVD_STATUS_ORDER.get(c["status"], 9), -(c["score"] or 0)))
+    return out
+
+
+def _nvd_query_one(term, version, throttle, api_key=None, timeout=20):
+    """Una consulta a NVD por `term` — respeta el rate-limit (`throttle.wait()`) ANTES de
+    disparar la petición, incluso la primera. Devuelve (status_http, lista de _nvd_parse).
+    Error de red o HTTP != 200 (incl. 403/429 por rate-limit o clave inválida) → (status, [])
+    sin lanzar — el resto del run sigue normal, igual que cualquier otra fuente externa que
+    falle (mismo criterio que fp_wayback/fp_subdomains)."""
+    import urllib.parse
+    throttle.wait()
+    url = f"{NVD_API_URL}?keywordSearch={urllib.parse.quote(term)}&resultsPerPage=20"
+    headers = {"apiKey": api_key} if api_key else None
+    status, _hdrs, body = _http_get(url, timeout=timeout, extra_headers=headers)
+    if status != 200:
+        return status, []
+    return status, _nvd_parse(body, version)
+
+
+def nvd_cve_search(services, host=None, api_key=None, throttle=None):
+    """Por cada producto+versión que nmap detectó (mismo agrupado 'uniq' que vuln_search),
+    consulta la API 2.0 de NVD por CVEs conocidos. Usa SOLO términos por PRODUCTO
+    (`_ss_terms(prod, "")`, sin versión) — a diferencia de searchsploit, que indexa por
+    texto completo y SÍ se beneficia de un término 'producto versión' exacto, el
+    keywordSearch de NVD exige que TODAS las palabras aparezcan en la descripción del CVE,
+    y la mayoría describen rangos ("before 7.4"), casi nunca una versión exacta como
+    '7.2p2' — pedir version en el término solo quemaría peticiones contra el rate-limit
+    sin encontrar nada. El filtrado por versión de verdad lo hace _nvd_cve_status con los
+    datos de CPE que trae la propia respuesta, DESPUÉS de la búsqueda por texto.
+    No depende de ninguna herramienta instalada (urllib de la stdlib) — por eso, a
+    diferencia de vuln_search, nunca devuelve None; solo corre si el caller la invoca
+    (gated por --cve en run_one, nunca por defecto: hace red real contra un tercero)."""
+    phase("Fase 5b-bis — CVEs conocidos (NVD, --cve)",
+          "cruza cada producto+versión detectado con la API pública de NVD — severidad CVSS oficial "
+          "y cobertura más amplia que searchsploit (incluye CVEs sin exploit público); a cambio, red "
+          "real contra nvd.nist.gov y su rate-limit (--nvd-key lo amplía de 5 a 50 peticiones/30s)")
+    uniq = {}
+    for p in services:
+        prod = (p["product"] or "").strip()
+        if prod:
+            uniq.setdefault((prod, (p["version"] or "").strip()), []).append(p)
+    throttle = throttle or _NvdThrottle(has_key=bool(api_key))
+    out, cache = [], {}
+    for (prod, ver), ps in uniq.items():
+        cves, term_used, status = [], "", None
+        for term in _ss_terms(prod, ""):
+            term_used = term
+            if term not in cache:
+                cache[term] = _nvd_query_one(term, ver, throttle, api_key=api_key)
+            status, cves = cache[term]
+            if cves:
+                break
+        out.append({"ports": sorted({p["port"] for p in ps}),
+                    "service": ps[0]["name"] or "?", "product": prod, "version": ver,
+                    "term": term_used, "http_status": status, "cves": cves})
+    return out
+
+
+def render_cves(cves):
+    """Imprime la Fase 5b-bis en consola, mismo formato que render_vulns. Los CVEs
+    'fuera_de_rango' (versión detectada confirmada FUERA del rango vulnerable) se cuentan
+    pero no se listan uno a uno — son ruido ya descartado, no algo que verificar a mano."""
+    rows = [c for c in cves if c["cves"]]
+    print(f"{C_BOLD}══ CVEs conocidos (NVD) ══{C_RESET}")
+    if not rows:
+        info("NVD: sin coincidencias para las versiones detectadas (o rate-limit/red falló).")
+        print(); return
+    sevcol = {"critica": C_RED, "alta": C_YELLOW, "media": C_BLUE, "baja": C_GREY}
+    statuslbl = {"en_rango": "en rango", "sin_verificar": "sin verificar", "fuera_de_rango": "fuera de rango"}
+    rows.sort(key=lambda v: min(SEV_ORDER.get(c["sev"], 9) for c in v["cves"]))
+    for v in rows:
+        pstr = ",".join(map(str, v["ports"]))
+        shown = [c for c in v["cves"] if c["status"] != "fuera_de_rango"][:12]
+        dropped = len(v["cves"]) - len(shown)
+        print(f"\n  {C_BOLD}{C_CYAN}▸ {v['product']} {v['version']}{C_RESET} "
+              f"{C_GREY}({pstr}) · término: {v['term']}{C_RESET}")
+        for c in shown:
+            col = sevcol.get(c["sev"], C_GREY)
+            score = f" CVSS {c['score']}" if c.get("score") is not None else ""
+            print(f"    {col}[{c['sev']:<7}]{C_RESET} {C_RED}{c['id']}{C_RESET}  "
+                  f"{sanitize(c['desc'])[:140]}  {C_GREY}[{statuslbl[c['status']]}{score}]{C_RESET}")
+        if dropped:
+            print(f"    {C_GREY}… y {dropped} más fuera de rango de versión (no se listan){C_RESET}")
+    print(f"\n  {C_GREY}Severidad = CVSS oficial de NVD. 'en rango'/'fuera de rango' viene de los datos "
+          f"de CPE del propio CVE — 'sin verificar' = NVD no acotó versión, revisa a mano. "
+          f"Búsqueda por texto (keywordSearch): hay falsos negativos.{C_RESET}\n")
+
+
 def _real_user_ids():
     """(uid, gid) del usuario real bajo sudo, o None si no corremos con sudo (o la
     plataforma no soporta chown)."""
@@ -19699,7 +19940,7 @@ def _all_findings(services, host, footprints, vulns):
 
 
 def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts, extra_domain, when,
-               preliminary=False, no_fuzz=False):
+               preliminary=False, no_fuzz=False, cves=None):
     all_findings = _all_findings(services, host, footprints, vulns)
     n_alta = sum(1 for s, _ in all_findings if s == "alta")
 
@@ -19891,6 +20132,39 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
             '<code>searchsploit -x EDB-ID</code> y adáptalo antes de usarlo.</p>'
             f'{"".join(blocks)}</div></details>')
 
+    cve_html = ""
+    rows_c = [v for v in (cves or []) if v["cves"]]
+    if rows_c:
+        rows_c.sort(key=lambda v: min(SEV_ORDER.get(c["sev"], 9) for c in v["cves"]))
+        _statuslbl = {"en_rango": "en rango", "sin_verificar": "sin verificar"}
+        blocks_c = []
+        for v in rows_c:
+            pstr = ",".join(map(str, v["ports"]))
+            shown = [c for c in v["cves"] if c["status"] != "fuera_de_rango"][:10]
+            dropped = len(v["cves"]) - len(shown)
+            _crows = []
+            for c in shown:
+                _score = f' CVSS {c["score"]}' if c.get("score") is not None else ""
+                _crows.append(f'<tr><td><span class="badge {c["sev"]}">{c["sev"].upper()}</span></td>'
+                              f'<td class="p">{_h(c["id"])}</td><td>{_h(c["desc"][:200])}</td>'
+                              f'<td class="miss">{_h(_statuslbl.get(c["status"], c["status"]))}{_score}</td></tr>')
+            more_c = (f'<p class="miss">… y {dropped} más fuera de rango de versión (no se listan)</p>'
+                      if dropped else "")
+            blocks_c.append(
+                f'<h3>{_h(v["product"])} {_h(v["version"])} '
+                f'<span class="miss">({pstr} · término: {_h(v["term"])})</span></h3>'
+                f'<table><tr><th>Severidad</th><th>CVE</th><th>Descripción</th><th>Estado</th></tr>'
+                f'{"".join(_crows)}</table>{more_c}')
+        n_c = len({c["id"] for v in rows_c for c in v["cves"] if c["status"] != "fuera_de_rango"})
+        cve_html = (
+            '<details class="proto" id="sec-cves"><summary>CVEs conocidos (NVD) '
+            f'<span class="pill">{n_c}</span></summary><div class="body">'
+            "<p class=\"miss\">Severidad = CVSS oficial de NVD (no una estimación por título, a diferencia "
+            "de la tabla de exploits de arriba). 'en rango'/'fuera de rango' sale de los datos de CPE del "
+            "propio CVE contra la versión que detectó nmap; 'sin verificar' = NVD no acotó versión, revisa "
+            "a mano. Búsqueda por texto (keywordSearch) — hay falsos negativos.</p>"
+            f'{"".join(blocks_c)}</div></details>')
+
     hostbar = ""
     names = sorted(set(domains) | ({extra_domain} if extra_domain else set()))
     if names:
@@ -19960,6 +20234,8 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     toc = [("sec-ports", "Puertos", len(services))] + fp_toc
     if vuln_html:
         toc.append(("sec-vulns", "Exploits (EDB)", len({(e.get("edb") or e.get("title")) for v in rows_v for e in v["exploits"]})))
+    if cve_html:
+        toc.append(("sec-cves", "CVEs (NVD)", n_c))
     if web_html:
         toc.append(("sec-web", "Fuzzing web/vhosts", None))
     if host_html:
@@ -20070,6 +20346,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     <div class="body">{ports_tbl}</div></details>
   {"".join(fp_html)}
   {vuln_html}
+  {cve_html}
   {web_html}
   {host_html}
   {mitre_html}
@@ -20094,7 +20371,7 @@ def _md_esc(s):
 
 
 def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vhosts, extra_domain, when,
-                   preliminary=False, no_fuzz=False):
+                   preliminary=False, no_fuzz=False, cves=None):
     """Informe en Markdown (report.md) para pegar directamente en las notas/writeups."""
     names = sorted(set(domains) | ({extra_domain} if extra_domain else set()))
     hostname_disp = extra_domain or next(
@@ -20202,6 +20479,25 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
                 L.append(f"- [{e['sev']}] EDB-{e['edb']} — {_md_esc(e['title'])} [{e['platform']}]{_ex}")
             L.append("")
 
+    rows_c = [v for v in (cves or []) if v["cves"]]
+    if rows_c:
+        rows_c.sort(key=lambda v: min(SEV_ORDER.get(c["sev"], 9) for c in v["cves"]))
+        _statuslbl_md = {"en_rango": "en rango", "sin_verificar": "sin verificar"}
+        L += ["## CVEs conocidos (NVD)", "",
+              "_Severidad = CVSS oficial de NVD. 'en rango'/'fuera de rango' sale de los datos de CPE del "
+              "CVE contra la versión detectada por nmap; 'sin verificar' = NVD no acotó versión._", ""]
+        for v in rows_c:
+            L.append(f"### {v['product']} {v['version']} ({','.join(map(str, v['ports']))})")
+            shown = [c for c in v["cves"] if c["status"] != "fuera_de_rango"][:15]
+            for c in shown:
+                _score = f" CVSS {c['score']}" if c.get("score") is not None else ""
+                L.append(f"- [{c['sev']}] {c['id']} — {_md_esc(c['desc'][:200])} "
+                         f"[{_statuslbl_md.get(c['status'], c['status'])}{_score}]")
+            dropped = len(v["cves"]) - len(shown)
+            if dropped:
+                L.append(f"- _… y {dropped} más fuera de rango de versión (no se listan)_")
+            L.append("")
+
     if any(web_hits.values()) or vhosts:
         L += ["## Web", ""]
         for key, hits in sorted(web_hits.items(), key=lambda kv: str(kv[0])):
@@ -20284,7 +20580,7 @@ def _fp_for_json(fp):
 
 
 def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits, vhosts, extra_domain,
-                  preliminary=False, quiet=False, phases_done=None, name="", no_fuzz=False):
+                  preliminary=False, quiet=False, phases_done=None, name="", no_fuzz=False, cves=None):
     """Vuelca report.html / report.md / findings.json con el estado actual.
     `preliminary`: marca el informe como pre-fuzzing (banner + auto-refresh).
     `no_fuzz`: --no-fuzz del operador — el aviso de "preliminar" NO puede decir que el
@@ -20305,7 +20601,7 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
     try:
         html_path.write_text(
             build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts, extra_domain, when,
-                       preliminary=preliminary, no_fuzz=no_fuzz),
+                       preliminary=preliminary, no_fuzz=no_fuzz, cves=cves),
             encoding="utf-8")
         if not quiet:
             good(f"Informe HTML{tag}: {html_path}")
@@ -20316,7 +20612,7 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
     try:
         md_path.write_text(
             build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vhosts, extra_domain, when,
-                           preliminary=preliminary, no_fuzz=no_fuzz),
+                           preliminary=preliminary, no_fuzz=no_fuzz, cves=cves),
             encoding="utf-8")
         if not quiet:
             good(f"Informe Markdown{tag}: {md_path}")
@@ -20357,6 +20653,7 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
             # para que sobreviva este filtro sin necesitar un caso especial aquí.
             "footprints": [_fp_for_json(fp) for fp in footprints],
             "vulns": vulns or [],
+            "cves": cves or [],
             "findings": [{"sev": s, "confidence": _confidence_for(s, t), "text": t} for s, t in _fin_json],
             "posture": _posture_score(_fin_json),
             "mitre": _mitre_tags(_fin_json),
@@ -22066,9 +22363,10 @@ def run_one(ip, name, args, folder=None):
         _early_footprints = [_norm_fp(f) for f in prev.get("footprints", [])] if prev else []
         _early_phases_done = list(prev.get("phases_done", [])) if prev else []
         _early_vulns = (prev.get("vulns") or []) if prev else []
+        _early_cves = (prev.get("cves") or []) if prev else []
         write_reports(base, ip, services, host, _early_footprints, _early_vulns, _early_domains, {}, [],
                       extra_dom, preliminary=True, quiet=True, phases_done=_early_phases_done, name=name,
-                      no_fuzz=args.no_fuzz)
+                      no_fuzz=args.no_fuzz, cves=_early_cves)
         chown_results(base)
         good(f"Informe HTML preliminar (solo escaneo; footprint/credenciales en curso): {base / 'report.html'}")
 
@@ -22117,7 +22415,7 @@ def run_one(ip, name, args, folder=None):
     _win = _target_is_windows(services, host)   # Windows: usuarios case-insensitive → no dupliques Fiona/fiona
     pcreds = parse_provided_creds(args, windows=_win)
     footprints, whatweb_cache = [], {}
-    footprint_ok = searchsploit_ok = creds_default_ok = False
+    footprint_ok = searchsploit_ok = creds_default_ok = cve_ok = False
     will_need_fresh_whatweb = NIKTO or NUCLEI or CMS_SCAN or CRAWL   # necesitan el whatweb_cache recién hecho de footprint_services, no el de un run viejo
     if ("footprint" in prev_phases and not will_need_fresh_whatweb
             and not args.no_footprint and not args.default_creds):
@@ -22157,6 +22455,26 @@ def run_one(ip, name, args, folder=None):
             searchsploit_ok = True
         except Exception as e:
             _phase_fail("searchsploit", e, base)
+
+    # Fase 5b-bis — CVEs conocidos vía NVD (--cve, opt-in). A diferencia de searchsploit
+    # (ON por defecto, se salta con --no-searchsploit), esto solo corre/reusa si ESTE run
+    # TAMBIÉN pide --cve explícitamente — un --resume sin --cve no debe mostrar datos de
+    # NVD que el operador no pidió en ESTA invocación, aunque el run anterior sí los tuviera.
+    cves = None
+    if args.cve:
+        if "cve" in prev_phases:
+            cves = prev.get("cves") or []
+            if cves:
+                info(f"[--resume] CVEs (NVD) reutilizados del run anterior ({len(cves)} producto(s) "
+                     "consultados) — detalle en el report.html.")
+            cve_ok = True
+        else:
+            try:
+                cves = nvd_cve_search(services, host, api_key=args.nvd_key)
+                render_cves(cves)
+                cve_ok = True
+            except Exception as e:
+                _phase_fail("CVEs (NVD)", e, base)
 
     if "creds_default" in prev_phases and not args.no_creds:
         footprints += [_norm_fp(f) for f in prev.get("footprints", []) if f.get("phase") == "creds_default"]
@@ -22320,6 +22638,8 @@ def run_one(ip, name, args, folder=None):
         phases_done.append("footprint")
     if searchsploit_ok:
         phases_done.append("searchsploit")
+    if cve_ok:
+        phases_done.append("cve")
     if creds_default_ok:
         phases_done.append("creds_default")
 
@@ -22427,7 +22747,7 @@ def run_one(ip, name, args, folder=None):
         if not args.no_html:
             write_reports(base, ip, services, host, footprints, vulns, domains, web_hits, vhosts,
                           extra_dom, preliminary=preliminary, quiet=quiet, phases_done=phases_done,
-                          name=name, no_fuzz=args.no_fuzz)
+                          name=name, no_fuzz=args.no_fuzz, cves=cves)
 
     # Primer informe HTML: en cuanto el footprint RÁPIDO (SMB/WinRM/RDP/NFS/DNS/SNMP/…
     # + fingerprint web básico) + exploits + credenciales están listos — y ANTES de
@@ -23064,6 +23384,18 @@ def _build_argparser():
                          "salida a severidad low+ (descarta el ruido 'info' de detección de tecnología). "
                          "Corre DESPUÉS del fuzzing y se siembra con los directorios que ffuf descubrió. "
                          "OFF por defecto: escaneo completo de plantillas, lento y ruidoso — opt-in.")
+    g_lentas.add_argument("--cve", action="store_true",
+                    help="Fase 5b-bis: por cada producto+versión que nmap detectó, consulta la API pública "
+                         "de NVD (services.nvd.nist.gov) por CVEs conocidos — complementa searchsploit "
+                         "(offline, solo exploits con PoC público) con CVEs sin exploit público y severidad "
+                         "CVSS oficial (no una estimación por título), y dice si la versión detectada cae "
+                         "DENTRO del rango vulnerable según los datos de CPE del propio CVE ('en rango' / "
+                         "'fuera de rango' / 'sin verificar' si NVD no acotó versión). OFF por defecto: red "
+                         "real contra un tercero y su rate-limit (5 peticiones/30s sin --nvd-key).")
+    g_lentas.add_argument("--nvd-key", metavar="APIKEY", default=None,
+                    help="Clave de API de NVD (gratis, nvd.nist.gov/developers/request-an-api-key) — con "
+                         "--cve, sube el rate-limit de 5 a 50 peticiones/30s. Sin ella --cve funciona igual, "
+                         "solo más despacio en objetivos con muchos servicios distintos.")
     g_informe.add_argument("--no-html", action="store_true", help="No generar report.html / findings.json.")
     g_informe.add_argument("-v", "--verbose", action="store_true",
                     help="Eco EN VIVO del comando crudo + su salida cruda tal cual se ejecuta, "

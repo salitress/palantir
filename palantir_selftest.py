@@ -9938,4 +9938,148 @@ def _selftest_impl():
         assert time.monotonic() - _t48_rfs_t0 < 4.0, "el timeout debe matar el proceso, no colgar la función"
         assert _t48_rfs_recs4 == []
 
+    # --- v2.33.0 / --cve: CVEs vía NVD ---
+    # _nvd_cvss: v3.1 > v3.0 > v2 (v2 trae 'baseSeverity' como hermano de 'cvssData', no dentro).
+    assert _nvd_cvss({"cvssMetricV31": [{"cvssData": {"baseSeverity": "HIGH", "baseScore": 7.5}}]}) == ("high", 7.5)
+    assert _nvd_cvss({"cvssMetricV30": [{"cvssData": {"baseSeverity": "CRITICAL", "baseScore": 9.8}}]}) == ("critical", 9.8)
+    assert _nvd_cvss({"cvssMetricV2": [{"baseSeverity": "MEDIUM", "cvssData": {"baseScore": 5.0}}]}) == ("medium", 5.0)
+    assert _nvd_cvss({}) == ("", None)
+
+    # _nvd_cpe_version_status: sin versión propia -> siempre 'sin_verificar', sea cual sea el cpeMatch.
+    _cve_cpe_exact = {"criteria": "cpe:2.3:a:openbsd:openssh:7.2p2:*:*:*:*:*:*:*"}
+    assert _nvd_cpe_version_status("", _cve_cpe_exact) == "sin_verificar"
+    # versión exacta EN el propio CPE (sin Start/End): en_rango si coincide, fuera si no.
+    assert _nvd_cpe_version_status("7.2p2", _cve_cpe_exact) == "en_rango"
+    assert _nvd_cpe_version_status("8.0", _cve_cpe_exact) == "fuera_de_rango"
+    # CPE con version:* y SIN ningún bound -> NIST solo marcó el producto, no se puede afirmar nada.
+    _cve_cpe_star = {"criteria": "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*"}
+    assert _nvd_cpe_version_status("7.2p2", _cve_cpe_star) == "sin_verificar"
+    # Los 4 tipos de bound, uno a uno (mismo criteria con version:*, el bound hace el trabajo).
+    assert _nvd_cpe_version_status("7.2", {**_cve_cpe_star, "versionEndExcluding": "7.4"}) == "en_rango"
+    assert _nvd_cpe_version_status("7.4", {**_cve_cpe_star, "versionEndExcluding": "7.4"}) == "fuera_de_rango"
+    assert _nvd_cpe_version_status("7.4", {**_cve_cpe_star, "versionEndIncluding": "7.4"}) == "en_rango"
+    assert _nvd_cpe_version_status("7.5", {**_cve_cpe_star, "versionEndIncluding": "7.4"}) == "fuera_de_rango"
+    assert _nvd_cpe_version_status("7.0", {**_cve_cpe_star, "versionStartIncluding": "7.0"}) == "en_rango"
+    assert _nvd_cpe_version_status("6.9", {**_cve_cpe_star, "versionStartIncluding": "7.0"}) == "fuera_de_rango"
+    assert _nvd_cpe_version_status("7.1", {**_cve_cpe_star, "versionStartExcluding": "7.0"}) == "en_rango"
+    assert _nvd_cpe_version_status("7.0", {**_cve_cpe_star, "versionStartExcluding": "7.0"}) == "fuera_de_rango"
+
+    # _nvd_cve_status: agregado sobre varios cpeMatch/nodes/configurations de UN CVE.
+    _cve_a = {"configurations": [{"nodes": [{"cpeMatch": [
+        {"vulnerable": True, "criteria": "cpe:2.3:a:openbsd:openssh:7.2p2:*:*:*:*:*:*:*"}]}]}]}
+    assert _nvd_cve_status("7.2p2", _cve_a) == "en_rango"
+    assert _nvd_cve_status("9.9", _cve_a) == "fuera_de_rango"
+    # un cpeMatch vulnerable=False (la plataforma donde corre, no el producto afectado) se ignora del todo.
+    _cve_b = {"configurations": [{"nodes": [{"cpeMatch": [
+        {"vulnerable": False, "criteria": "cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:*:*"},
+        {"vulnerable": True, "criteria": "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*",
+         "versionEndExcluding": "7.4"}]}]}]}
+    assert _nvd_cve_status("7.2", _cve_b) == "en_rango"
+    assert _nvd_cve_status("8.0", _cve_b) == "fuera_de_rango"
+    assert _nvd_cve_status("8.0", {}) == "sin_verificar"                 # sin 'configurations' en absoluto
+    # mezcla entre dos 'configurations' distintas: una confirma fuera, la otra no se puede verificar ->
+    # gana 'sin_verificar' (nunca se afirma 'fuera de rango' con el beneficio de la duda).
+    _cve_c = {"configurations": [
+        {"nodes": [{"cpeMatch": [{"vulnerable": True, "criteria": "cpe:2.3:a:v:p:1.0:*:*:*:*:*:*:*"}]}]},
+        {"nodes": [{"cpeMatch": [{"vulnerable": True, "criteria": "cpe:2.3:a:v:p2:*:*:*:*:*:*:*:*"}]}]}]}
+    assert _nvd_cve_status("2.0", _cve_c) == "sin_verificar"
+
+    # _nvd_parse: orden por severidad (critica antes que baja), descripción EN inglés elegida entre varios
+    # idiomas, y entradas sin 'id' descartadas; cuerpo vacío/no-JSON -> [].
+    _cve_body_ok = json.dumps({"vulnerabilities": [
+        {"cve": {"id": "CVE-2024-0001", "descriptions": [{"lang": "en", "value": "Low sev thing."}],
+                 "metrics": {"cvssMetricV31": [{"cvssData": {"baseSeverity": "LOW", "baseScore": 3.1}}]},
+                 "configurations": []}},
+        {"cve": {"id": "CVE-2024-0002",
+                 "descriptions": [{"lang": "es", "value": "no es esto"}, {"lang": "en", "value": "Critical RCE."}],
+                 "metrics": {"cvssMetricV31": [{"cvssData": {"baseSeverity": "CRITICAL", "baseScore": 9.8}}]},
+                 "configurations": [{"nodes": [{"cpeMatch": [
+                     {"vulnerable": True, "criteria": "cpe:2.3:a:v:p:1.0:*:*:*:*:*:*:*"}]}]}]}},
+    ]})
+    _cve_parsed = _nvd_parse(_cve_body_ok, "1.0")
+    assert [c["id"] for c in _cve_parsed] == ["CVE-2024-0002", "CVE-2024-0001"]   # critica antes que baja
+    assert _cve_parsed[0]["status"] == "en_rango" and _cve_parsed[0]["desc"] == "Critical RCE."
+    assert _nvd_parse("", "1.0") == []
+    assert _nvd_parse("esto no es json", "1.0") == []
+    assert _nvd_parse('{"vulnerabilities": [{"cve": {}}]}', "1.0") == []         # sin 'id' -> se descarta
+
+    # _NvdThrottle: ventana deslizante con reloj/sleep inyectados — sin red, sin esperar de verdad.
+    _cve_clock_t = [0.0]
+    _cve_sleeps = []
+
+    def _cve_clock():
+        return _cve_clock_t[0]
+
+    def _cve_sleep(s):
+        _cve_sleeps.append(s)
+        _cve_clock_t[0] += s
+    _cve_thr = _NvdThrottle(has_key=False, clock=_cve_clock, sleep=_cve_sleep)
+    for _ in range(5):                                # 5 peticiones casi instantáneas: dentro del límite sin clave
+        _cve_thr.wait()
+        _cve_clock_t[0] += 0.01
+    assert _cve_sleeps == []
+    _cve_thr.wait()                                   # la 6ª dentro de la misma ventana de 30s -> debe esperar
+    assert _cve_sleeps and _cve_sleeps[0] > 0
+    _cve_clock_t[0] = 0.0
+    _cve_sleeps.clear()
+    _cve_thr_key = _NvdThrottle(has_key=True, clock=_cve_clock, sleep=_cve_sleep)
+    for _ in range(6):                                # con --nvd-key el límite es 50: las mismas 6 no deben dormir
+        _cve_thr_key.wait()
+        _cve_clock_t[0] += 0.01
+    assert _cve_sleeps == []
+
+    # _nvd_query_one / nvd_cve_search: _http_get mockeado (sin red real). Mismo patrón de mock que el
+    # resto del selftest: globals()["_http_get"] = fake, try/finally restaura.
+    _real_http_get = _http_get
+    _cve_calls = []
+
+    def _cve_fake_http_get(url, timeout=8, method="GET", host=None, follow=True, max_bytes=65536, extra_headers=None):
+        _cve_calls.append((url, extra_headers))
+        return 200, {}, _cve_body_ok
+    globals()["_http_get"] = _cve_fake_http_get
+    try:
+        _cve_st1, _cve_hits1 = _nvd_query_one("openssh", "1.0", _NvdThrottle(clock=_cve_clock, sleep=_cve_sleep),
+                                              api_key="SECRETKEY")
+    finally:
+        globals()["_http_get"] = _real_http_get
+    assert _cve_st1 == 200 and len(_cve_hits1) == 2
+    assert _cve_calls[0][1] == {"apiKey": "SECRETKEY"}                   # la api_key viaja como cabecera
+    assert "keywordSearch=openssh" in _cve_calls[0][0]
+
+    globals()["_http_get"] = lambda *a, **k: (429, {}, "")                # rate-limited / clave inválida
+    try:
+        _cve_st2, _cve_hits2 = _nvd_query_one("x", "", _NvdThrottle(clock=_cve_clock, sleep=_cve_sleep))
+    finally:
+        globals()["_http_get"] = _real_http_get
+    assert _cve_st2 == 429 and _cve_hits2 == []
+
+    _cve_calls2 = []
+
+    def _cve_fake_http_get2(url, timeout=8, method="GET", host=None, follow=True, max_bytes=65536, extra_headers=None):
+        _cve_calls2.append(url)
+        if "OpenSSH" in url:
+            return 200, {}, _cve_body_ok
+        return 200, {}, '{"vulnerabilities": []}'
+    _cve_svcs = [
+        {"port": 22, "proto": "tcp", "name": "ssh", "product": "OpenSSH", "version": "7.2p2",
+         "extrainfo": "", "scripts": {}},
+        # 'Apache httpd': 1ª palabra 'apache' es GENERIC_VENDORS -> el término de búsqueda usa el
+        # nombre completo del producto, igual que searchsploit (_ss_terms), nunca solo 'Apache'.
+        {"port": 8080, "proto": "tcp", "name": "http", "product": "Apache httpd", "version": "2.4.49",
+         "extrainfo": "", "scripts": {}},
+    ]
+    globals()["_http_get"] = _cve_fake_http_get2
+    try:
+        _cve_out = nvd_cve_search(_cve_svcs, throttle=_NvdThrottle(clock=_cve_clock, sleep=_cve_sleep))
+    finally:
+        globals()["_http_get"] = _real_http_get
+    assert _cve_out[0]["product"] == "OpenSSH" and _cve_out[0]["term"] == "OpenSSH"
+    assert len(_cve_out[0]["cves"]) == 2
+    assert _cve_out[1]["product"] == "Apache httpd" and _cve_out[1]["term"] == "Apache httpd"
+    assert _cve_out[1]["cves"] == []
+    # nunca se manda la VERSIÓN detectada como texto de búsqueda (keywordSearch exige que TODAS las
+    # palabras aparezcan en la descripción del CVE — la mayoría describen rangos, no una versión exacta
+    # como '7.2p2' o '2.4.49'; mandarla solo quemaría peticiones contra el rate-limit sin encontrar nada).
+    assert all("7.2p2" not in u and "2.4.49" not in u for u in _cve_calls2)
+
     print("selftest OK")

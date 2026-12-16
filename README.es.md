@@ -296,6 +296,8 @@ python3 tests/test_golden.py
 | `--check-tools` | Solo lista qué falta y cómo instalarlo — no instala, no escanea. |
 | `--no-preflight` | No comprobar al arrancar las herramientas que falten. |
 | `--nikto` / `--cms-scan` / `--crawl` / `--nuclei` | Escáneres web lentos, opt-in. Corren **después** del fuzzing (Fase 5e); `--nuclei` y `--crawl` se siembran con los directorios que ffuf descubrió. |
+| `--cve` | Fase 5b-bis: por cada producto+versión que nmap detectó, consulta la API pública de NVD por CVEs conocidos — complementa `searchsploit` (offline, solo exploits con PoC público) con CVEs sin exploit público y **severidad CVSS oficial** (no una estimación por título), y dice si la versión detectada cae **dentro** del rango vulnerable según los datos de CPE del propio CVE (`en rango` / `fuera de rango` / `sin verificar` si NVD no acotó versión). OFF por defecto: red real contra un tercero y su rate-limit (5 peticiones/30s sin `--nvd-key`). |
+| `--nvd-key APIKEY` | Clave de API de NVD gratuita (nvd.nist.gov/developers/request-an-api-key) — con `--cve`, sube el rate-limit de 5 a 50 peticiones/30s. Sin ella `--cve` funciona igual, solo más despacio en un objetivo con muchos servicios distintos. |
 | `--no-scripts` / `--no-banner` / `--no-footprint` / `--no-searchsploit` / `--no-fuzz` / `--no-html` | Salta esa fase. |
 | `-o DIR` / `--outdir DIR` | Carpeta base de resultados (def. `~/htb`). |
 | `--selftest` | Ejecuta las pruebas internas y sale. |

@@ -6,6 +6,31 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.33.0] - 2026-12-16
+
+### Added
+- **`--cve`: CVEs conocidos vía NVD (Fase 5b-bis, opt-in).** Complementa `searchsploit`
+  (Fase 5b, offline, solo exploits con PoC público y una severidad ESTIMADA por título):
+  por cada producto+versión que nmap detectó, consulta la API 2.0 pública de NVD
+  (`services.nvd.nist.gov`) y trae **severidad CVSS oficial** (v3.1/v3.0/v2) y CVEs sin
+  exploit público. Usa los datos de CPE de cada CVE para decir si la versión detectada
+  cae `en rango` / `fuera de rango` / `sin verificar` (NVD no acotó versión) respecto al
+  rango vulnerable documentado, en vez de solo "el nombre del producto coincide". Los
+  `fuera de rango` se cuentan pero no se listan uno a uno (ruido ya descartado). Nueva
+  sección propia en consola, `report.html` y `report.md` (independiente de la tabla de
+  exploits de searchsploit). `--nvd-key APIKEY` (clave gratuita de NVD) sube el
+  rate-limit de 5 a 50 peticiones/30s — sin ella `--cve` funciona igual, solo más
+  despacio en un objetivo con muchos servicios distintos. OFF por defecto: hace
+  peticiones de red reales contra un tercero. Respeta `--resume` (un `--resume` sin
+  `--cve` no reutiliza ni muestra datos de NVD de un run anterior que sí los pidió).
+
+### Internal
+- Nuevos helpers puros testeados sin red: `_nvd_cvss` (CVSS v3.1>v3.0>v2), `_nvd_cpe_version_status`
+  / `_nvd_cve_status` (rango de versión vía CPE, reusando `_ver_tuple`/`_ver_lt`/`_ver_le`
+  ya existentes) y `_nvd_parse`. Rate-limit con `_NvdThrottle` (ventana deslizante,
+  reloj/sleep inyectables — mismo patrón que `_FuzzLive`). `nvd_cve_search` reutiliza el
+  agrupado producto+versión y `_ss_terms` de `vuln_search`.
+
 ## [2.32.0] - 2026-12-16
 
 Repaso general pedido por el operador ("dale un buen repaso a palantir de cosas que mejorar"),

@@ -170,6 +170,15 @@ More copy-paste examples in [Usage](#usage).
     services get sorted by that severity, a service's overall finding
     inherits the worst one, and version-based matching is noisy → **verify
     every `EDB-ID` by hand** with `searchsploit -x EDB-ID`.
+5b-bis. **Known CVEs via NVD (`--cve`, opt-in)** — same product+version set as
+    5b, but queries the public NVD API instead of the local exploit-db copy:
+    CVEs with **no public exploit** too, and **official CVSS severity**
+    instead of an estimate. NVD's own CPE applicability data says whether the
+    detected version falls **inside** the CVE's vulnerable range (`en rango`)
+    or outside it (`fuera de rango`, dropped from the listing — confirmed not
+    applicable); without a pinned version in that data it's `sin verificar`.
+    OFF by default: real network traffic to a third party, rate-limited (5
+    requests/30s, 50 with `--nvd-key`).
 5c. **Verified default credentials** — for every service, tries **only**
     known factory/installation credentials and **confirms access** with a
     minimal read operation to **rule out false positives**: it never stops
@@ -694,6 +703,8 @@ python3 tests/test_golden.py
 | `--cms-scan` | If `whatweb` detected WordPress/Joomla, runs `wpscan`/`joomscan` (plugins/themes/users/vulns). OFF by default: just as slow/noisy as `--nikto`. |
 | `--crawl` | Real crawling with `katana`: real links/JS/forms (not guessed). Capped (`-d 2`, max 60 pages). Runs after fuzzing, seeded with the directories ffuf discovered. OFF by default. |
 | `--nuclei` | Runs `nuclei` (ProjectDiscovery) against every web service: CVE/exposure/misconfig templates, filtered to `low+` severity (runs after fuzzing, seeded with the directories ffuf discovered). OFF by default: a full template scan is slow/noisy — opt-in. **Templates:** auto-downloaded the first time (needs internet; or `nuclei -update-templates` by hand); once on disk, palantir adds `-duc` to skip the update check on every run (no network needed). If it runs with no templates, it warns with the fix. No API key needed. |
+| `--cve` | Phase 5b-bis: for every product+version nmap detected, queries the public NVD API for known CVEs — complements `searchsploit` (offline, exploits with a public PoC only) with CVEs that have no public exploit and **official CVSS severity** (not a title-based estimate), and says whether the detected version falls **inside** the CVE's vulnerable range per its own CPE data (`en rango` / `fuera de rango` / `sin verificar` if NVD never pinned a version). OFF by default: real network traffic to a third party and its rate limit (5 requests/30s without `--nvd-key`). |
+| `--nvd-key APIKEY` | Free NVD API key (nvd.nist.gov/developers/request-an-api-key) — with `--cve`, raises the rate limit from 5 to 50 requests/30s. Without it `--cve` still works, just slower on a target with many distinct services. |
 | `--no-scripts` / `--no-banner` / `--no-footprint` / `--no-searchsploit` / `--no-fuzz` / `--no-html` | Skip that phase. |
 | `-o DIR` / `--outdir DIR` | Base output folder (default `~/htb`). |
 | `--selftest` | Runs the internal test suite (parsers + HTML/Markdown generator, no network) and exits. |
