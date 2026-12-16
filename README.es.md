@@ -11,13 +11,24 @@ Scanner de reconocimiento guiado por Nmap para labs (HTB / CPTS). ve puertos, se
 
 ## Índice
 
-[Vista previa](#vista-previa) · [Resumen rápido](#resumen-rápido) · [Qué hace (por fases)](#qué-hace-por-fases) · [Requisitos](#requisitos) · [Uso](#uso) · [Flags](#flags) · [Notas](#notas)
+[Vista previa](#vista-previa) · [Por qué](#por-qué) · [Resumen rápido](#resumen-rápido) · [Qué hace (por fases)](#qué-hace-por-fases) · [Requisitos](#requisitos) · [Uso](#uso) · [Flags](#flags) · [Pivoteo / túneles](#pivoteo--túneles) · [Notas](#notas) · [Uso seguro en examen](#uso-seguro-en-examen)
 
 ## Vista previa
 
 ![Ejemplo del informe HTML: tarjetas de resumen, Quick wins, hallazgos por severidad e índice de navegación](img/report-example.png)
 
 *Ejemplo ilustrativo (datos ficticios, generado para este README) — así se ve `report.html` tras un escaneo real: tarjetas de resumen arriba, **★ Quick wins** con botón de copiar en cada comando, hallazgos ordenados por severidad, e índice **"Ir a:"** para saltar a cada protocolo.*
+
+## Por qué
+
+La mayoría de flujos de recon para labs tipo OSCP/CPTS acaban siendo un
+montón de comandos sueltos de `nmap`/`nxc`/`ffuf`, copiados de una chuleta y
+retecleados para cada máquina. `palantir` automatiza la parte *segura y de
+solo lectura* de ese flujo — descubrimiento, fingerprinting, credenciales
+por defecto, exploits conocidos, fuzzing web — y se para justo donde empieza
+la explotación, dejando cada "siguiente paso" como un comando explícito listo
+para copiar en vez de lanzarlo por ti. Ver [Uso seguro en
+examen](#uso-seguro-en-examen) para por qué esa línea está donde está.
 
 ## Resumen rápido
 
@@ -167,7 +178,7 @@ Además: tabla ANSI ordenada, bloque de **★ hallazgos destacados**, resumen de
 
 ## Uso
 
-Ejecuta el fichero directamente, o instálalo como comando `palantir` (el repo trae `pyproject.toml` → console script `palantir`, Python ≥3.8):
+Ejecuta el fichero directamente, o instálalo como comando `palantir` (el repo trae `pyproject.toml` → console script `palantir`, Python ≥3.10):
 
 ```bash
 # instalar como comando `palantir` en el PATH
@@ -254,6 +265,7 @@ python3 tests/test_golden.py
 | `--profile quick\|medium\|big` | Set de wordlists (def. `big`, usa varias; `medium` es una sola lista, más rápida). |
 | `-w L [L …]` | Wordlists explícitas (gana al `--profile`). |
 | `--no-big-wordlist` | No añadas `dirb/big.txt` a la(s) wordlist(s) elegida(s). |
+| `--fuzz-budget MIN` | Presupuesto TOTAL de ffuf por puerto web, en minutos (mín. 1). Por defecto 3 listas al tope de su `-maxtime`: 30 min normal · 60 min con `--tunnel` · 90 min con `--stealth`. Las wordlists por defecto van de PEQUEÑA a grande; cuando el presupuesto se agota las que quedan se omiten y el informe lo avisa (cobertura **PARCIAL**). Una lista cortada por `-maxtime` se marca como parcial: `--resume` ya no la da por completa. |
 | `--ext .php,.txt` | Fuerza extensiones (si no, se deducen del servidor). |
 | `--vhost DOMINIO` | Fuerza vhost fuzzing **y** AXFR DNS/WHOIS/crt.sh. |
 | `--vhost-names LISTA` | Vhosts YA CONOCIDOS, separados por coma. |
@@ -289,6 +301,123 @@ python3 tests/test_golden.py
 | `--selftest` | Ejecuta las pruebas internas y sale. |
 | `--diff ANTERIOR NUEVO` | Compara dos escaneos y muestra QUÉ CAMBIÓ — puertos/servicios que aparecieron, se cerraron o cambiaron de versión; hallazgos nuevos, resueltos o con severidad distinta; y el delta de exposición — y sale, sin escanear nada. Cada argumento es una ruta a un `findings.json` o a la carpeta `<outdir>/<objetivo>/` de un run. Para re-tests y campañas: ver qué apareció o se cerró desde el run anterior. |
 
+## Pivoteo / túneles
+
+**Modo sigilo** (`--stealth`, para labs centrados en evasión) — nmap se
+vuelve más cauto (`-T2 -f` en vez de `-T4 --min-rate`): el ping-sweep (fase
+0) corre `-T2 -f --data-length 24`, la enumeración (fase 2) usa `-T2` y `-f`
+**solo si eres root** (con `-sT` y sin root, `-f` haría abortar a nmap), y
+el UDP (fase 3) va a `-T2`. ffuf baja a 5 hilos, añade un delay de 0.5-1.5s
+entre peticiones y cambia su User-Agent por defecto (firma reconocible en
+logs/WAFs) por uno de navegador normal. Todo deliberadamente mucho más
+lento. `--proxy http://host:puerto` enruta ffuf por un proxy (Burp,
+SOCKS…), con o sin `--stealth`.
+
+**Modo pivoting/túnel** (`--tunnel`, alias `--pivoting`/`--pivot`) — para
+escanear a través de un pivot (ligolo-ng, chisel, SOCKS, Meterpreter,
+WSL2+VPN…). A través de un túnel la pila TCP corre en userland y se satura
+fácil: el `-T4 --min-rate 5000` por defecto **inunda el relay**, y nmap
+marca como `filtered` puertos que en realidad están **abiertos** pero cuya
+respuesta se perdió en el túnel (caso real: un `nmap -sT` directo encontró
+3389 **y** 5985/WinRM, pero palantir solo vio 3389 — 5985 se perdió).
+`--tunnel` fuerza connect scan (`-sT`) y cambia el timing: **quita
+`--min-rate`** (sin ese suelo fijo, el propio control de congestión de nmap
+se frena solo en cuanto detecta pérdida — justo lo que el `--min-rate` fijo
+impedía) y usa **`--max-retries 10`** (el valor por defecto de nmap, el que
+de verdad recupera esas sondas — el `nmap -sT` plano que SÍ encontró 5985 lo
+usaba; bajarlo a 3, como hacía la primera versión del flag, era justo el
+movimiento equivocado). **Mantiene el barrido `-p-` completo**: confirmado
+en vivo que `nmap -sT -p-` sobre ligolo-ng encuentra 3389 **y** 5985,
+incluyendo los puertos RPC dinámicos altos (49xxx) de un DC que un escaneo
+top-1000 se perdería. Si solo quieres los puertos habituales más rápido,
+añade **`--top`** (top-1000, incluye 5985). Mucho más rápido que
+`--stealth`. El UDP por túnel suele ser poco fiable (muchos relays ni
+siquiera lo dejan pasar). Mételo en `~/.palantirrc` si siempre pivoteas.
+**No lo combines con `--jobs >1`**: el túnel es un cuello de botella
+compartido, y escanear varios objetivos a la vez por él lo satura (el
+control de congestión de nmap es por proceso, no coordina entre hilos) →
+vuelves a perder puertos, justo lo que `--tunnel` existe para evitar. A
+través de un pivot usa `--jobs 1` (en serie); palantir avisa si combinas
+ambos.
+
+**`--tunnel` SOLO ajusta el escaneo, NO enruta nada.** Cómo llega tu
+tráfico de verdad al objetivo depende del **tipo** de túnel, y eso cambia
+qué funciona y qué no:
+
+- **Basado en rutas** (ligolo-ng, sshuttle, WSL2+VPN): el pivot mete la red
+  del objetivo en tu **tabla de rutas** (ligolo-ng crea una interfaz **TUN
+  L3**; sshuttle hace **NAT transparente** vía iptables). Corres `palantir
+  ... --tunnel` **normal** y el sistema operativo enruta TODO por el pivot:
+  nmap, el banner grabbing, `nxc`, `ffuf`, todo. No hace falta
+  `proxychains`.
+- **Basado en SOCKS** (chisel `socks`, `ssh -D`, Meterpreter `socks`): el
+  pivot solo abre un **puerto SOCKS local** (p.ej. `127.0.0.1:1080`). Para
+  que palantir lo use hay que **envolverlo entero**: `proxychains palantir
+  ... --tunnel`. `proxychains` intercepta el `connect()` de libc (su
+  `LD_PRELOAD` lo heredan todos los procesos hijos: nmap, Python, nxc…),
+  **pero solo TCP vía `connect()`** — los escaneos de socket crudo de nmap
+  (SYN, UDP, ICMP) **lo esquivan** y fallan o quedan filtrados, por eso
+  `--tunnel` fuerza `-sT`. Si NO lo envuelves con `proxychains`, solo `ffuf`
+  (con `--proxy socks5://127.0.0.1:1080`) pasaría por el pivot; todo lo
+  demás saldría por tu interfaz directa y nunca llegaría al objetivo.
+
+Qué sobrevive según el tipo de túnel:
+
+| | ligolo-ng (TUN L3) | sshuttle (NAT) | chisel/ssh -D/proxychains (SOCKS) |
+|---|---|---|---|
+| **Cómo corres palantir** | normal (hay ruta) | normal (hay ruta) | `proxychains palantir ...` |
+| **Connect scan `-sT`** | ✅ (el único con sentido) | ✅ | ✅ |
+| **SYN `-sS` / sigilo** | ❌ (el agente corre sin privilegios → acaba siendo un `connect()` igual, sin sigilo) | ❌ | ❌ |
+| **Ping sweep `-sn` (fase 0)** | ⚠️ puede correr pero da **falsos positivos** (bug conocido de ACK inválido) | ❌ sin ICMP | ❌ ICMP no cruza SOCKS |
+| **UDP (`--udp`)** | ⚠️ a veces (el agente relaya el datagrama) | ❌ solo DNS | ❌ SOCKS casi nunca hace UDP-ASSOCIATE |
+| **`--source-port`** | ✅ (sale un paquete real desde tu host) | ❌ NAT reescribe el origen | ❌ lo decide el proxy, no nmap |
+
+Por eso `--tunnel` **desactiva la fase 0 por su cuenta** (en un CIDR, un
+`-sn` que diga "todos muertos" abortaría el run entero antes de escanear
+nada de verdad) y **avisa** si combinas `--source-port` (no sobrevive un
+salto SOCKS). Un `ssh -L` (reenvía **un** puerto) no es una vía de escaneo
+general: apunta palantir a ese puerto con `--port` en su lugar.
+
+**Cuánto tarda.** Por túnel, `-sT -p- --max-retries 10` sin `--min-rate` es
+**deliberadamente lento** (no inundar el relay = no perder puertos). Medido
+en vivo: **~6-7 min la fase 1** (`-p-`, 65535 puertos) contra UN host por
+ligolo-ng; por SOCKS/proxychains es aún más lento (cada `connect()` paga el
+RTT del pivot). El resto de fases corren sobre los pocos puertos ya
+encontrados, así que son rápidas. Si no necesitas los 65535: **`--top`**
+(top-1000, ~1 min, incluye 5985) o **`--port N`** si ya sabes cuál.
+`--tunnel` también baja el banner grabbing a 4 hilos (de 16) para no
+inundar el relay.
+
+**Puerto de origen** (`--source-port PUERTO`) — para firewalls que confían
+en un puerto concreto (el clásico es 53/DNS). Se aplica tanto a los
+escaneos de nmap **como** al banner grabbing manual: el truco no solo
+necesita que el escaneo use ese puerto, la conexión real que coge el banner
+tiene que salir también desde él, igual que `nc -p 53`/`ncat
+--source-port 53`. Puertos <1024 necesitan root.
+
+**Varios objetivos en paralelo** (`--jobs N`) — por defecto los objetivos
+se escanean de uno en uno; con `--jobs N` corren hasta N a la vez (útil
+para un `/24` o una lista grande). Cada objetivo corre en su propio hilo,
+con su propio `report.html`/`commands.log`, y sus líneas de salida llevan
+el tag `[ip]`; con `--jobs>1` no hay prompts interactivos (la sugerencia de
+`/etc/hosts` se deja para que la añadas tú a mano). La salida en vivo de
+nmap/ffuf de varios objetivos se entrelaza — para una revisión tranquila de
+cada uno, usa su informe. Con más de un objetivo en el run (ya sea por
+`--jobs N` o un fichero `--targets` con varias líneas), se escribe además
+un **`<outdir>/index.html`** extra: una tabla con enlace al `report.html`
+de cada objetivo, sus puertos/hallazgos por severidad, y si alguno falló
+(con su `error.log` a mano) — así no tienes que abrir carpeta por carpeta
+para varias máquinas. Cada fila muestra la IP y, entre paréntesis, el
+**hostname** si se dio vía `--targets`/CLI o si el propio escaneo lo
+descubrió (SMB/LDAP/DNS/certificado) — no hace falta haberlo pasado a mano.
+
+Además: una tabla ANSI ordenada, un bloque de **★ hallazgos destacados**,
+un resumen de footprinting por protocolo con ✓/· por comando, una línea
+sugerida para `/etc/hosts`, y todo guardado bajo `~/htb/<ip>/` (`nmap/` con
+`-oA`, `web/` con el JSON de ffuf, `report.html`, `report.md`,
+`findings.json`, `commands.log` y, si un objetivo falla, `error.log` con el
+traceback).
+
 ## Notas
 
 - Cada objetivo se resuelve/valida antes de pasarlo a nmap (evita traversal / inyección de opciones). La lista se **deduplica por `(ip, nombre)`**, no por ip a secas. **Multi-objetivo**: por defecto **en serie**; con **`--jobs N`**, hasta N **en paralelo**. Los resultados van a `<outdir>/<ip>/`; si varios objetivos comparten IP, se namespacean a `<outdir>/<ip>_<hostname>/`.
@@ -302,7 +431,64 @@ python3 tests/test_golden.py
 - Si se ejecuta con `sudo`, la propiedad de `~/htb/<ip>/` se devuelve al usuario real.
 - **Cabecera `Host:` correcta detrás de WAF/CDN con SNI**: todo el pipeline web usa el hostname real, no la IP desnuda.
 - Si sospechas que el vhost fuzzing oculta algún hit (bug conocido de `-ac` en ffuf, issue #387), reejecuta a mano con `-fs <tamaño>`.
-- **Uso en OSCP**: por defecto palantir es pura enumeración — nada se auto-explota, así que no choca con la política de OffSec de "nada de explotación automatizada". El único flag a vigilar es **`--nuclei`** (opt-in): algunas plantillas de la comunidad llegan a ejecutar el PoC completo. El volcado automático de SAM/LSA tras un `(Pwn3d!)`, `certipy find` y el chequeo de `noPac`/DCSync-rights no son "explotación automatizada": leen lo que una credencial que **tú ya aportaste** ya puede ver, o solo confirman la vulnerabilidad sin llegar a usarla. Lo que SÍ es una escalada activa (pedir/fabricar un certificado, impersonar con `noPac.py`, el volcado completo de NTDS) queda siempre como sugerencia manual, nunca se lanza solo — ver [CHANGELOG.md](CHANGELOG.md).
+- **Uso en OSCP**: por defecto palantir es pura enumeración — nada se auto-explota, así que no choca con la política de OffSec de "nada de explotación automatizada". El único flag a vigilar es **`--nuclei`** (opt-in): algunas plantillas de la comunidad llegan a ejecutar el PoC completo. El volcado automático de SAM/LSA tras un `(Pwn3d!)`, `certipy find` y el chequeo de `noPac`/DCSync-rights no son "explotación automatizada": leen lo que una credencial que **tú ya aportaste** ya puede ver, o solo confirman la vulnerabilidad sin llegar a usarla. Lo que SÍ es una escalada activa (pedir/fabricar un certificado, impersonar con `noPac.py`, el volcado completo de NTDS) queda siempre como sugerencia manual, nunca se lanza solo — ver [CHANGELOG.md](CHANGELOG.md) y la sección siguiente.
+
+## Uso seguro en examen
+
+Por defecto `palantir` es pura enumeración — nmap/ffuf/footprinting/credenciales
+por defecto — **nada se auto-explota**, así que no choca con políticas de examen
+que prohíben la explotación automatizada (la que descarta
+Nessus/OpenVAS/`autopwn` de Metasploit/sqlmap, ninguno de los cuales usa o
+envuelve esta herramienta). El único flag a revisar dos veces antes de un
+examen es **`--nuclei`** (opt-in, apagado por defecto): algunas plantillas
+de la comunidad no solo detectan, llegan a ejecutar el PoC completo —
+revisa qué plantillas correrían antes de usarlo en examen, o sáltatelo del
+todo.
+
+El volcado automático de SAM/LSA tras un `(Pwn3d!)` confirmado (fase 5d)
+tampoco es "explotación automatizada": no explota ninguna vulnerabilidad,
+solo usa una credencial de admin **que tú ya aportaste** para leer secretos
+que esa misma cuenta ya puede ver — la misma técnica que lanzar
+`secretsdump.py`/crackmapexec a mano, material estándar de movimiento
+lateral. **`certipy find`** (fase 5d, AD CS) es igual de pasivo: solo
+enumera por LDAP con una credencial ya validada, no escribe nada. **noPac**
+(fase 5d, SMB) tampoco explota nada: solo compara el tamaño de dos TGTs
+para CONFIRMAR si el DC es vulnerable (CVE-2021-42278/42287), sin
+impersonar a nadie nunca — explotarlo de verdad (`noPac.py --impersonate`)
+se queda como sugerencia manual. **Derechos DCSync**
+(`secretsdump.py -just-dc-user krbtgt`, fase 5d) es un caso límite
+deliberado: a diferencia de `certipy find`/noPac, SÍ extrae un secreto real
+(el hash de krbtgt) — pero solo ESE, nunca un volcado completo de NTDS, que
+es exactamente la línea que palantir ya traza en otros sitios (el volcado
+SAM/LSA tras un Pwn3d!, LAPS): usar una credencial **que tú ya aportaste**
+para leer UN secreto que esa misma cuenta ya puede ver, no para vaciar todo
+el dominio. Lo que SÍ es una escalada activa — pedir (`certipy req`) o
+fabricar (`certipy shadow`) un certificado tras encontrar una plantilla
+ESC1-8, impersonar de verdad con `noPac.py`, o un volcado completo de NTDS
+(`secretsdump.py -just-dc`) tras un DCSync confirmado — palantir **nunca**
+lo lanza solo: siempre queda como sugerencia manual con el comando listo,
+para que decidas tú cuándo dar ese paso (mismo criterio que el volcado de
+NTDS, ver [CHANGELOG.md](CHANGELOG.md)). **Escribir `/etc/krb5.conf`** (el
+fallback automático a Kerberos tras `STATUS_NOT_SUPPORTED`, fase 5d) y
+**sincronizar el reloj** con `ntpdate` (Kerberos, fase 5) son el único par
+de excepciones a "nada corre sin que tú lo decidas": ambos tocan la
+configuración local de **tu propia máquina atacante**, no el objetivo,
+solo corren sin preguntar cuando `sudo` ya está en caché (nunca piden
+contraseña), y existen solo para dejar que una credencial **que tú ya
+aportaste** autentique como está configurada de verdad (Kerberos en vez de
+NTLM) — no es distinto en naturaleza de que palantir elija qué flag
+pasarle a `nxc`. El contenido existente de `/etc/krb5.conf` siempre se
+respalda primero, nunca se descarta en silencio. Lo que sigue sin
+automatizarse nunca es lo que TÚ haces una vez Kerberos autentica: el resto
+del footprinting de la fase 5d para esa credencial cambia solo a `-k`, pero
+pedir un certificado, fabricar un ticket o volcar NTDS se queda manual
+exactamente como arriba. Los **💡 consejos** del cuadro Quick Wins (qué
+enfoque seguir para una categoría de hallazgo — AXFR, Zerologon, shares
+escribibles…) son igual de pasivos que todo lo anterior: texto plano que
+explica el razonamiento, nunca un comando nuevo ni una sugerencia que
+palantir no estuviera ya haciendo a mano — pensado específicamente para que
+palantir siga siendo usable en el examen OSCP sin que nada cruce a
+"explotación automatizada".
 
 ## Contribuir
 

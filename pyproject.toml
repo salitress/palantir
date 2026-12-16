@@ -1,7 +1,9 @@
 # Empaquetado de palantir.
 #
-# palantir es un único módulo (palantir.py), así que el proyecto usa el layout
-# "single-module" de setuptools (py-modules). Esto permite:
+# palantir es un único módulo (palantir.py) + palantir_selftest.py (desde v2.32.0: el cuerpo
+# de --selftest, ~9.9k líneas, vive en su propio fichero para aligerar palantir.py — ver el
+# docstring de palantir_selftest.py). El proyecto usa el layout "multi-module" de setuptools
+# (py-modules con los dos). Esto permite:
 #     pip install .                      # desde un clon
 #     pipx install git+https://github.com/salitress/palantir
 # y deja un ejecutable `palantir` en el PATH (console_scripts → palantir:_cli),
@@ -22,7 +24,7 @@ name = "palantir"
 dynamic = ["version"]
 description = "Reconocimiento guiado por Nmap: descubrir → enumerar → footprinting por protocolo → fuzz web/vhost → informe HTML. Solo-lectura, para labs HTB/CPTS autorizados."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Adrián Salas Pérez" }]
@@ -37,6 +39,10 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Security",
 ]
 # El núcleo es solo stdlib; las herramientas externas (nmap, ffuf, nxc…) son
@@ -53,7 +59,7 @@ Issues = "https://github.com/salitress/palantir/issues"
 palantir = "palantir:_cli"
 
 [tool.setuptools]
-py-modules = ["palantir"]
+py-modules = ["palantir", "palantir_selftest"]
 
 [tool.setuptools.dynamic]
 version = { attr = "palantir.__version__" }
@@ -66,7 +72,7 @@ version = { attr = "palantir.__version__" }
 # que E501 y E701/E702/E741 quedan fuera. La idea no es reformatear 22k líneas
 # ya verificadas a mano, sino cazar regresiones en PRs futuros.
 [tool.ruff]
-target-version = "py38"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "B", "W", "I"]
@@ -76,12 +82,29 @@ ignore = [
     "E741",  # nombres de 1 letra (l/I/O) en comprehensions teras — intencional
 ]
 
+# palantir_selftest.py (v2.32.0) no es un módulo autocontenido: palantir.py lo carga con
+# exec(src, vars(palantir)) (ver su docstring), así que usa cientos de nombres (funciones,
+# constantes, clases) que solo existen en el namespace de palantir EN TIEMPO DE EJECUCIÓN —
+# estáticamente, ruff los ve todos como "undefined name" (F821). Es la señal esperada de este
+# patrón, no un bug: se silencia solo en este fichero.
+[tool.ruff.lint.per-file-ignores]
+"palantir_selftest.py" = ["F821"]
+
 # ───────────────────────── Type-check (mypy) ─────────────────────────
 # El código no está anotado; mypy NO exige type hints — actúa como segunda red
 # que caza errores reales inferibles (variables mal reusadas, retornos imposibles).
 [tool.mypy]
 # Sin python_version fijo: mypy reciente exige target >=3.10 y la CI corre en una
-# versión moderna; el código sigue siendo compatible con 3.8 (lo garantiza ruff
-# con target-version=py38). mypy no exige anotaciones; solo caza errores reales.
+# versión moderna; el mínimo soportado es Python 3.10 (ruff target-version=py310; 3.8/3.9
+# están EOL desde v2.32.0). mypy no exige anotaciones; solo caza errores reales.
 ignore_missing_imports = true
 warn_unused_ignores = true
+
+# palantir_selftest.py (v2.32.0): mismo motivo que el per-file-ignore de ruff arriba — no es un
+# módulo autoconteniendo (se exec'a dentro del namespace de palantir.py), así que mypy vería
+# cientos de nombres "no definidos" que en tiempo de ejecución sí existen. Analizarlo de forma
+# aislada no aporta nada real; palantir.py (que sí está anotable de forma normal) sigue
+# comprobándose arriba sin excepciones.
+[[tool.mypy.overrides]]
+module = "palantir_selftest"
+ignore_errors = true

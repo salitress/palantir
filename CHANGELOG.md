@@ -6,6 +6,76 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.32.0] - 2026-12-16
+
+Repaso general pedido por el operador ("dale un buen repaso a palantir de cosas que mejorar"),
+no motivado por un fallo concreto en campo. Se auditó el fichero completo (tamaño de funciones,
+`except`/`pass` silenciosos, cobertura de `--selftest`, CI, empaquetado, paridad README) y se
+implementaron todos los puntos salvo uno, que se deja documentado como limitación deliberada.
+
+### Security
+- **Descargas de herramientas externas ahora verifican SHA-256.** `--install-missing` descargaba
+  binarios/scripts de GitHub (kerbrute, brutespray, Linux Exploit Suggester, el script de crt.sh)
+  solo por HTTPS, sin comprobar integridad: un release comprometido o un MITM en la cadena de CDN
+  pasaba sin aviso. Ahora cada descarga se compara contra un hash SHA-256 fijado en el código; si
+  no coincide, se descarta el fichero y se avisa — nunca se ejecuta algo que no coincide.
+- **Carpeta de resultados creada en 0700.** `~/htb/<ip>/` (credenciales en claro, hashes NTLM,
+  volcados SAM/LSA) se creaba con el umask del proceso — bajo `sudo` eso podía dejarla legible
+  por otros usuarios locales. Ahora se fuerza `0700` tras crearla (y tras devolver la propiedad
+  al usuario real).
+
+### Changed
+- **`--resume` ya no da por completa una lista de ffuf cortada a medias.** Cada lista de ffuf que
+  termina (por agotar el diccionario, no por `-maxtime`/Ctrl-C/presupuesto) deja un marcador
+  `.done` junto a su JSON; `--resume` solo salta una lista si encuentra ese marcador — una
+  cortada se relanza. Un JSON de una versión anterior a 2.32.0, sin marcador, se relanza una vez
+  (y a partir de ahí ya queda marcado).
+- **Las wordlists por defecto van de pequeña a grande** (antes el orden era el de llegada de
+  `--profile`/`-w`), y hay un **presupuesto global de ffuf por puerto** (`--fuzz-budget MIN`,
+  nuevo flag): 30 min por defecto, 60 con `--tunnel`, 90 con `--stealth`. Al agotarse, las listas
+  que quedan se saltan y el informe lo marca como cobertura **PARCIAL** — antes una lista grande
+  al final del presupuesto de tiempo total se comía el margen de las demás sin avisar.
+- **CI (`selftest.yml`):** el job de lint corre `ruff check` y `mypy` también sobre `tests/`
+  (antes solo cubría `palantir.py`); la matriz de test pasó a Python 3.10–3.13 (3.8/3.9 están
+  EOL); `requires-python` subió a `>=3.10` en `pyproject.toml`.
+- **`--selftest` sin esperas de reloj real.** Los ~33 `time.sleep` y las esperas de subproceso
+  usados para probar temporizadores/timeouts (`_FuzzLive` con throttle, el kill de
+  `_run_ffuf_stream`...) usan ahora un reloj inyectable en vez de dormir de verdad — misma
+  cobertura, un `--selftest` bastante más rápido de pared (la CPU ya era baja).
+
+### Internal
+- **`selftest()` se movió a `palantir_selftest.py`** (archivo nuevo, hermano de `palantir.py`).
+  Eran ~9.3k líneas — el 29% del fichero instalado — para una función que solo corre con
+  `--selftest`. Se carga de forma perezosa: `python3 palantir.py` sin `--selftest` nunca lee ni
+  compila ese fichero (verificado con `strace`). Se exec'a con el mismo `__globals__` de
+  `palantir.py` (no es un `import` normal) para que los `globals()["x"] = fake` que mockean
+  funciones durante los tests sigan parcheando el namespace real. `pyproject.toml` lo añade a
+  `py-modules` para que `pip`/`pipx` lo instalen como módulo hermano; verificado con un build +
+  instalación en venv limpio.
+- **`main()` troceado parcialmente.** El bloque de 78 `add_argument(...)` (código puramente
+  declarativo, sin ninguna rama) se extrajo a `_build_argparser()`; verificado byte a byte que el
+  `--help` no cambia. El resto de funciones grandes (`_creds_enum`, `run_one`, `_dump_sam_lsa`,
+  `provided_creds_check`, `fp_smb`, `fp_web_slow`, `build_html`) se revisaron pero **no** se
+  trocearon esta vez: encadenan 15-20 variables locales compartidas entre ramas (y `run_one`
+  además tiene un closure anidado que captura decenas de ellas por referencia) — un split mecánico
+  ahí no es un cut-paste, necesitaría rediseñar el flujo de datos (p. ej. un objeto de contexto), y
+  el riesgo de regresión silenciosa es real incluso con el selftest/golden como red. Queda para
+  otra sesión, con tests dedicados de esa refactor concreta.
+- **`except ...: pass` reemplazados por `_dbg(...)`** en los bloques donde el fallo silencioso
+  podía ocultar un bug real (no los que son recuperación esperada de una herramienta opcional
+  ausente) — visibles con `--verbose`, sin cambiar el comportamiento por defecto.
+- **Tests nuevos para 12 funciones sin cobertura directa**: `fp_ftp`, `fp_smtp`,
+  `fp_subdomains`, `_dns_axfr_against`, `_kerbrute_run_pass`, `cc_oracle`, `_acl_chain_cmds`,
+  `fp_finger`, `fp_snmp`, `_db_enum_mssql`, `_run_diff`, `_run_ffuf_stream`.
+- Dos caracteres de ancho cero (U+200B) invisibles en un comentario quedaron eliminados.
+
+### Docs
+- **README.es.md llevaba sin las secciones "Why"/"Pivoting / tunneling"/"Safe for exam use"**
+  desde que se añadieron en inglés — nunca se tradujeron, ni el propio Índice de README.es.md las
+  enlazaba. Añadidas como "Por qué" / "Pivoteo / túneles" / "Uso seguro en examen".
+- **`--fuzz-budget` no estaba documentado en ninguna de las dos tablas de Flags** (existía en
+  `--help` desde antes de esta versión). Añadido a ambos README.
+
 ## [2.31.0] - 2026-12-15
 
 Reportado en vivo contra HTB Shocker (`--crawl --nuclei --nikto --cms-scan`, Ctrl-C durante ffuf):

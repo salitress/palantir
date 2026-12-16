@@ -574,7 +574,7 @@ More copy-paste examples in [Usage](#usage).
 
 ## Usage
 
-Run the single file directly, or install it as a `palantir` command (the repo ships a `pyproject.toml` → console script `palantir`, Python ≥3.8):
+Run the single file directly, or install it as a `palantir` command (the repo ships a `pyproject.toml` → console script `palantir`, Python ≥3.10):
 
 ```bash
 # install as a `palantir` command on PATH
@@ -660,6 +660,7 @@ python3 tests/test_golden.py
 | `--profile quick\|medium\|big` | Wordlist set (default `big`, uses several; `medium` is a single, faster list). |
 | `-w L [L ...]` | Explicit wordlists (overrides `--profile`). |
 | `--no-big-wordlist` | Don't add `dirb/big.txt` (~20k lines) on top of whatever `--profile`/`-w` picked — it's otherwise always added regardless of profile. For real (non-lab) targets where every extra port multiplies the time. |
+| `--fuzz-budget MIN` | Total ffuf time budget **per web port**, in minutes (min. 1). Default: 3× each list's own `-maxtime` cap (30 min normal · 60 min with `--tunnel` · 90 min with `--stealth`). The default wordlists run **smallest first**; once the budget runs out the remaining ones are skipped and the report flags it as **partial coverage**. A list cut short by `-maxtime` is marked partial too: `--resume` no longer treats it as complete. |
 | `--ext .php,.txt` | Force extensions (otherwise guessed from the server). |
 | `--vhost DOMAIN` | Forces vhost fuzzing **and** DNS AXFR/WHOIS/crt.sh (otherwise the domain is auto-discovered). No effect on phase 7 if you also pass `--vhost-names` (only still used for AXFR/WHOIS). |
 | `--vhost-names LIST` | Vhosts you ALREADY KNOW, comma-separated (e.g. `app.x.local,dev.x.local`). Skips phase 7's dictionary fuzzing and goes straight to confirming/fingerprinting each one. |
