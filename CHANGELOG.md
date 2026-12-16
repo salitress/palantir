@@ -6,6 +6,48 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.34.2] - 2026-12-16
+
+Revisión a fondo de la integración con certipy (AD CS), contrastada contra el código real de
+certipy 5.1.0 y 4.8.2, más el arreglo de la "Duración:" del resumen final.
+
+### Fixed
+- **`certipy find` moría en DCs con LDAPS roto y no se reintentaba** (operator-reported en vivo,
+  HTB Voleur: 636 abierto pero sin TLS —nmap lo daba 'tcpwrapped'—; certipy 5.1.0 salía con
+  `socket ssl wrapping error: [Errno 104] Connection reset by peer` pese a llevar `-k -target` y
+  la credencial ya validada). certipy habla LDAPS **por defecto**; ahora, si el find falla por
+  algo que no sea credencial/KDC, se repite UNA vez por LDAP plano. El nombre del flag se lee de
+  la ayuda del certipy instalado (`-ldap-scheme` en v5, `-scheme` en v4: pasar el de la otra
+  versión tumba el comando). Si el reloj se ha vuelto a desviar (KRB_AP_ERR_SKEW), se
+  re-sincroniza y se repite, igual que en `_kerberos_fallback`.
+- **Falsos positivos de ESC por leer los "Remarks"**: los códigos ESC se sacaban con un
+  `findall` sobre TODA la salida, y certipy escribe en `[*] Remarks` notas que no son hallazgos
+  (`ESC2/ESC3 Target Template: ... This is not a vulnerability by itself`, `ESC8: Channel Binding
+  couldn't be verified`). Una plantilla ESC1 con esquema v1 salía además como ESC2+ESC3 (con sus
+  cadenas de pasos), y una CA con Web Enrollment HTTPS sin verificar salía como ESC8 **crítica**.
+  Ahora solo cuentan los de `[!] Vulnerabilities`.
+- **"AD CS presente (hay CA)" en dominios SIN AD CS**: se miraba la cabecera `Certificate
+  Authorities`, que certipy imprime siempre (`: [!] Could not find any CAs`). Ahora hace falta un
+  `CA Name` real; desaparece también el recordatorio de ESC5/10/12/14 en dominios sin CA.
+- **Plantilla equivocada con varias vulnerables**: todos los comandos usaban la primera plantilla
+  del listado. Ahora cada ESC lleva la plantilla a la que certipy se lo atribuye.
+- **Timeout o cuelgue de certipy pasaba por "sin hallazgos"**: solo se detectaba el `[-] Got
+  error:`. Un timeout (120 s) o un traceback no dejaban ningún aviso. Ahora salen como "no llegó
+  a enumerar" con la causa (y el propio texto del error de certipy cuando lo hay).
+- **Contraseña vacía**: con `-p ""` certipy la pide por `/dev/tty` y el run se quedaba parado
+  hasta el timeout. Ahora se pasa `-no-pass`.
+- **Comandos certipy sugeridos que no funcionaban en el DC donde se sugerían**: con NTLM
+  restringido les faltaba `-k -target`, y con LDAPS roto el esquema LDAP. Ahora heredan lo que
+  ese DC ha demostrado necesitar (también los de Shadow Credentials); `req`/`ca` apuntan al host
+  real de la CA (`DNS Name`), que no siempre es el DC.
+- `certipy shadow list` sugerido: con hash mostraba `-p <hash>` (certipy quiere `-hashes`) y
+  entrecomillaba dos veces la contraseña.
+- El `certipy req` del razonador de rutas de ataque omitía `-ca`, que certipy exige.
+- **"Duración:" inflada por el propio `ntpdate` de palantir**: el tiempo total se medía con el
+  reloj de pared, y la sincronización de reloj para Kerberos lo adelanta a mitad de run (visto en
+  vivo: un `--resume` de minutos reportó "8h 1m 57s", exactamente el salto de `ntpdate`). Ahora
+  se mide con `time.monotonic()`. Sin test propio: vive dentro de `run_one`.
+
 ## [2.34.1] - 2026-12-16
 
 ### Fixed
