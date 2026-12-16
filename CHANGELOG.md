@@ -6,6 +6,18 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.35.2] - 2026-12-16
+
+### Fixed
+
+- Lotes de módulos de NetExec: nxc valida `-M` con argparse, así que **un solo módulo que la
+  versión instalada no traiga aborta el comando entero**. Con la release v1.5.1 (la de Kali)
+  `enum_cve` se llevaba por delante los 11 chequeos de postura tras un Pwn3d! (RunAsPPL,
+  BitLocker, UAC, AlwaysInstallElevated, NTLMv1, Spooler, PrintNightmare, remove-mic, AV, MSOL)
+  y `mssql_cbt` los 4 de MSSQL (logins, linked servers, impersonación): ambos módulos solo
+  existen en la rama de desarrollo de NetExec. Ahora el módulo rechazado se quita del lote, se
+  repite el comando y queda un paso en el informe diciendo qué chequeo no se pudo hacer.
+
 ## [2.35.1] - 2026-12-16
 
 ### Fixed

@@ -3123,6 +3123,25 @@ def _selftest_impl():
     assert _tombstone_finding(_tomb["objects"][1:], "svc_restore")[0] == "media"
     assert _tombstone_finding([], "svc_restore") is None
 
+    # _run_nxc_mods: un módulo que el nxc instalado no trae abortaba el LOTE ENTERO (argparse:
+    # "invalid choice"); con la release v1.5.1 'enum_cve' tumbaba los 11 chequeos de postura y
+    # 'mssql_cbt' los 4 de MSSQL. Ahora se quita el rechazado y se repite.
+    _rm_calls = []
+
+    def _fake_mods(cmd, timeout=None, quiet=False, **kw):
+        _rm_calls.append(cmd)
+        for bad in ("enum_cve", "otro_dev"):
+            if bad in cmd:
+                return 2, f"usage: nxc [-M MODULE]\nnxc: error: argument -M/--module: invalid choice: '{bad}' (choose from 'adcs', 'uac')"
+        return 0, "SMB 10.0.0.1 445 DC01 [+] ok\nUAC 10.0.0.1 445 DC01 UAC Status: 1"
+    _rm_res = _fp("smb", "x", [445])
+    _rm_rc, _rm_out, _rm_missing = _run_nxc_mods(_rm_res, ["FAKE_NXC", "smb", "10.0.0.1"], ("uac", "enum_cve", "otro_dev", "spooler"), 30, runner=_fake_mods)
+    assert _rm_missing == ["enum_cve", "otro_dev"] and _rm_rc == 0 and "UAC Status: 1" in _rm_out, (_rm_missing, _rm_out)
+    assert len(_rm_calls) == 3 and _rm_calls[-1][3:] == ["-M", "uac", "-M", "spooler"], _rm_calls
+    assert any("enum_cve" in st["cmd"] and st["ok"] is False and "NO se pudo hacer" in st["note"] for st in _rm_res["steps"]), _rm_res["steps"]
+    _rm_res2 = _fp("smb", "x", [445])
+    assert _run_nxc_mods(_rm_res2, ["FAKE_NXC", "smb", "10.0.0.1"], ("uac", "spooler"), 30, runner=_fake_mods)[2] == [] and not _rm_res2["steps"]
+
     # _parse_ldap_trusts: formato LDIF de ldapsearch (bloques separados por línea en blanco).
     # Un trust bidireccional forest-transitive (0x8|0x20=0x28=40) y otro entrante no-transitivo (0x1).
     _trust_ldif = (

@@ -163,7 +163,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.35.1"
+__version__ = "2.35.2"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -4249,6 +4249,33 @@ def _format_pass_pol_finding(pol, prefix="AD"):
     return f"{prefix}: política de contraseñas — " + ", ".join(parts)
 
 
+_NXC_BAD_MODULE_RE = re.compile(r"argument -M/--module: invalid choice: '?([\w+-]+)")
+
+
+def _run_nxc_mods(res, base_cmd, mods, timeout, runner=None):
+    """Lanza 'nxc … -M a -M b …' (lote de módulos) tolerando que el NetExec instalado NO traiga
+    alguno. nxc valida -M con argparse: UN solo módulo desconocido aborta el comando ENTERO
+    ("invalid choice: 'x'") y el lote completo salía vacío — con la release v1.5.1 (la de Kali)
+    pasaba con 'enum_cve' (se llevaba por delante los otros 10 chequeos de postura) y con
+    'mssql_cbt' (los otros 3 de MSSQL), que solo existen en la rama de desarrollo de NetExec. Aquí
+    se quita el módulo rechazado y se repite, hasta que el lote entra. Devuelve (rc, salida,
+    módulos_que_faltan) y deja un paso en `res` nombrando los que faltan. Testeable sin red."""
+    runner = runner or run_capture
+    mods, missing = list(mods), []
+    while True:
+        rc, out = runner(base_cmd + [a for m in mods for a in ("-M", m)], timeout=timeout, quiet=True)
+        bad = _NXC_BAD_MODULE_RE.search(out or "")
+        if not bad or bad.group(1) not in mods or len(mods) == 1:
+            break
+        mods.remove(bad.group(1))
+        missing.append(bad.group(1))
+    if missing and res is not None:
+        _step(res, f"{base_cmd[0]} {base_cmd[1]} -M {' -M '.join(missing)}", False, "",
+              note="este NetExec no trae " + ", ".join(f"'{m}'" for m in missing)
+                   + " (solo en su versión de desarrollo) — ese chequeo NO se pudo hacer; el resto del lote sí")
+    return rc, out, missing
+
+
 # ── Objetos ELIMINADOS de AD ('CN=Deleted Objects') ──────────────────────────────
 # Formato de 'nxc ldap -M tombstone' (ACTION=query, por defecto) confirmado en el código del
 # módulo (nxc/modules/tombstone.py): por cada objeto imprime, con la clave rellenada a 20
@@ -7225,9 +7252,7 @@ def fp_mssql(ip, ports, services, host, deep):
         if _mssql_auth_ok:
             _m_auth = _mssql_auth_user or "sa"
             _mssql_mods = ("enum_logins", "enum_links", "enum_impersonate", "mssql_cbt")
-            rc, _mout = run_capture(
-                [nxc, "mssql", ip, "-u", _m_auth, "-p", ""] + [a for m in _mssql_mods for a in ("-M", m)],
-                timeout=120, quiet=True)
+            rc, _mout, _ = _run_nxc_mods(res, [nxc, "mssql", ip, "-u", _m_auth, "-p", ""], _mssql_mods, 120)
             _mshown = f"{nxc} mssql {ip} -u {shlex.quote(_m_auth)} -p '' " + " ".join(f"-M {m}" for m in _mssql_mods)
             _mper = _nxc_split_by_module(_mout or "", _mssql_mods)
             _mhit = False
@@ -15217,8 +15242,7 @@ def _dump_creds_batch1(res, base_cmd, shown_base, ip, p, pool):
     # el programa en el objetivo, nxc falla limpio por módulo; los demás siguen.
     _loot_mods = ("gpp_autologin", "reg-winlogon", "eventlog_creds", "powershell_history",
                   "veeam", "mremoteng", "rdcman", "winscp", "putty", "keepass_discover")
-    rc5, out5 = run_capture(base_cmd + [a for m in _loot_mods for a in ("-M", m)],
-                            timeout=240, quiet=True)
+    rc5, out5, _ = _run_nxc_mods(res, base_cmd, _loot_mods, 240)
     out5 = out5 or ""
     safe_out5 = _mask_out(out5, p)
     per5 = _nxc_split_by_module(out5, _loot_mods)
@@ -15356,8 +15380,7 @@ def _dump_posture_batch2(res, base_cmd, shown_base, ip, u, p, is_hash):
     # seguridad y precondiciones para pasos MANUALES. Batched igual que el lote 1.
     _det_mods = ("runasppl", "bitlocker", "uac", "install_elevated", "ntlmv1", "spooler",
                  "printnightmare", "remove-mic", "enum_cve", "enum_av", "msol")
-    rc6, out6 = run_capture(base_cmd + [a for m in _det_mods for a in ("-M", m)],
-                            timeout=240, quiet=True)
+    rc6, out6, _ = _run_nxc_mods(res, base_cmd, _det_mods, 240)
     out6 = out6 or ""
     safe_out6 = _mask_out(out6, p)
     per6 = _nxc_split_by_module(out6, _det_mods)
@@ -17027,8 +17050,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
     if is_dc:
         _ldap_mods = ("dump-computers", "get-info-users", "get-userPassword",
                       "get-unixUserPassword", "subnets", "gpp_privileges")
-        rc, _lout = _run_capture_retry([nxc, "ldap", ip] + A() + [a for m in _ldap_mods for a in ("-M", m)],
-                                        timeout=180, quiet=True)
+        rc, _lout, _ = _run_nxc_mods(res, [nxc, "ldap", ip] + A(), _ldap_mods, 180, runner=_run_capture_retry)
         _lshown = f"{nxc} ldap {ip} {shown_auth} " + " ".join(f"-M {m}" for m in _ldap_mods)
         _lper = _nxc_split_by_module(_lout or "", _ldap_mods)
         _lhit = False
