@@ -5909,6 +5909,51 @@ def _selftest_impl():
     assert any(s == "media" and "Nikto 80: 17 ítem(s) reportados" in t for s, t in _nres["findings"]), _nres["findings"]
     assert any(s == "alta" and "HTTP TRACE" in t and "XST" in t for s, t in _nres["findings"]), _nres["findings"]
     assert any("curl -X TRACE" in n for n in _nres["next"]), _nres["next"]
+
+    # Troceo de fp_web_slow (refactor interno, sin cambio de comportamiento): las 4 fases
+    # opt-in (--nikto/--nuclei/--cms-scan/--crawl) ahora son helpers aparte
+    # (_fp_web_nikto/_fp_web_nuclei/_fp_web_cms/_fp_web_crawl). Integración con las 4 ACTIVAS
+    # A LA VEZ, confirmando que fp_web_slow las encadena todas igual que antes del split.
+    _real_have_4, _real_rc_4, _real_hget_4 = globals()["have"], run_capture, globals()["_http_get"]
+    _real_n4, _real_c4, _real_cms4 = globals()["NUCLEI"], globals()["CRAWL"], globals()["CMS_SCAN"]
+    _nuclei_jsonl4 = json.dumps({"template-id": "CVE-2021-9999",
+                                 "info": {"name": "RCE demo", "severity": "critical"}, "matched-at": "http://x/"})
+    _wp_json4 = json.dumps({
+        "version": {"number": "6.4.2", "vulnerabilities": [{"title": "X"}]},
+        "plugins": {}, "themes": {}, "users": {"admin": {}},
+    })
+    _katana_jsonl4 = json.dumps({"request": {"endpoint": "http://192.168.1.208/"}, "response": {"status_code": 200}})
+
+    def _fake_run_capture4(cmd, timeout=None, **kw):
+        exe = cmd[0]
+        if exe == "nikto":
+            return 0, _real_nikto_out
+        if exe == "nuclei":
+            return 0, _nuclei_jsonl4
+        if exe == "wpscan":
+            return 0, _wp_json4
+        if exe == "katana":
+            return 0, _katana_jsonl4
+        return 1, ""
+
+    globals()["have"] = lambda name: name in ("nikto", "nuclei", "wpscan", "katana")
+    globals()["run_capture"] = _fake_run_capture4
+    globals()["_http_get"] = lambda u, timeout=8, method="GET", **kw: (200, {"allow": "GET, POST"}, "")
+    globals()["NIKTO"], globals()["NUCLEI"], globals()["CRAWL"], globals()["CMS_SCAN"] = True, True, True, True
+    try:
+        _nres4 = _fp("web", "Web http://:80", [80])
+        fp_web_slow("192.168.1.208", {"port": 80, "name": "http", "tunnel": ""}, _nres4,
+                    "HTTPServer[Apache], WordPress[6.4.2], PHP[8.1]", {}, False)
+    finally:
+        globals()["have"], globals()["run_capture"], globals()["_http_get"] = _real_have_4, _real_rc_4, _real_hget_4
+        globals()["NUCLEI"], globals()["CRAWL"], globals()["CMS_SCAN"] = _real_n4, _real_c4, _real_cms4
+        globals()["NIKTO"] = _real_nikto_g
+    _t4 = [t for _s, t in _nres4["findings"]]
+    assert any("Nikto 80" in t for t in _t4), _t4                            # _fp_web_nikto
+    assert any("Nuclei 80" in t and "CVE-2021-9999" in t for t in _t4), _t4   # _fp_web_nuclei
+    assert any("WPScan 80" in t for t in _t4), _t4                           # _fp_web_cms
+    assert any("Katana 80" in t for t in _t4), _t4                           # _fp_web_crawl
+
     # --cms-scan: detección de CMS (puro) + parseo de wpscan -f json (tolerante a JSON roto)
     assert _detect_cms("HTTPServer[Apache], WordPress[6.4.2], PHP[8.1]") == "wordpress"
     assert _detect_cms("MetaGenerator[Joomla! - Open Source CMS]") == "joomla"

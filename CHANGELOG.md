@@ -6,6 +6,44 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.34.0] - 2026-12-16
+
+Continuación del troceo de funciones gigantes que v2.32.0 dejó documentado como pendiente
+("Queda para otra sesión, con tests dedicados de esa refactor concreta"). Sin cambios de
+comportamiento: cada split se verificó con el selftest/golden como red y, para `build_html`,
+con un diff byte a byte de su salida sobre 7 escenarios sintéticos antes/después.
+
+### Internal
+- **`build_html` troceado en 11 helpers puros** (`_html_actionable_block`, `_html_cards`,
+  `_html_ports_table`, `_html_footprint_sections`, `_html_host_scripts`, `_html_web_fuzzing`,
+  `_html_vuln_block`, `_html_cve_block`, `_html_header_meta`, `_html_prelim_banner`,
+  `_html_quick_wins`, `_html_toc`, `_html_appendices`) más la constante `HTML_LEGEND`; `build_html`
+  queda como orquestador. De paso, el conteo de EDB-IDs distintos (antes recalculado dos veces —
+  una para la píldora del bloque de exploits, otra para el TOC, sobre el mismo `rows_v`) se
+  computa una sola vez en `_html_vuln_block` y se reutiliza en el TOC.
+- **`fp_web_slow` troceado en 4 helpers** (`_fp_web_nikto`, `_fp_web_nuclei`, `_fp_web_cms`,
+  `_fp_web_crawl`), cada uno con su propio guard (`if NIKTO`/`if CMS_SCAN and ...`/`if CRAWL`)
+  movido dentro para que el orquestador los llame sin condición. Nuevo test de integración que
+  ejercita los 4 flags (`NIKTO`+`NUCLEI`+`CMS_SCAN`+`CRAWL`) a la vez a través de `fp_web_slow` —
+  antes solo existía cobertura directa de la vía Nikto en solitario.
+- **`_dump_sam_lsa` troceado en 6 helpers** (`_dump_sam`, `_dump_lsa`, `_dump_lsassy`,
+  `_dump_iis`, `_dump_creds_batch1`, `_dump_posture_batch2`); `_dump_sam_lsa` queda como
+  orquestador (construye `auth`/`base_cmd` una vez, llama a los 6 en secuencia, limpia el
+  temporal de credenciales en el `finally`).
+- **`_creds_enum` troceado por protocolo** en `_creds_enum_smb` y `_creds_enum_ldap` (esta
+  última, con diferencia el bloque más grande del fichero: delegación, AS-REP/Kerberoasting,
+  AD CS, grupos privilegiados, BloodHound/ldeep...) más `_creds_enum_fix_certipy_bin` (la
+  reescritura del binario `certipy`/`certipy-ad` mostrado, que corre para ambos protocolos);
+  `_creds_enum` queda como orquestador (prólogo con `sec_file`/closures `A()`/`mask()`, despacho
+  por `np` y limpieza en el `finally`).
+- **`run_one`, `provided_creds_check` y `fp_smb` siguen SIN trocear** — a diferencia de los
+  cuatro anteriores (edición mecánica directa), estos necesitan trazar con cuidado entre 7 y
+  25-30 variables compartidas entre ramas (y `run_one` tiene closures anidados que mutan
+  `web_hits` bajo un `threading.Lock()` desde hilos de fuzzing reales: un split mecánico ahí
+  arriesga romper en silencio la exclusión mutua). Queda para una sesión dedicada, con un
+  rediseño del flujo de datos (objeto de contexto) y tests de concurrencia nuevos en vez de un
+  cut-paste.
+
 ## [2.33.0] - 2026-12-16
 
 ### Added
