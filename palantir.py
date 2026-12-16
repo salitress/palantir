@@ -139,6 +139,7 @@ Uso:
 """
 
 import argparse
+import base64
 import concurrent.futures
 import hashlib
 import html
@@ -162,7 +163,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.35.0"
+__version__ = "2.35.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -4288,13 +4289,61 @@ def _parse_nxc_tombstone(out):
             elif key == "lastKnownParent":
                 cur["parent"] = val
     objs = [o for o in objs if o["id"] or o["dn"]]
-    if "Module not found" in out:
+    # Sin el módulo, nxc responde según versión: 'Module not found: tombstone' o, en las releases
+    # (argparse valida -M contra la lista), "argument -M/--module: invalid choice: 'tombstone'"
+    # — visto en vivo con la release instalada en Kali. A fecha de v1.5.1 el módulo SOLO está en
+    # la rama main de NetExec, en ninguna release: por eso existe el fallback por ldapsearch.
+    if "Module not found" in out or re.search(r"invalid choice: '?tombstone", out):
         status = "nomodule"
     elif objs:
         status = "found"
     elif "No objects are in a tombstone state" in out:
         status = "empty"
     elif "Could not find the Deleted Objects container" in out:
+        status = "hidden"
+    else:
+        status = "unknown"
+    return {"status": status, "objects": objs}
+
+
+def _parse_ldif_tombstone(out):
+    """LDIF de 'ldapsearch … -E "!1.2.840.113556.1.4.417" -b "CN=Deleted Objects,<base>"
+    (isDeleted=TRUE)' → mismo dict que _parse_nxc_tombstone. El propio contenedor no cuenta como
+    objeto: si es la única entrada, es 'empty' (legible y vacío). Sin entradas o 'No such object'
+    = 'hidden' (no legible con esta credencial). Un error de bind/conexión = 'unknown'. Valores
+    'attr:: <base64>' se decodifican (descripciones con tildes, DN con salto de línea). Puro."""
+    out = out or ""
+    objs, saw_container = [], False
+    for block in re.split(r"\n\s*\n", out):
+        ent = {}
+        for line in block.splitlines():
+            m = re.match(r"^(dn|sAMAccountName|description|lastKnownParent)(::?)\s*(.*)$", line)
+            if not m:
+                continue
+            val = m.group(3).strip()
+            if m.group(2) == "::":
+                try:
+                    val = base64.b64decode(val, validate=False).decode("utf-8", "replace")
+                except ValueError:
+                    continue
+            ent.setdefault(m.group(1), val.replace("\n", "\\0A"))
+        dn = ent.get("dn", "")
+        if not dn:
+            continue
+        if dn.lower().startswith("cn=deleted objects,"):
+            saw_container = True
+            continue
+        mi = re.match(r"(?:CN|OU)=(.*?)\\0ADEL:([0-9a-fA-F-]{36})", dn)
+        if not mi:
+            continue
+        objs.append({"sam": ent.get("sAMAccountName", ""), "name": mi.group(1),
+                     "description": ent.get("description", ""), "dn": dn, "id": mi.group(2),
+                     "parent": ent.get("lastKnownParent", "")})
+    if objs:
+        status = "found"
+    elif saw_container:
+        status = "empty"
+    elif re.search(r"No such object|numResponses: 1\b|# numEntries", out) or re.search(r"result: 0 Success", out):
         status = "hidden"
     else:
         status = "unknown"
@@ -16453,28 +16502,48 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # ("no legible" jamás se reporta como "no hay").
         rc, out = _run_capture_retry([nxc, "ldap", ip] + A() + ["-M", "tombstone"], timeout=60, quiet=True)
         _tomb = _parse_nxc_tombstone(out)
+        _tomb_via_ldapsearch = False
+        if _tomb["status"] == "nomodule" and domain and sec_file and have("ldapsearch"):
+            # El nxc instalado no trae 'tombstone' (ninguna release hasta v1.5.1 lo trae): la MISMA
+            # consulta de solo lectura con ldapsearch y el control Show Deleted.
+            _step(res, f"{nxc} ldap {ip} {shown_auth} -M tombstone", False, mask(out),
+                  note="este NetExec no trae el módulo 'tombstone' → se consulta con ldapsearch")
+            _tomb_base = "CN=Deleted Objects," + ",".join(f"DC={p}" for p in domain.split("."))
+            rc, out = _run_capture_retry(
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                 "-E", "!1.2.840.113556.1.4.417", "-b", _tomb_base, "(isDeleted=TRUE)",
+                 "sAMAccountName", "description", "lastKnownParent"], timeout=30, quiet=True)
+            _tomb = _parse_ldif_tombstone(out)
+            _tomb_via_ldapsearch = True
         _tomb_note = {
             "found": "objetos eliminados de AD legibles con esta credencial — solo lectura",
             "empty": "contenedor 'Deleted Objects' legible y sin objetos eliminados — solo lectura",
             "hidden": "'Deleted Objects' NO es legible con esta credencial (lo normal sin privilegios) "
                       "— esto NO significa que no haya objetos eliminados",
-            "nomodule": "este NetExec no trae el módulo 'tombstone' (actualízalo) — no se pudo comprobar",
+            "nomodule": "este NetExec no trae el módulo 'tombstone' (solo está en su versión de desarrollo) y no "
+                        "había ldapsearch + contraseña en claro para consultarlo de otro modo — no se pudo comprobar",
             "unknown": "objetos eliminados de AD: sin respuesta interpretable — no se pudo comprobar",
         }[_tomb["status"]]
-        _step(res, f"{nxc} ldap {ip} {shown_auth} -M tombstone", _tomb["status"] in ("found", "empty"),
-              mask(out), note=_tomb_note)
+        _tomb_shown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + (domain or ''))} -y *** "
+                       f"-E '!1.2.840.113556.1.4.417' -b {shlex.quote(_tomb_base)} '(isDeleted=TRUE)'"
+                       if _tomb_via_ldapsearch else f"{nxc} ldap {ip} {shown_auth} -M tombstone")
+        _step(res, _tomb_shown, _tomb["status"] in ("found", "empty"), mask(out), note=_tomb_note)
         _tomb_f = _tombstone_finding(_tomb["objects"], u)
         if _tomb_f and _add_once(res, _tomb_f[0], _tomb_f[1], "objetos eliminados", seen):
             _tomb_cmds = []
             for _o in ([o for o in _tomb["objects"] if o["sam"]] + [o for o in _tomb["objects"] if not o["sam"]])[:5]:
                 if not _o["id"]:
                     continue
-                _tomb_cmds.append(
-                    f"{nxc} ldap {ip} {shown_auth} -M tombstone -o ACTION=restore ID={_o['id']}   # RESTAURA "
-                    f"«{_o['sam'] or _o['name'] or _o['id']}»"
-                    + (f" en {_o['parent']}" if _o["parent"] else "")
-                    + " (paso MANUAL: ESCRIBE en AD). Equivalente en una sesión Windows del dominio: "
-                    f"Restore-ADObject -Identity '{_o['id']}'")
+                _who = f"«{_o['sam'] or _o['name'] or _o['id']}»" + (f" en {_o['parent']}" if _o["parent"] else "")
+                if _tomb_via_ldapsearch:
+                    _tomb_cmds.append(
+                        f"Restore-ADObject -Identity '{_o['id']}'   # RESTAURA {_who} (paso MANUAL: ESCRIBE en AD) — "
+                        "PowerShell en una sesión del dominio con esta cuenta (p. ej. por WinRM)")
+                else:
+                    _tomb_cmds.append(
+                        f"{nxc} ldap {ip} {shown_auth} -M tombstone -o ACTION=restore ID={_o['id']}   # RESTAURA "
+                        f"{_who} (paso MANUAL: ESCRIBE en AD). Equivalente en una sesión Windows del dominio: "
+                        f"Restore-ADObject -Identity '{_o['id']}'")
             if _tomb_cmds:
                 _tomb_cmds.append(
                     "Get-ADOptionalFeature -Filter 'name -like \"Recycle Bin Feature\"'   # (PowerShell en el "
@@ -16482,7 +16551,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                     "conserva contraseña y grupos; vacío = se restaura sin casi atributos")
                 res["next"] += _tomb_cmds
                 _attach_cmd(res, _tomb_f[1], _tomb_cmds[:2])
-        elif _tomb["status"] == "nomodule" and domain:
+        elif _tomb["status"] == "nomodule" and domain and not _tomb_via_ldapsearch:
             res["next"].append(
                 f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -W -E '!1.2.840.113556.1.4.417' "
                 f"-b {shlex.quote('CN=Deleted Objects,' + ','.join('DC=' + p for p in domain.split('.')))} "

@@ -6,6 +6,19 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.35.1] - 2026-12-16
+
+### Fixed
+
+- Objetos eliminados de AD: el módulo `tombstone` de NetExec **no está en ninguna release**
+  (comprobado hasta v1.5.1; solo en su rama de desarrollo), así que con el nxc de Kali la
+  comprobación de la 2.35.0 no hacía nada. Además, esas releases responden con el error de
+  argparse `invalid choice: 'tombstone'`, que no se reconocía como "falta el módulo". Ahora,
+  si el módulo no está, palantir hace la **misma consulta de solo lectura con `ldapsearch`**
+  (control Show Deleted) y parsea el LDIF; la restauración se sugiere con `Restore-ADObject`
+  en vez de con un comando de nxc que esa versión no tiene. Hace falta contraseña en claro
+  (ldapsearch no admite pass-the-hash); sin ella queda el comando manual.
+
 ## [2.35.0] - 2026-12-16
 
 Objetos eliminados de AD por LDAP y repaso a fondo de `--winpeas` / `--linpeas`, contrastado

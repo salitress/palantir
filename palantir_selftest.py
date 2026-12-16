@@ -5062,11 +5062,14 @@ def _selftest_impl():
     # solo lectura) y la restauración queda como paso MANUAL — nunca se ejecuta ACTION=restore.
     # Tres desenlaces: legible con objetos (hallazgo), no legible (NADA de hallazgo, y la nota dice
     # que eso no equivale a "no hay") y un nxc sin el módulo (ldapsearch manual con el control).
-    def _tomb_run(tomb_out):
+    def _tomb_run(tomb_out, ldif=None):
         cmds = []
+        _real_have = globals()["have"]
 
         def _fake(cmd, timeout=None, quiet=False, **kw):
             cmds.append(cmd)
+            if cmd[0] == "ldapsearch" and "(isDeleted=TRUE)" in cmd:
+                return 0, ldif or ""
             if "tombstone" in cmd:
                 return 0, tomb_out
             if any(m in cmd for m in _ENUM_MODS):
@@ -5074,6 +5077,7 @@ def _selftest_impl():
             return 0, "LDAP 10.0.0.1 389 DC01 [+] corp.local\\svc_restore:Secret123"
         globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
             (lambda: "FAKE_NXC"), _fake, (lambda: None))
+        globals()["have"] = lambda t: (ldif is not None) if t == "ldapsearch" else _real_have(t)
         res = _fp("reuse-ldap", "x", [389])
         try:
             _creds_enum(res, "FAKE_NXC", "ldap", "10.0.0.1", "svc_restore", "Secret123",
@@ -5081,6 +5085,7 @@ def _selftest_impl():
         finally:
             globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
                 _real_nxc_bin2, _real_run_capture, _real_certipy_bin)
+            globals()["have"] = _real_have
         return res, cmds
 
     _tres, _tcmds = _tomb_run(_tomb_found)
@@ -5109,6 +5114,40 @@ def _selftest_impl():
     _tman = [n for n in _tres_n["next"] if n.startswith("ldapsearch") and "1.2.840.113556.1.4.417" in n]
     assert len(_tman) == 1 and "'CN=Deleted Objects,DC=corp,DC=local'" in _tman[0] and "svc_restore@corp.local" in _tman[0], _tman
     assert "Secret123" not in _tman[0], _tman[0]
+
+    # Error REAL de una release de nxc sin el módulo (argparse; pegado por el operador desde Kali):
+    # a fecha de v1.5.1 'tombstone' solo existe en la rama de desarrollo de NetExec. Con ldapsearch
+    # disponible se hace la MISMA consulta de solo lectura (control Show Deleted) y se parsea el LDIF.
+    _tomb_argparse = ("usage: nxc [-M MODULE] [-o MODULE_OPTION [MODULE_OPTION ...]] [-L [LIST_MODULES]] [--options]\n"
+                      "nxc: error: argument -M/--module: invalid choice: 'tombstone' (choose from 'adcs', 'maq', 'zerologon')")
+    assert _parse_nxc_tombstone(_tomb_argparse)["status"] == "nomodule"
+    _tomb_ldif = ("# extended LDIF\n#\n# LDAPv3\n\n"
+                  "# Deleted Objects, corp.local\ndn: CN=Deleted Objects,DC=corp,DC=local\n\n"
+                  "# John Doe\\0ADEL:1c6b1deb-c372-4cbb-87b1-15031de169db, Deleted Objects, corp.local\n"
+                  "dn: CN=John Doe\\0ADEL:1c6b1deb-c372-4cbb-87b1-15031de169db,CN=Deleted Objects,DC=corp,DC=local\n"
+                  "description:: U29wb3J0ZSBkZSBzZWd1bmRhIGzDrW5lYQ==\n"
+                  "sAMAccountName: j.doe\n"
+                  "lastKnownParent: OU=Soporte,DC=corp,DC=local\n\n"
+                  "# search result\nsearch: 2\nresult: 0 Success\n\n# numResponses: 3\n# numEntries: 2\n")
+    _tl = _parse_ldif_tombstone(_tomb_ldif)
+    assert _tl["status"] == "found" and _tl["objects"] == [{
+        "sam": "j.doe", "name": "John Doe", "description": "Soporte de segunda línea",
+        "dn": "CN=John Doe\\0ADEL:1c6b1deb-c372-4cbb-87b1-15031de169db,CN=Deleted Objects,DC=corp,DC=local",
+        "id": "1c6b1deb-c372-4cbb-87b1-15031de169db", "parent": "OU=Soporte,DC=corp,DC=local"}], _tl
+    assert _parse_ldif_tombstone("dn: CN=Deleted Objects,DC=corp,DC=local\n\nresult: 0 Success\n")["status"] == "empty"
+    assert _parse_ldif_tombstone("search: 2\nresult: 32 No such object\n")["status"] == "hidden"
+    assert _parse_ldif_tombstone("search: 2\nresult: 0 Success\n\n# numResponses: 1\n")["status"] == "hidden"
+    assert _parse_ldif_tombstone("ldap_bind: Invalid credentials (49)\n")["status"] == "unknown"
+    assert _parse_ldif_tombstone("")["status"] == "unknown"
+    _tres_l, _tcmds_l = _tomb_run(_tomb_argparse, ldif=_tomb_ldif)
+    _tls = [c for c in _tcmds_l if c[0] == "ldapsearch" and "(isDeleted=TRUE)" in c]
+    assert len(_tls) == 1 and "!1.2.840.113556.1.4.417" in _tls[0] and "CN=Deleted Objects,DC=corp,DC=local" in _tls[0], _tls
+    assert "Secret123" not in _tls[0], _tls[0]                                   # contraseña por -y FICHERO, no en argv
+    assert any(sv == "alta" and "ELIMINADO(S)" in t and "j.doe" in t for sv, t in _tres_l["findings"]), _tres_l["findings"]
+    _trest_l = [n for n in _tres_l["next"] if "1c6b1deb" in n]
+    assert len(_trest_l) == 1 and _trest_l[0].startswith("Restore-ADObject -Identity '1c6b1deb") and "-M tombstone" not in _trest_l[0], _trest_l
+    _tsteps_l = [s for s in _tres_l["steps"] if "tombstone" in s["cmd"] or "isDeleted" in s["cmd"]]
+    assert [s["ok"] for s in _tsteps_l] == [False, True] and "Secret123" not in _tsteps_l[1]["cmd"], _tsteps_l
 
     # Fixture multi-ESC (2.10.0 G6/7/8 + 2.20.0 G9/10 + 2.21.0 G11-15): ESC2/3/4/7/9/11/13/15/16 →
     # agente Any-Purpose on-behalf-of (ESC2), agente de inscripción (ESC3), reescritura a ESC1 (ESC4),
