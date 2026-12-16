@@ -162,7 +162,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.34.0"
+__version__ = "2.34.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -3932,35 +3932,62 @@ def _kerberos_fallback(res, nxc, np, ip, user, secret, is_hash, domain, local_au
     login. `local_auth`/sin dominio: Kerberos no aplica (una cuenta local no pasa por el KDC
     del dominio) y se deja el camino de siempre. `dc_host` (FQDN del DC, ver run_one): se pasa
     tal cual a maybe_setup_krb5 — sin él, kdc/admin_server caen a la IP, que puede NO bastar
-    (ver _krb5_conf_content). Devuelve (ok, pwn, out, attempted). `attempted`
+    (ver _krb5_conf_content). Devuelve (ok, pwn, out, attempted, skew). `attempted`
     distingue POR QUÉ salió (False, False, ...): si es False, nunca se llegó a intentar '-k' (sin
     dominio/local_auth, o no se pudo dejar listo krb5.conf) — el llamante debe entonces caer al
     next-step manual de _nxc_kerberos_retry_cmd, igual que antes de que esta función existiera. Si
     es True, SÍ se reintentó con '-k' de verdad y el KDC también lo rechazó — operator-reported en
     vivo (HTB Voleur, «svc_winrm»): sugerir el MISMO next-step '-k' en ese caso es engañoso, el
     reintento ya se hizo y fracasó también, así que el llamante debe tratarlo como credencial
-    probablemente inválida (NTLM Y Kerberos de acuerdo), no como 'NTLM restringido, reintenta'."""
+    probablemente inválida (NTLM Y Kerberos de acuerdo), no como 'NTLM restringido, reintenta' —
+    SALVO que `skew` sea True (ver abajo).
+    `skew`: el reintento con '-k' rechazó el ticket por KRB_AP_ERR_SKEW/'Clock skew too great'
+    (reloj local desincronizado con el DC) — el KDC nunca llegó a comprobar la credencial, así
+    que NO es un rechazo genuino y el llamante NO debe tratarlo como 'probablemente inválida'
+    (operator-reported en vivo, HTB Voleur, 2ª vez: «ryan.naylor» con password CORRECTA, 1er '-k'
+    con KRB_AP_ERR_SKEW). _try_clock_sync ya corrió una vez al principio del footprint de
+    Kerberos (fp_kerberos) — si para cuando se llega aquí el reloj ha vuelto a desviarse, se
+    sincroniza y reintenta UNA vez más antes de rendirse; `skew` solo sale True si INCLUSO
+    así sigue fallando por skew (ntpdate no instalado/sin sudo/sin red NTP, o el reloj sigue
+    desviándose). Si `skew` es True, `attempted` también lo es, pero el llamante debe mirar
+    `skew` primero."""
     if local_auth or not domain:
-        return False, False, "", False
+        return False, False, "", False, False
     if not maybe_setup_krb5(res, ip, domain, dc_host):
-        return False, False, "", False
+        return False, False, "", False, False
     auth = ["-H", secret] if is_hash else ["-p", secret]
     cmd = [nxc, np, ip, "-u", user] + auth + ["-k"]
     rc, out = _run_capture_retry(cmd, timeout=40, quiet=True)
     out = out or ""
     ok = _nxc_login_ok(out)
     pwn = bool(re.search(r"\(Pwn3d!\)", out))
+    skew = False
+    if not (ok or pwn) and _KRB_SKEW_RE.search(out):
+        _try_clock_sync(res, ip)
+        rc, out = _run_capture_retry(cmd, timeout=40, quiet=True)
+        out = out or ""
+        ok = _nxc_login_ok(out)
+        pwn = bool(re.search(r"\(Pwn3d!\)", out))
+        skew = not (ok or pwn) and bool(_KRB_SKEW_RE.search(out))
     shown_sec = ("-H " if is_hash else "-p ") + _sec_disp(secret, is_hash)
     shown = f"{nxc} {np} {ip} -u {shlex.quote(user)} {shown_sec} -k"
     _step(res, shown, ok or pwn, _mask_out(out, secret),
-          note="reintento automático por Kerberos tras STATUS_NOT_SUPPORTED (krb5.conf propio + '-k')")
+          note="reintento automático por Kerberos tras STATUS_NOT_SUPPORTED (krb5.conf propio + '-k'"
+               + (", resincronizando el reloj si hace falta" if skew else "") + ")")
     if ok or pwn:
         res["findings"].append(("alta",
             f"{np.upper()}: STATUS_NOT_SUPPORTED con NTLM, pero «{user}» SÍ es una credencial VÁLIDA por "
             "Kerberos — arreglado solo (krb5.conf propio + reintento con '-k'; NTLM restringido/deshabilitado "
             "en el DC, GPO 'Network security: Restrict NTLM'). El resto de la enumeración con esta credencial "
             "sigue por Kerberos."))
-    return ok, pwn, out, True
+    elif skew:
+        res["findings"].append(("media",
+            f"{np.upper()}: reintento por Kerberos de «{user}» NO CONCLUYENTE — reloj local "
+            "desincronizado con el DC (KRB_AP_ERR_SKEW/clock skew), incluso tras re-sincronizar. "
+            "El KDC rechaza el ticket ANTES de comprobar la credencial: esto NO significa que sea "
+            "inválida — sincroniza el reloj a mano y repite."))
+        res["next"].append(f"sudo ntpdate {ip} && {shown}   # repite tras sincronizar el reloj (clock skew detectado)")
+    return ok, pwn, out, True, skew
 
 
 def _nxc_has_data(out):
@@ -17818,17 +17845,20 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                     # Mismo arreglo automático que provided_creds_check ("que palantir haga todo
                     # solo"): krb5.conf + reintento con '-k' sin tocar nada a mano; si no se puede
                     # arreglar, cae al next-step manual de siempre.
-                    _krb_ok, _krb_pwn, _krb_out, _krb_tried = _kerberos_fallback(res, nxc, np, ip, u, secret, ch, domain, local_auth, dc_host=dc_host)
+                    _krb_ok, _krb_pwn, _krb_out, _krb_tried, _krb_skew = _kerberos_fallback(res, nxc, np, ip, u, secret, ch, domain, local_auth, dc_host=dc_host)
                     if _krb_ok or _krb_pwn:
                         ok, safe_out, use_krb = _krb_ok, _mask_out(_krb_out, secret), True
                         pwn = _krb_pwn
+                    elif _krb_skew:
+                        pass   # ya se añadió el hallazgo "no concluyente" (clock skew) dentro de _kerberos_fallback
                     elif _krb_tried:
                         # El reintento automático con '-k' YA se hizo (krb5.conf propio incluido) y el
-                        # KDC TAMBIÉN la rechazó — a diferencia del caso de abajo, aquí NTLM y Kerberos
-                        # coinciden en rechazarla: ya no es "quizá NTLM restringido", es que la credencial
-                        # probablemente está mal (contraseña/usuario incorrectos, cuenta deshabilitada/
-                        # bloqueada) — sugerir '-k' otra vez sería repetir lo que ya se intentó y falló
-                        # (operator-reported en vivo, HTB Voleur: «svc_winrm» rechazada por NTLM Y por '-k').
+                        # KDC TAMBIÉN la rechazó SIN ser por clock skew (ver _krb_skew arriba) — a
+                        # diferencia del caso de abajo, aquí NTLM y Kerberos coinciden en rechazarla: ya
+                        # no es "quizá NTLM restringido", es que la credencial probablemente está mal
+                        # (contraseña/usuario incorrectos, cuenta deshabilitada/bloqueada) — sugerir '-k'
+                        # otra vez sería repetir lo que ya se intentó y falló (operator-reported en vivo,
+                        # HTB Voleur: «svc_winrm» rechazada por NTLM Y por '-k').
                         res["findings"].append(("media",
                             f"{np.upper()}: nxc rechazó la credencial reutilizada «{cred_disp}» con STATUS_NOT_SUPPORTED, "
                             "y el reintento automático por Kerberos (krb5.conf propio + '-k') TAMBIÉN la rechazó — ya "
@@ -18234,14 +18264,17 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                 # arreglar (sin dominio, krb5.conf ya tenía contenido y sin backup posible, sin
                 # sudo cacheado, el reintento con '-k' también falla…) cae al next-step manual de
                 # siempre (_nxc_kerberos_retry_cmd).
-                _krb_ok, _krb_pwn, _krb_out, _krb_tried = _kerberos_fallback(res, nxc, np, ip, u, p, is_hash, domain, local_auth, dc_host=dc_host)
+                _krb_ok, _krb_pwn, _krb_out, _krb_tried, _krb_skew = _kerberos_fallback(res, nxc, np, ip, u, p, is_hash, domain, local_auth, dc_host=dc_host)
                 if _krb_ok or _krb_pwn:
                     ok, out, use_krb = _krb_ok, _krb_out, True
+                elif _krb_skew:
+                    pass   # ya se añadió el hallazgo "no concluyente" (clock skew) dentro de _kerberos_fallback
                 elif _krb_tried:
                     # El reintento automático con '-k' YA se hizo (krb5.conf propio incluido) y el KDC
-                    # TAMBIÉN la rechazó — NTLM y Kerberos coinciden en rechazarla, ya no es "quizá NTLM
-                    # restringido": sugerir '-k' otra vez repetiría lo que ya se intentó y falló
-                    # (operator-reported en vivo, HTB Voleur: «svc_winrm» rechazada por NTLM Y por '-k').
+                    # TAMBIÉN la rechazó SIN ser por clock skew (ver _krb_skew arriba) — NTLM y Kerberos
+                    # coinciden en rechazarla, ya no es "quizá NTLM restringido": sugerir '-k' otra vez
+                    # repetiría lo que ya se intentó y falló (operator-reported en vivo, HTB Voleur:
+                    # «svc_winrm» rechazada por NTLM Y por '-k').
                     res["findings"].append(("media",
                         f"{np.upper()}: nxc rechazó la credencial aportada «{masked}» con STATUS_NOT_SUPPORTED, y "
                         "el reintento automático por Kerberos (krb5.conf propio + '-k') TAMBIÉN la rechazó — ya "

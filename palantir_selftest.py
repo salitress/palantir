@@ -1417,6 +1417,69 @@ def _selftest_impl():
                and "probablemente incorrectos" in t for s, t in _krbfail_fp["findings"]), _krbfail_fp["findings"]
     assert not any("Restrict NTLM" in t for _s, t in _krbfail_fp["findings"]), _krbfail_fp["findings"]
     assert not any("-k" in n and "krb5.conf" in n for n in _krbfail_fp["next"]), _krbfail_fp["next"]
+    # Clock skew (operator-reported en vivo, HTB Voleur, 2ª vez: «ryan.naylor» con password
+    # CORRECTA): el 1er reintento con '-k' rechaza el ticket por KRB_AP_ERR_SKEW (reloj local
+    # desincronizado), NO porque la credencial esté mal. _kerberos_fallback debe re-sincronizar
+    # (_try_clock_sync) y reintentar UNA vez más — aquí el 2º intento SÍ autentica (ntpdate
+    # arregló el reloj de verdad) y debe tratarse exactamente como el camino "arreglado solo"
+    # normal (NO como skew sin resolver).
+    _real_have_ns, _real_try_sync_ns = have, _try_clock_sync
+
+    def _fake_rc_skew_then_ok(cmd, timeout=None, **kw):
+        if "ntpdate" in cmd:
+            return 0, "CLOCK: time stepped by 50.123456"
+        if "-k" in cmd:
+            if not _fake_rc_skew_then_ok.calls:
+                _fake_rc_skew_then_ok.calls += 1
+                return 1, ("SMB         10.129.232.130  445    DC               [-] voleur.htb\\ryan.naylor:HollowOct31Nyt "
+                           "KRB_AP_ERR_SKEW (Clock skew too great)")
+            return 0, "SMB         10.129.232.130  445    DC               [+] voleur.htb\\ryan.naylor:HollowOct31Nyt "
+        return 1, ("SMB         10.129.232.130  445    DC               [-] voleur.htb\\ryan.naylor:HollowOct31Nyt "
+                   "STATUS_NOT_SUPPORTED (The request is not supported.)")
+    _fake_rc_skew_then_ok.calls = 0
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    globals()["maybe_setup_krb5"] = lambda res, ip, domain, dc_host=None: True
+    globals()["have"] = lambda name: name == "ntpdate"
+    globals()["run_capture"] = _fake_rc_skew_then_ok
+    try:
+        _krbskewok_res = provided_creds_check("10.129.232.130", [{"port": 445, "name": "microsoft-ds"}],
+                                               [("ryan.naylor", "HollowOct31Nyt")], domain="voleur.htb")
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _real_nxc_bin_ns, _real_rc_ns
+        globals()["maybe_setup_krb5"], globals()["have"] = _real_msk, _real_have_ns
+    _krbskewok_fp = next(r for r in _krbskewok_res if r["proto"] == "reuse-smb")
+    assert any(s == "alta" and "arreglado solo" in t and "SÍ es una credencial VÁLIDA por Kerberos" in t
+               for s, t in _krbskewok_fp["findings"]), _krbskewok_fp["findings"]
+    assert not any("NO CONCLUYENTE" in t for _s, t in _krbskewok_fp["findings"]), _krbskewok_fp["findings"]
+    assert not any("probablemente incorrectos" in t for _s, t in _krbskewok_fp["findings"]), _krbskewok_fp["findings"]
+    assert any("ntpdate" in s["cmd"] for s in _krbskewok_fp["steps"]), _krbskewok_fp["steps"]
+    # Clock skew que PERSISTE incluso tras re-sincronizar (ntpdate no instalado/sin red NTP/sigue
+    # desviándose): aquí NO se debe decir "probablemente incorrectos" (NTLM y Kerberos NO han
+    # llegado a comprobar de verdad la credencial, el KDC rechaza el ticket antes de eso) — debe
+    # salir un hallazgo 'media' distinto, "NO CONCLUYENTE", con un next-step manual de ntpdate.
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    globals()["maybe_setup_krb5"] = lambda res, ip, domain, dc_host=None: True
+    globals()["have"] = lambda name: False   # ntpdate no instalado: _try_clock_sync no puede arreglarlo
+
+    def _fake_rc_skew_persists(cmd, timeout=None, **kw):
+        if "-k" in cmd:
+            return 1, ("SMB         10.129.232.130  445    DC               [-] voleur.htb\\ryan.naylor:HollowOct31Nyt "
+                       "KRB_AP_ERR_SKEW (Clock skew too great)")
+        return 1, ("SMB         10.129.232.130  445    DC               [-] voleur.htb\\ryan.naylor:HollowOct31Nyt "
+                   "STATUS_NOT_SUPPORTED (The request is not supported.)")
+    globals()["run_capture"] = _fake_rc_skew_persists
+    try:
+        _krbskewbad_res = provided_creds_check("10.129.232.130", [{"port": 445, "name": "microsoft-ds"}],
+                                                [("ryan.naylor", "HollowOct31Nyt")], domain="voleur.htb")
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _real_nxc_bin_ns, _real_rc_ns
+        globals()["maybe_setup_krb5"], globals()["have"] = _real_msk, _real_have_ns
+    _krbskewbad_fp = next(r for r in _krbskewbad_res if r["proto"] == "reuse-smb")
+    assert any(s == "media" and "NO CONCLUYENTE" in t and "clock skew" in t.lower()
+               for s, t in _krbskewbad_fp["findings"]), _krbskewbad_fp["findings"]
+    assert not any("probablemente incorrectos" in t for _s, t in _krbskewbad_fp["findings"]), _krbskewbad_fp["findings"]
+    assert any("ntpdate" in n and "-k" in n for n in _krbskewbad_fp["next"]), _krbskewbad_fp["next"]
+    assert _try_clock_sync is _real_try_sync_ns   # no se monkeypatcheó por error, solo have/run_capture
     # #46: _cc_nxc — una credencial REAL por defecto mapeada a guest se anota como guest-mapping
     # (media), NO como 'credencial por defecto válida', y no cuenta como hit.
     globals()["run_capture"] = lambda *a, **kw: (0, "SMB 10.0.0.1 445 WIN [+] WIN\\administrator:Password123 (Guest)")

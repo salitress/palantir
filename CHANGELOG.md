@@ -6,6 +6,25 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.34.1] - 2026-12-16
+
+### Fixed
+- **`_kerberos_fallback` confundía clock skew con credencial inválida** (operator-reported en
+  vivo, HTB Voleur: «ryan.naylor» con password CORRECTA). Tras un STATUS_NOT_SUPPORTED, el
+  reintento automático por Kerberos ('-k') puede chocar con KRB_AP_ERR_SKEW/'Clock skew too
+  great' (reloj local desincronizado con el DC) — el KDC rechaza el ticket ANTES de comprobar
+  la credencial, pero el código trataba CUALQUIER fallo del reintento igual: "NTLM y Kerberos
+  coinciden en rechazarla, probablemente inválida". `_try_clock_sync` (el mismo auto-ntpdate
+  que ya usa el footprint de Kerberos/puerto 88) existía en el fichero pero nunca se llamaba
+  desde aquí — si el reloj se había vuelto a desviar para cuando corre la Fase 5d (bastante más
+  tarde en el run), la sincronización de un solo tiro del principio ya no bastaba. Ahora, al
+  detectar KRB_AP_ERR_SKEW en el '-k', se re-sincroniza y se reintenta UNA vez más; si YA
+  autentica, se trata como el camino normal de "arreglado solo". Si sigue desviado incluso tras
+  eso (ntpdate no instalado, sin sudo cacheado, sin red NTP…), sale un hallazgo 'media'
+  diferenciado ("NO CONCLUYENTE" por clock skew, con next-step manual de `ntpdate`) en vez del
+  mensaje de "probablemente incorrectos" — mismo criterio que ya usaba el bloque de
+  GetUserSPNs/GetNPUsers (Kerberoast/AS-REP) para el mismo error.
+
 ## [2.34.0] - 2026-12-16
 
 Continuación del troceo de funciones gigantes que v2.32.0 dejó documentado como pendiente
