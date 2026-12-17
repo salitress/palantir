@@ -3028,24 +3028,6 @@ def base_domain(d):
     return ".".join(parts[-2:]) if len(parts) >= 2 else d
 
 
-def _resolve_early_ad_domain(extra_dom, early_domains):
-    """Dominio AD para la Fase 5d (Kerberoast/AS-REP con GetUserSPNs/GetNPUsers, 'certipy find
-    -u user@dominio') ANTES de que main() calcule los dominios "oficiales" (crt.sh/--vhost-names,
-    más abajo en el mismo run). `extra_dom` (-D/--domain o --vhost, o si no se dio ninguno el
-    FQDN del objetivo — ver _reconcile_domain) tiene PRIORIDAD sobre `early_domains`
-    (discover_domains, vía _DOM_RE): ese regex solo reconoce TLD de laboratorio (htb/local/lan/
-    thm/box/vl/corp/internal), así que un dominio real de examen (p. ej. 'medtech.com',
-    'oscp.exam'), aunque se diera explícitamente con -D o como FQDN del objetivo
-    ('dc01.medtech.com'), NUNCA entraba en `early_domains` y el cálculo caía al NetBIOS corto
-    (GetUserSPNs/GetNPUsers 'MEDTECH/user:pass' → baseDN roto, LDAP falla en silencio; #G4).
-    base_domain() reduce `extra_dom` al dominio registrable (igual que ya hace para
-    extra_domain en el resto de fases), así que tanto '-D medtech.com' como el FQDN completo del
-    objetivo dan el mismo resultado. None si no hay ni `extra_dom` ni ningún apex de laboratorio
-    en `early_domains` (sin AD conocido todavía). Puro → testeable sin red."""
-    return (base_domain(extra_dom) if extra_dom else None) or next(
-        (d for d in early_domains if base_domain(d) == d), None)
-
-
 # Zonas DNS / naming-contexts que Active Directory crea solo: DomainDnsZones y ForestDnsZones
 # (particiones de aplicación DNS), _msdcs (zona de localización de servicios) y los NC LDAP
 # Configuration/Schema. Al enumerar DNS/LDAP aparecen como FQDN (p. ej. 'DomainDnsZones.corp.local')
@@ -3061,6 +3043,25 @@ def _is_ad_dns_artifact(host):
     """True si la PRIMERA etiqueta de `host` es una zona/partición DNS autogenerada por AD
     (_AD_DNS_PARTITION_LABELS) — no es el hostname de una máquina. Puro, sin red."""
     return str(host).split(".", 1)[0].lower() in _AD_DNS_PARTITION_LABELS
+
+
+def _pick_ad_domain(domains, extra_domain=None, explicit=None):
+    """Dominio AD del objetivo, por prioridad:
+      1. `explicit` — lo que el operador dio con -D/--domain: manda siempre (un dominio real de
+         examen tipo 'medtech.com' u 'oscp.exam' puede no descubrirse solo, y un nombre de
+         certificado ajeno no debe pisarlo; #G4).
+      2. el primer candidato de `domains` (lo descubierto en el propio objetivo) que ya es
+         dominio base.
+      3. `extra_domain` como último recurso (--vhost o el objetivo dado por nombre, p. ej.
+         'dc01.oscp.exam' → 'oscp.exam'). Va DESPUÉS de lo descubierto porque --vhost puede ser
+         un vhost web sin relación con el dominio AD.
+    None si no hay ninguno (sin AD conocido todavía). Puro → testeable sin red."""
+    def _as_dom(v):
+        v = (v or "").strip().lower().rstrip(".")
+        return base_domain(v) if "." in v and not v.replace(".", "").isdigit() else None
+    return (_as_dom(explicit)
+            or next((d for d in domains if base_domain(d) == d), None)
+            or _as_dom(extra_domain))
 
 
 def _guess_dc_host(services, host, domains, ad_domain):
@@ -24530,7 +24531,7 @@ def run_one(ip, name, args, folder=None):
                 _early_domains = discover_domains(services, host)
                 if name and name not in _early_domains:
                     _early_domains = sorted(set(_early_domains) | {name})
-                _early_ad_domain = _resolve_early_ad_domain(extra_dom, _early_domains)
+                _early_ad_domain = _pick_ad_domain(_early_domains, extra_dom, getattr(args, "domain", None))
                 # FQDN del objetivo ('netbios.dominio'), para que el looteo real de smbclient (ver
                 # _loot_share/provided_creds_check) y 'certipy find -k' construyan el SPN correcto
                 # por Kerberos — operator-reported en vivo (HTB Voleur: smbclient con la IP como
@@ -24687,7 +24688,7 @@ def run_one(ip, name, args, folder=None):
         # discover_domains() corre aquí, después del footprint — con un placeholder literal
         # "DOMINIO" a rellenar a mano. Ya que lo sabemos, se lo rellena al informe (no a la
         # salida en vivo de arriba, ya impresa) en vez de dejar el placeholder para siempre.
-        ad_domain = next((d for d in domains if base_domain(d) == d), None)
+        ad_domain = _pick_ad_domain(domains, extra_dom, getattr(args, "domain", None))
         _fill_domain_placeholder(footprints, ad_domain)
     # Igual que el placeholder "DOMINIO" de arriba, pero para el next-step de Zerologon (ver
     # fp_smb): se genera con "NETBIOS-DEL-DC" porque en ese punto del run SIN credenciales no
@@ -24718,7 +24719,7 @@ def run_one(ip, name, args, folder=None):
     # protege. Solo en un DC con dominio resuelto (ver _spray_phase).
     if SPRAY_PASSWORDS:
         try:
-            ad_domain_for_spray = next((d for d in domains if base_domain(d) == d), None)
+            ad_domain_for_spray = _pick_ad_domain(domains, extra_dom, getattr(args, "domain", None))
             spray_fp = _spray_phase(ip, ad_domain_for_spray, base, services)
             if spray_fp:
                 spray_fp["phase"] = "spray"

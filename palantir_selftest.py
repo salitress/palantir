@@ -258,16 +258,19 @@ def _selftest_impl():
     assert base_domain("foo.example.co.uk") == "example.co.uk"
     assert base_domain("example.com") == "example.com"                 # TLD normal, sin tocar
 
-    # Regresión #G4: _resolve_early_ad_domain (Fase 5d, dominio para Kerberoast/AS-REP/certipy
-    # ANTES del cálculo "oficial") debe preferir extra_dom (-D/--domain o --vhost, o el FQDN del
-    # objetivo) sobre discover_domains — que solo reconoce TLD de laboratorio (_DOM_RE) y por
-    # tanto nunca ve un dominio real de examen tipo 'medtech.com'/'oscp.exam'.
-    assert _resolve_early_ad_domain("medtech.com", []) == "medtech.com"            # -D/--vhost
-    assert _resolve_early_ad_domain("dc01.medtech.com", []) == "medtech.com"       # FQDN del objetivo
-    assert _resolve_early_ad_domain(None, ["dc01.inlanefreight.htb", "inlanefreight.htb"]) == "inlanefreight.htb"  # sin -D: cae al apex de lab
-    assert _resolve_early_ad_domain(None, ["dc01.inlanefreight.htb"]) is None       # sin apex en la lista: no inventa uno
-    assert _resolve_early_ad_domain(None, []) is None                              # sin AD conocido todavía
-    assert _resolve_early_ad_domain("oscp.exam", ["dc01.inlanefreight.htb", "inlanefreight.htb"]) == "oscp.exam"   # -D gana aunque haya TLD de lab
+    # _pick_ad_domain (dominio AD para Fase 5d, bloque AD, relleno de 'DOMINIO' y spray):
+    # -D explícito > apex descubierto en el objetivo > --vhost / FQDN del objetivo (#G4).
+    assert _pick_ad_domain(["corp.local", "dc01.corp.local"], None) == "corp.local"
+    assert _pick_ad_domain([], "oscp.exam") == "oscp.exam"                          # sin nada descubierto
+    assert _pick_ad_domain([], "dc01.medtech.com") == "medtech.com"                 # objetivo dado por FQDN
+    assert _pick_ad_domain(["dc01.oscp.exam"], "dc01.oscp.exam") == "oscp.exam"     # antes: None
+    assert _pick_ad_domain([], "10.0.0.5") is None and _pick_ad_domain([], None) is None
+    assert _pick_ad_domain(["dc01.inlanefreight.htb"], None) is None                # sin apex: no inventa uno
+    # -D manda aunque se haya descubierto otro apex (p. ej. el CN de un certificado ajeno)
+    assert _pick_ad_domain(["dc01.inlanefreight.htb", "inlanefreight.htb"], "oscp.exam", "oscp.exam") == "oscp.exam"
+    # --vhost (vhost web sin relación con AD) NO pisa el dominio AD descubierto
+    assert _pick_ad_domain(["corp.local"], "dev.tienda.com") == "corp.local"
+    assert _pick_ad_domain([], None, "DC01.Medtech.Com.") == "medtech.com"          # normaliza
     assert WORDLIST_ALWAYS not in pick_wordlists(None, "quick", add_always=False)
     if Path(WORDLIST_ALWAYS).is_file():
         assert WORDLIST_ALWAYS in pick_wordlists(None, "quick")        # por defecto sí se añade
