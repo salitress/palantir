@@ -6,6 +6,33 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.35.3] - 2026-12-17
+
+### Fixed
+
+- Botín de shares SMB: los ficheros cuyo nombre no es seguro para el script de `smbclient` se
+  omiten y se cuentan aparte en el paso (antes solo se omitían los que llevaban comilla doble).
+- Botín de shares SMB: la descarga se hace por lotes. Un share con cientos de ficheros de ruta
+  larga ya no hace fallar el footprint SMB entero.
+- `run_capture`: un comando que el sistema no puede lanzar se trata como "no se pudo ejecutar"
+  en vez de interrumpir la fase.
+- Enumeración LDAP con credencial: las consultas con `ldapsearch` usan un fichero de contraseña
+  propio, sin salto de línea final (`ldapsearch -y` toma el contenido íntegro del fichero).
+- Enumeración LDAP con credencial: con pass-the-hash, contraseña vacía o sin `ldapsearch`
+  instalado ya no salta un `UnboundLocalError` que dejaba sin resultados la fase de
+  credenciales aportadas.
+
+### Docs
+
+- README (EN/ES): añadidas a la tabla de flags `-D/--domain`, `-v/--verbose` y
+  `--hide-secrets`; corregido que varios objetivos por espacio solo valen entre comillas;
+  aclarado qué no reutiliza `--resume`, qué sigue ejecutándose con `--default-creds` y que
+  `--no-html` quita todos los informes. README.es: añadida la sincronización automática del
+  reloj en Kerberos, que solo estaba en el inglés.
+- `--help`: mismas correcciones en `target` y `--no-html`.
+- CONTRIBUTING: el selftest vive en `palantir_selftest.py`; documentado el corpus golden y
+  los checks de CI (ruff, mypy).
+
 ## [2.35.2] - 2026-12-16
 
 ### Fixed

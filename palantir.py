@@ -163,7 +163,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.35.2"
+__version__ = "2.35.3"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -24146,7 +24146,8 @@ def _build_argparser():
 
     g_objetivo.add_argument("target", nargs="?",
                     help="Objetivo(s): IP, CIDR (10.10.10.0/24), rango (10.10.10.1-20), "
-                         "hostname, o varios separados por coma/espacio.")
+                         "hostname, o varios separados por coma (por espacio solo si van entre comillas, "
+                         "como un único argumento).")
     g_objetivo.add_argument("--targets", metavar="FICHERO",
                     help="Fichero con objetivos (uno por línea; admite IP/CIDR/rango/hostname, '#' comenta).")
     g_objetivo.add_argument("-o", "--outdir", default=str(default_outdir_home() / "htb"),
@@ -24414,7 +24415,8 @@ def _build_argparser():
                     help="Clave de API de NVD (gratis, nvd.nist.gov/developers/request-an-api-key) — con "
                          "--cve, sube el rate-limit de 5 a 50 peticiones/30s. Sin ella --cve funciona igual, "
                          "solo más despacio en objetivos con muchos servicios distintos.")
-    g_informe.add_argument("--no-html", action="store_true", help="No generar report.html / findings.json.")
+    g_informe.add_argument("--no-html", action="store_true", help="No generar NINGÚN informe: ni report.html ni report.md ni findings.json ni el índice "
+                                 "de objetivos (sin findings.json, un --resume posterior no puede reutilizar fases).")
     g_informe.add_argument("-v", "--verbose", action="store_true",
                     help="Eco EN VIVO del comando crudo + su salida cruda tal cual se ejecuta, "
                          "saltándose el resumen bonito (y el silencio de --jobs/listas grandes). "

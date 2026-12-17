@@ -49,7 +49,8 @@ discussing with maintainers in an issue/PR description.
 | External binaries outside apt | `nxc_bin`, `_crtsh_bin`, `_impacket_suggest_bin`, `_bin_with_sudo_fallback` |
 | Reports | `build_html`, `build_markdown`, `quick_wins`, `write_reports`, `write_index` |
 | Multi-target / parallel | `expand_targets`, `target_folders`, `run_one`/`_run_one_guarded`, `main` |
-| Self-test (no network) | `selftest` + `SELFTEST_XML` |
+| Self-test (no network) | `selftest` (thin wrapper) + `SELFTEST_XML` in `palantir.py`; the test body lives in `palantir_selftest.py` (since v2.32.0) |
+| Golden corpus (no network) | `tests/test_golden.py` + `tests/fixtures/` (real tool output, see `tests/fixtures/PROVENANCE.md`) |
 
 Every footprint function returns a dict built with `_fp(proto, title, ports)`:
 
@@ -102,8 +103,14 @@ lists of these dicts, so they render (`render_footprint`) and export
 - `python3 palantir.py --selftest` runs every pure-function test (parsers,
   classification, HTML/Markdown generation) without touching the network.
   Keep it green; add assertions whenever you touch non-trivial logic.
-- `.github/workflows/selftest.yml` runs `py_compile` + `--selftest` on every
-  push and PR.
+- `python3 tests/test_golden.py` replays **real** tool output (nxc, certipy,
+  kerbrute, snmpwalk...) through the real parsers. A parser must be anchored to
+  the tool's actual output format: when you add or change one, add a fixture
+  taken from a real run (or from the tool's source), not a format you assume.
+- `.github/workflows/selftest.yml` runs `ruff` + `mypy`, then `py_compile` +
+  `--selftest` + the golden corpus, and a build/install check, on every push
+  and PR. Run the same locally before pushing:
+  `ruff check palantir.py palantir_selftest.py tests/ && mypy palantir.py palantir_selftest.py`.
 - Testing against a real target requires an authorized lab (HTB, a CPTS/OSCP
   practice box, an engagement you have written permission for). Never run
   this against anything you don't have explicit authorization to test.
