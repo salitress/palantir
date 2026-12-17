@@ -249,6 +249,17 @@ def _selftest_impl():
     assert base_domain("hostgator.com.br") == "hostgator.com.br"       # idempotente
     assert base_domain("foo.example.co.uk") == "example.co.uk"
     assert base_domain("example.com") == "example.com"                 # TLD normal, sin tocar
+
+    # Regresión #G4: _resolve_early_ad_domain (Fase 5d, dominio para Kerberoast/AS-REP/certipy
+    # ANTES del cálculo "oficial") debe preferir extra_dom (-D/--domain o --vhost, o el FQDN del
+    # objetivo) sobre discover_domains — que solo reconoce TLD de laboratorio (_DOM_RE) y por
+    # tanto nunca ve un dominio real de examen tipo 'medtech.com'/'oscp.exam'.
+    assert _resolve_early_ad_domain("medtech.com", []) == "medtech.com"            # -D/--vhost
+    assert _resolve_early_ad_domain("dc01.medtech.com", []) == "medtech.com"       # FQDN del objetivo
+    assert _resolve_early_ad_domain(None, ["dc01.inlanefreight.htb", "inlanefreight.htb"]) == "inlanefreight.htb"  # sin -D: cae al apex de lab
+    assert _resolve_early_ad_domain(None, ["dc01.inlanefreight.htb"]) is None       # sin apex en la lista: no inventa uno
+    assert _resolve_early_ad_domain(None, []) is None                              # sin AD conocido todavía
+    assert _resolve_early_ad_domain("oscp.exam", ["dc01.inlanefreight.htb", "inlanefreight.htb"]) == "oscp.exam"   # -D gana aunque haya TLD de lab
     assert WORDLIST_ALWAYS not in pick_wordlists(None, "quick", add_always=False)
     if Path(WORDLIST_ALWAYS).is_file():
         assert WORDLIST_ALWAYS in pick_wordlists(None, "quick")        # por defecto sí se añade
@@ -1562,6 +1573,29 @@ def _selftest_impl():
     assert any(s == "media" and "NO CONCLUYENTE" in t and "clock skew" in t.lower()
                for s, t in _krbskewbad_fp["findings"]), _krbskewbad_fp["findings"]
     assert not any("probablemente incorrectos" in t for _s, t in _krbskewbad_fp["findings"]), _krbskewbad_fp["findings"]
+    # Regresión (mensaje engañoso #4 de la auditoría): "Kerberos también la rechazó →
+    # credencial probablemente incorrecta" se aplicaba a CUALQUIER fallo de '-k' que no fuera
+    # clock skew — incluido KDC_ERR_S_PRINCIPAL_UNKNOWN (SPN sin resolver, no credencial mala).
+    # _krb_reject_verdict debe distinguirlo y decir "NO CONCLUYENTE", no "probablemente
+    # incorrectos".
+    def _fake_rc_s_principal_unknown(cmd, timeout=None, **kw):
+        if "-k" in cmd:
+            return 1, ("SMB         10.129.232.130  445    DC               [-] voleur.htb\\svc_winrm:AFireInsidedeOzarctica980219afi "
+                       "KDC_ERR_S_PRINCIPAL_UNKNOWN(Server not found in Kerberos database)")
+        return 1, ("SMB         10.129.232.130  445    DC               [-] voleur.htb\\svc_winrm:AFireInsidedeOzarctica980219afi "
+                   "STATUS_NOT_SUPPORTED (The request is not supported.)")
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    globals()["maybe_setup_krb5"] = lambda res, ip, domain, dc_host=None: True
+    globals()["run_capture"] = _fake_rc_s_principal_unknown
+    try:
+        _krbnoncred_res = provided_creds_check("10.129.232.130", [{"port": 445, "name": "microsoft-ds"}],
+                                               [("svc_winrm", "AFireInsidedeOzarctica980219afi")], domain="voleur.htb")
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _real_nxc_bin_ns, _real_rc_ns
+        globals()["maybe_setup_krb5"] = _real_msk
+    _krbnoncred_fp = next(r for r in _krbnoncred_res if r["proto"] == "reuse-smb")
+    assert any(s == "media" and "NO CONCLUYENTE" in t for s, t in _krbnoncred_fp["findings"]), _krbnoncred_fp["findings"]
+    assert not any("probablemente incorrectos" in t for _s, t in _krbnoncred_fp["findings"]), _krbnoncred_fp["findings"]
     assert any("ntpdate" in n and "-k" in n for n in _krbskewbad_fp["next"]), _krbskewbad_fp["next"]
     assert _try_clock_sync is _real_try_sync_ns   # no se monkeypatcheó por error, solo have/run_capture
     # #46: _cc_nxc — una credencial REAL por defecto mapeada a guest se anota como guest-mapping
@@ -1993,6 +2027,16 @@ def _selftest_impl():
     # roasting (nxc --asreproast/--kerberoasting) y spider de contenido: parsers puros (sin red)
     assert _count_roast("$krb5asrep$23$u@DOM:abc\n$krb5tgs$23$*svc$DOM$def") == 2
     assert _count_roast("sin hashes") == 0
+
+    # Regresión #G1: GetUserSPNs/GetNPUsers con '-outputfile' vuelcan los hashes SOLO al fichero
+    # (impacket 0.13.1, GetUserSPNs.py: 'if fd is None: print(entry) else: fd.write(entry)') —
+    # stdout nunca los trae, así que contar sobre 'out' (_count_roast) siempre daba 0 aunque el
+    # fichero sí tuviera botín de verdad. _count_roast_file lee el fichero de verdad.
+    with tempfile.TemporaryDirectory() as _cr_d:
+        _cr_f = Path(_cr_d) / "kerb.txt"
+        _cr_f.write_text("$krb5tgs$23$*svc_sql$DOM$cifs~hash\n$krb5tgs$23$*svc_http$DOM$http~hash\n")
+        assert _count_roast_file(str(_cr_f)) == 2
+    assert _count_roast_file("/no/existe/kerb.txt") == 0   # el comando falló antes de escribir nada
     _spider_out = ("SMB 10.0.0.1 445 DC [*] Started spidering\n"
                    "//Finance/budget.xlsx [lastm:'2024-01-01 10:00' size:1024]\n"
                    "//Finance/creds.txt [lastm:'2024-02-02 11:00' size:64]\n"
@@ -4200,6 +4244,21 @@ def _selftest_impl():
     _fill_cred_placeholder([_fc_roast])
     assert not any("AS-REP roast (con creds)" in n or "Kerberoast (con creds)" in n for n in _fc_roast["next"]), _fc_roast["next"]
     assert any("RID cycling" in n for n in _fc_roast["next"]), _fc_roast["next"]   # el -no-pass no se toca
+
+    # Regresión #M9: _strip_redundant_roast_suggestions (llamada desde main() cuando ya hay
+    # credencial real) solo filtraba las DOS variantes de fp_ldap ("con creds") — las de
+    # _smb_ad_enum/fp_kerberos ("con credenciales válidas"/"Kerberoasting (con credenciales
+    # válidas)") sobrevivían y _fill_cred_placeholder las rellenaba SIN '-k', el mismo comando
+    # roto que todo el bloque existe para evitar.
+    _m9_fp = _fp("kerberos", "Kerberos", [])
+    _m9_fp["next"] = [
+        "impacket-GetNPUsers DOMINIO/USER:PASS -request -dc-ip 1.2.3.4 -outputfile asrep.txt   # AS-REP roast (con credenciales válidas)",
+        "impacket-GetUserSPNs DOMINIO/USER:PASS -request -dc-ip 1.2.3.4 -outputfile kerb.txt   # Kerberoast (con credenciales válidas)",
+        "impacket-GetUserSPNs DOMINIO/USER:PASS -dc-ip 1.2.3.4 -request   # Kerberoasting (con credenciales válidas)",
+        "impacket-GetNPUsers cicada.vl/ -usersfile ad_users.txt -no-pass -dc-ip 1.2.3.4   # debe sobrevivir",
+    ]
+    _strip_redundant_roast_suggestions([_m9_fp])
+    assert _m9_fp["next"] == ["impacket-GetNPUsers cicada.vl/ -usersfile ad_users.txt -no-pass -dc-ip 1.2.3.4   # debe sobrevivir"]
     # Sin ninguna credencial real (best=None), el placeholder se queda intacto — sigue siendo la
     # única guía disponible para el operador en ese caso.
     _fc_noroast = _fp("ldap", "LDAP", [389])
@@ -5236,6 +5295,58 @@ def _selftest_impl():
             _real_nxc_bin2, _real_run_capture, _real_certipy_bin)
     assert "-target" not in _krbc_cmds[0], _krbc_cmds[0]
 
+    # Regresión #G3: GetUserSPNs/GetNPUsers con '-k' (NTLM restringido en el DC) sin '-dc-host'
+    # fallan contra un DC endurecido — impacket resuelve el nombre del DC con una sesión SMB
+    # nula (utils.py: init_ldap_session/_get_machine_name), que con NTLM desactivado da "The
+    # SMB request is not supported. Probably NTLM is disabled. Try to specify ... -dc-host".
+    # Mismo dc_host que certipy ('-target', arriba) debe pasarse como '-dc-host'.
+    _krbgp_cmds, _krbgs_cmds = [], []
+    _real_impacket_suggest_g3 = globals()["_impacket_suggest_bin"]
+
+    def _fake_impacket_suggest_g3(script):
+        return {"GetNPUsers": "FAKE_GETNPUSERS_G3", "GetUserSPNs": "FAKE_GETUSERSPNS_G3"}.get(
+            script, _real_impacket_suggest_g3(script))
+
+    def _fake_ldap_krb_impacket_g3(cmd, timeout=None, quiet=False, **kw):
+        if cmd[0] == "FAKE_GETNPUSERS_G3":
+            _krbgp_cmds.append(cmd)
+            return 0, "Impacket v0.13.1"
+        if cmd[0] == "FAKE_GETUSERSPNS_G3":
+            _krbgs_cmds.append(cmd)
+            return 0, "Impacket v0.13.1"
+        if any(m in cmd for m in _ENUM_MODS):
+            return 0, "LDAP 10.129.1.255 389 DC01 [+] (enum ok)"
+        return 0, "LDAP 10.129.1.255 389 DC01 [+] cicada.vl\\Rosie.Powell:Cicada123"
+    globals()["nxc_bin"], globals()["run_capture"], globals()["_impacket_suggest_bin"] = (
+        (lambda: "FAKE_NXC"), _fake_ldap_krb_impacket_g3, _fake_impacket_suggest_g3)
+    _krbgp_res = _fp("reuse-ldap", "x", [389])
+    try:
+        _creds_enum(_krbgp_res, "FAKE_NXC", "ldap", "10.129.1.255", "Rosie.Powell", "Cicada123",
+                    False, False, True, 389, 389, None, domain="cicada.vl", use_krb=True,
+                    dc_host="dc01.cicada.vl")
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"], globals()["_impacket_suggest_bin"] = (
+            _real_nxc_bin2, _real_run_capture, _real_impacket_suggest_g3)
+    assert len(_krbgp_cmds) == 1 and len(_krbgs_cmds) == 1
+    assert "-dc-host" in _krbgp_cmds[0] and "dc01.cicada.vl" in _krbgp_cmds[0], _krbgp_cmds[0]
+    assert "-dc-host" in _krbgs_cmds[0] and "dc01.cicada.vl" in _krbgs_cmds[0], _krbgs_cmds[0]
+    assert "-k" in _krbgp_cmds[0] and "-k" in _krbgs_cmds[0]
+    _g3_gstep = next(s for s in _krbgp_res["steps"] if "FAKE_GETNPUSERS_G3" in s["cmd"])
+    assert "-dc-host dc01.cicada.vl" in _g3_gstep["cmd"]   # mostrado == ejecutado
+    # Sin dc_host conocido todavía: se omite '-dc-host' (igual que certipy arriba), nunca un
+    # placeholder inválido.
+    _krbgp_cmds.clear(); _krbgs_cmds.clear()
+    _krbgp_res2 = _fp("reuse-ldap", "x", [389])
+    globals()["nxc_bin"], globals()["run_capture"], globals()["_impacket_suggest_bin"] = (
+        (lambda: "FAKE_NXC"), _fake_ldap_krb_impacket_g3, _fake_impacket_suggest_g3)
+    try:
+        _creds_enum(_krbgp_res2, "FAKE_NXC", "ldap", "10.129.1.255", "Rosie.Powell", "Cicada123",
+                    False, False, True, 389, 389, None, domain="cicada.vl", use_krb=True)
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"], globals()["_impacket_suggest_bin"] = (
+            _real_nxc_bin2, _real_run_capture, _real_impacket_suggest_g3)
+    assert "-dc-host" not in _krbgp_cmds[0] and "-dc-host" not in _krbgs_cmds[0]
+
     # certipy find puede fallar a medio camino (Kerberos/LDAP/RPC) y CAPTURAR su propia excepción
     # en vez de relanzarla o salir con rc != 0 — bug real (operator-reported en vivo, HTB Cicada):
     # 'certipy-ad find -k' sin -target imprimía '[-] Got error: ...' y aun así terminaba con
@@ -5884,23 +5995,33 @@ def _selftest_impl():
         return _real_impacket_suggest(script)
 
     def _fake_ldap_with_getnp(cmd, timeout=None, quiet=False, **kw):
+        # impacket REAL (GetUserSPNs.py: 'if fd is None: print else: fd.write'): con -outputfile los
+        # hashes van SOLO al fichero y stdout trae únicamente la tabla de SPN (G1).
         if cmd[0] == "FAKE_GETNPUSERS":
             _getnp_cmds.append(cmd)
-            return 0, ("$krb5asrep$23$mmorgan@INLANEFREIGHT.LOCAL:hash\n"
-                       "$krb5asrep$23$ygroce@INLANEFREIGHT.LOCAL:hash")
+            Path(cmd[cmd.index("-outputfile") + 1]).write_text(
+                "$krb5asrep$23$mmorgan@INLANEFREIGHT.LOCAL:hash\n"
+                "$krb5asrep$23$ygroce@INLANEFREIGHT.LOCAL:hash\n")
+            return 0, "Impacket v0.13.1"
         if cmd[0] == "FAKE_GETUSERSPNS":
             _getspn_cmds.append(cmd)
-            return 0, "$krb5tgs$23$*svc_sql$INLANEFREIGHT.LOCAL$cifs~hash"
+            Path(cmd[cmd.index("-outputfile") + 1]).write_text("$krb5tgs$23$*svc_sql$INLANEFREIGHT.LOCAL$cifs~hash\n")
+            return 0, "ServicePrincipalName  Name  MemberOf\n----  ----  ----\ncifs/x  svc_sql"
         if any(m in cmd for m in _ENUM_MODS):
             return 0, "LDAP 10.0.0.1 389 DC01 [+] (enum ok)"
         return 0, "LDAP 10.0.0.1 389 DC01 [+] inlanefreight\\wwhite:Secret123"
 
+    import tempfile as _tf_g1
+    _g1_dir = Path(_tf_g1.mkdtemp())
+    _real_have_g1 = globals()["have"]
+    globals()["have"] = lambda name: name.startswith("FAKE_") or _real_have_g1(name)
     globals()["nxc_bin"], globals()["run_capture"], globals()["_impacket_suggest_bin"] = (
         (lambda: "FAKE_NXC"), _fake_ldap_with_getnp, _fake_getnp_suggest)
     try:
         _gres = provided_creds_check("10.0.0.1", [{"port": 389, "name": "ldap"}, {"port": 88, "name": "kerberos-sec"}],
-                                     [("wwhite", "Secret123")], domain="inlanefreight.local")
+                                     [("wwhite", "Secret123")], domain="inlanefreight.local", base=_g1_dir)
     finally:
+        globals()["have"] = _real_have_g1
         globals()["nxc_bin"], globals()["run_capture"], globals()["_impacket_suggest_bin"] = (
             _real_nxc_bin2, _real_run_capture, _real_impacket_suggest)
     assert len(_getnp_cmds) == 1
@@ -5918,6 +6039,37 @@ def _selftest_impl():
     assert "Secret123" in _kstep["cmd"]
     assert any(sev == "alta" and "2 hash(es) de AS-REP" in t for sev, t in _gfind["findings"])
     assert any(sev == "alta" and "1 hash(es) de Kerberoast" in t for sev, t in _gfind["findings"])
+
+    # Regresión (mensaje engañoso #2 de la auditoría): impacket no instalado (FileNotFoundError
+    # al lanzar GetUserSPNs/GetNPUsers) hace que run_capture devuelva rc=None — IGUAL que un
+    # timeout real — y el paso se anotaba "CORTADO por timeout" sin más. Con have() diciendo que
+    # el binario NO existe, debe ir a res["missing"] y la nota debe decir "no está instalado",
+    # nunca "timeout".
+    _real_have_g1b = globals()["have"]
+    globals()["have"] = lambda name: not name.startswith("FAKE_")   # FAKE_GETNPUSERS/FAKE_GETUSERSPNS "no instalados"
+
+    def _fake_missing_impacket(cmd, timeout=None, quiet=False, **kw):
+        if cmd[0] in ("FAKE_GETNPUSERS", "FAKE_GETUSERSPNS"):
+            return None, ""   # FileNotFoundError real (run_capture) con el binario ausente
+        if any(m in cmd for m in _ENUM_MODS):
+            return 0, "LDAP 10.0.0.1 389 DC01 [+] (enum ok)"
+        return 0, "LDAP 10.0.0.1 389 DC01 [+] inlanefreight\\wwhite:Secret123"
+    globals()["nxc_bin"], globals()["run_capture"], globals()["_impacket_suggest_bin"] = (
+        (lambda: "FAKE_NXC"), _fake_missing_impacket, _fake_getnp_suggest)
+    try:
+        _gres_missing = provided_creds_check("10.0.0.1", [{"port": 389, "name": "ldap"}, {"port": 88, "name": "kerberos-sec"}],
+                                             [("wwhite", "Secret123")], domain="inlanefreight.local")
+    finally:
+        globals()["have"] = _real_have_g1b
+        globals()["nxc_bin"], globals()["run_capture"], globals()["_impacket_suggest_bin"] = (
+            _real_nxc_bin2, _real_run_capture, _real_impacket_suggest)
+    _gfind_missing = next(r for r in _gres_missing if r["proto"] == "reuse-ldap")
+    assert "FAKE_GETNPUSERS (impacket-scripts / pip install impacket)" in _gfind_missing["missing"]
+    assert "FAKE_GETUSERSPNS (impacket-scripts / pip install impacket)" in _gfind_missing["missing"]
+    _gstep_missing = next(s for s in _gfind_missing["steps"] if "FAKE_GETNPUSERS" in s["cmd"])
+    assert "no está instalado" in _gstep_missing["note"] and "CORTADO por timeout" not in _gstep_missing["note"]
+    _kstep_missing = next(s for s in _gfind_missing["steps"] if "FAKE_GETUSERSPNS" in s["cmd"])
+    assert "no está instalado" in _kstep_missing["note"] and "CORTADO por timeout" not in _kstep_missing["note"]
 
     _getnp_cmds2, _getspn_cmds2 = [], []
 
@@ -5944,6 +6096,42 @@ def _selftest_impl():
     _gfind2 = next(r for r in _gres2 if r["proto"] == "reuse-ldap")
     assert any("FAKE_GETNPUSERS" in n and "DOMINIO" in n and "-request" in n for n in _gfind2["next"])
     assert any("FAKE_GETUSERSPNS" in n and "DOMINIO" in n and "-request" in n for n in _gfind2["next"])
+
+    # Regresión #M8: GetUserSPNs/GetNPUsers (Fase 5d) detectaban el clock skew (KRB_AP_ERR_SKEW)
+    # pero no resincronizaban ni reintentaban — a diferencia de certipy y _kerberos_fallback, que
+    # sí lo hacen. Con ntpdate instalado y funcionando, debe re-sincronizar y repetir UNA vez: si
+    # el 2º intento SÍ saca hashes, el hallazgo final debe ser el de ÉXITO, no "NO CONCLUYENTE".
+    _m8_skew_out = ("Impacket v0.13.1\n[-] Kerberos SessionError: KRB_AP_ERR_SKEW(Clock skew too great)")
+
+    def _fake_m8_skew_then_ok(cmd, timeout=None, quiet=False, **kw):
+        if cmd[0] == "FAKE_GETUSERSPNS_M8":
+            if not _fake_m8_skew_then_ok.calls["spn"]:
+                _fake_m8_skew_then_ok.calls["spn"] += 1
+                return 1, _m8_skew_out
+            Path(cmd[cmd.index("-outputfile") + 1]).write_text("$krb5tgs$23$*svc_sql$DOM$cifs~hash\n")
+            return 0, "Impacket v0.13.1"
+        if cmd[0] == "ntpdate" or (cmd[0] == "sudo" and "ntpdate" in cmd):
+            return 0, "CLOCK: time stepped by 50.0 seconds"
+        if any(m in cmd for m in _ENUM_MODS):
+            return 0, "LDAP 10.0.0.1 389 DC01 [+] (enum ok)"
+        return 0, "LDAP 10.0.0.1 389 DC01 [+] inlanefreight\\wwhite:Secret123"
+    _fake_m8_skew_then_ok.calls = {"spn": 0}
+    _real_have_m8 = globals()["have"]
+    globals()["have"] = lambda name: name == "ntpdate"
+    globals()["nxc_bin"], globals()["run_capture"], globals()["_impacket_suggest_bin"] = (
+        (lambda: "FAKE_NXC"), _fake_m8_skew_then_ok,
+        lambda script: "FAKE_GETUSERSPNS_M8" if script == "GetUserSPNs" else "FAKE_GETNPUSERS_M8")
+    try:
+        _m8_res = provided_creds_check("10.0.0.1", [{"port": 389, "name": "ldap"}, {"port": 88, "name": "kerberos-sec"}],
+                                       [("wwhite", "Secret123")], domain="inlanefreight.local")
+    finally:
+        globals()["have"] = _real_have_m8
+        globals()["nxc_bin"], globals()["run_capture"], globals()["_impacket_suggest_bin"] = (
+            _real_nxc_bin2, _real_run_capture, _real_impacket_suggest)
+    _m8_fp = next(r for r in _m8_res if r["proto"] == "reuse-ldap")
+    assert any(s == "alta" and "1 hash(es) de Kerberoast" in t for s, t in _m8_fp["findings"]), _m8_fp["findings"]
+    assert not any("NO CONCLUYENTE" in t for _s, t in _m8_fp["findings"]), _m8_fp["findings"]
+    assert any("ntpdate" in s["cmd"] for s in _m8_fp["steps"]), _m8_fp["steps"]
 
     # Regresión: MySQL/PostgreSQL en provided_creds_check() (Fase 5d) — antes esos dos protocolos
     # nunca entraban en `buckets` (_NXC_PROTO_OF no los tiene: no son protocolos de nxc), así que
@@ -8971,8 +9159,14 @@ def _selftest_impl():
         Path.is_file = lambda self: False
         assert _userenum_wordlist() is None                      # ninguna instalada: sugerencia manual
         assert _userenum_wordlist("/tmp/no-existe-de-verdad.txt") is None   # --userenum-wordlist a un fichero inexistente
+        # Regresión #M7: una ruta inexistente en --userenum-wordlist se ignoraba en SILENCIO
+        # (cae al modo automático sin avisar) — el operador creía que corría su lista grande.
+        assert _userenum_wordlist_missing_warning("/tmp/no-existe-de-verdad.txt") is not None
+        assert "/tmp/no-existe-de-verdad.txt" in _userenum_wordlist_missing_warning("/tmp/no-existe-de-verdad.txt")
         Path.is_file = lambda self: True
         assert _userenum_wordlist("/tmp/propia.txt") == "/tmp/propia.txt"   # --userenum-wordlist gana a todo lo automático
+        assert _userenum_wordlist_missing_warning("/tmp/propia.txt") is None   # ruta existente: sin aviso
+        assert _userenum_wordlist_missing_warning(None) is None                # no se pasó --userenum-wordlist
     finally:
         Path.is_file = _real_is_file
     # _kerbrute_timeout: el cap depende de CUÁL lista se use, no solo de si hay
@@ -9048,6 +9242,15 @@ def _selftest_impl():
     # _kerbrute_userenum, "de los usuarios hallados", y otra fija de fp_kerberos, "1 intento
     # por usuario YA conocido") — visto en vivo, mismo informe real que el de arriba.
     assert sum(f"-usersfile {_ad_users_path(_kb_dir)} -no-pass" in n for n in _kbres["next"]) == 1, _kbres["next"]
+    # Regresión #M6: asrep_kerbrute.txt se MEZCLA igual que ad_users.txt, no se pisa — un
+    # kerbrute compilado de master (con la detección de AS-REP) encadena varios pases
+    # (shortlist/jsmith.txt/awesome-mix) y cada uno puede volcar hashes de cuentas DISTINTAS;
+    # antes write_text() a secas dejaba solo los del ÚLTIMO pase, perdiendo los anteriores
+    # aunque sus hallazgos siguieran apuntando al mismo fichero.
+    (_kb_dir / "asrep_kerbrute.txt").write_text("$krb5asrep$23$alice@DOM:aaa\n")
+    _merge_write_asrep_hashes(_kb_dir, ["$krb5asrep$23$bob@DOM:bbb", "$krb5asrep$23$alice@DOM:aaa"])
+    assert sorted((_kb_dir / "asrep_kerbrute.txt").read_text().split()) == sorted(
+        ["$krb5asrep$23$alice@DOM:aaa", "$krb5asrep$23$bob@DOM:bbb"])   # conserva alice, añade bob, sin duplicar
     # timeroast: sugerencia MANUAL con rango de RIDs acotado (NO el 1-2^31 por defecto del
     # módulo, que puede tardar mucho/ser muy ruidoso) — nunca ejecutado por palantir.
     assert any("-M timeroast" in n and "rids=500-2000" in n for n in _kbres["next"]), _kbres["next"]
@@ -10910,6 +11113,25 @@ def _selftest_impl():
         globals()["run_capture"] = _t48_rc0
     assert _t48_kb_found2 is False and _t48_kb_partial2 is True
     assert not any("kerbrute probó" in t for _, t in _t48_kb_res2["findings"])   # cortado: sin cifra de cobertura
+
+    # Regresión: kerbrute (ropnop) aborta con "...Aborting..." por red/realm/bloqueo SIN tocar
+    # rc (sale 0, no None) ni la línea 'Done! Tested N (0 valid)' — antes esto se parseaba como
+    # un enum LIMPIO que de verdad no encontró usuarios ("0 válido(s)"), indistinguible de un
+    # pase que de verdad probó la lista entera sin acertar ninguno. Ahora debe marcarse PARCIAL
+    # y el step/nota deben decir que ABORTÓ, no "0 válidos".
+    _t48_kb_abort_out = ("KDC ERROR - Wrong Realm. Try adjusting the domain? Aborting...\n"
+                         "Done! Tested 10 usernames (0 valid) in 0.1 seconds\n")
+    globals()["run_capture"] = lambda cmd, timeout=None, quiet=False, **kw: (0, _t48_kb_abort_out)
+    try:
+        _t48_kb_res3 = _fp("kerberos", "Kerberos", [])
+        _t48_kb_found3, _t48_kb_partial3 = _kerbrute_run_pass(
+            _t48_kb_res3, "kerbrute", "10.0.0.1", "corp.local", "/tmp/fake_wl3.txt", None)
+    finally:
+        globals()["run_capture"] = _t48_rc0
+    assert _t48_kb_found3 is False and _t48_kb_partial3 is True   # abortado = PARCIAL, no "0 válidos" real
+    assert not any("kerbrute probó" in t for _, t in _t48_kb_res3["findings"])   # la cifra "0 valid" NO se reporta
+    _t48_kb_abort_step = next(s for s in _t48_kb_res3["steps"] if "userenum" in s["cmd"])
+    assert "ABORTADO" in _t48_kb_abort_step["note"] and "realm" in _t48_kb_abort_step["note"].lower()
 
     # cc_oracle: SID descubierto por sidguesser + credencial por defecto válida (scott/tiger).
     def _t48_oracle_rc(cmd, timeout=None, **kw):
