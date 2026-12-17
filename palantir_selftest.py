@@ -19,6 +19,13 @@ mypy ignore_errors) en vez de pedirle las mismas garantías estáticas que a un 
 
 def _selftest_impl():
     import tempfile
+
+    def _nxl(mod, msg, proto_port="445", host="DC01"):
+        """Línea con el formato REAL del logger de nxc (nxc/logger.py v1.5.1): nombre del módulo en
+        MAYÚSCULAS, cortado a 8 car. + '...' si mide más de 11, luego IP, puerto, host y mensaje."""
+        n = mod.upper()
+        n = n[:8] + "..." if len(n) > 11 else n
+        return f"{n:<11} 10.10.11.222    {proto_port:<6} {host:<16} {msg}"
     with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False) as f:
         f.write(SELFTEST_XML.replace("open/>", "open/>&#x1;"))          # cuela un char inválido
         tmp = f.name
@@ -2247,7 +2254,9 @@ def _selftest_impl():
 
     def _fake_ldap_rc(cmd, timeout=None, **kw):
         if "-M" in cmd and "get-desc-users" in cmd:
-            return 0, "LDAP 10.0.0.1 389 DC [+] User: svc_backup Desc: Password: B4ckup2024!"
+            return 0, ("LDAP        10.0.0.1  389  DC  [+] dom\\: (null auth)\n"
+                       + _nxl("get-desc-users", "[*] Found following users: ", "389") + "\n"
+                       + _nxl("get-desc-users", "User: svc_backup description: Password: B4ckup2024!", "389"))
         if cmd[1] == "ldap" and cmd[-1] == "--pass-pol":
             return 0, ("LDAP 10.0.0.1 389 DC [+] Dumping password info for domain: DOM\n"
                        "LDAP 10.0.0.1 389 DC  Minimum password length: 8\n"
@@ -9480,13 +9489,13 @@ def _selftest_impl():
 
     # ── Tests de los nuevos parsers de módulos OSCP-safe (ninguna red, solo cadenas) ──────
     # _nxc_split_by_module + _nxc_payload_lines son la base; el resto llama a payload_lines.
-    _mix_out = ("SMB   10.0.0.1  445  WIN  [*] Banner nxc\n"
-                "gpp_auto... 10.0.0.1 445 WIN [*] Searching SYSVOL\n"
-                "gpp_auto... 10.0.0.1 445 WIN Usernames: ['AdminLocal']\n"
-                "gpp_auto... 10.0.0.1 445 WIN Passwords: ['Winter2024!']\n"
-                "reg-winl... 10.0.0.1 445 WIN DefaultUserName: Operator\n"
-                "reg-winl... 10.0.0.1 445 WIN DefaultPassword: P@ssw0rd\n"
-                "runasppl   10.0.0.1 445 WIN RunAsPPL enabled\n")
+    _mix_out = ("SMB         10.10.11.222    445    DC01             [*] Banner nxc\n"
+                + _nxl("gpp_autologin", "[*] Searching SYSVOL") + "\n"
+                + _nxl("gpp_autologin", "Usernames: ['AdminLocal']") + "\n"
+                + _nxl("gpp_autologin", "Passwords: ['Winter2024!']") + "\n"
+                + _nxl("reg-winlogon", "DefaultUserName: Operator") + "\n"
+                + _nxl("reg-winlogon", "DefaultPassword: P@ssw0rd\x00") + "\n"   # REG_SZ con su NUL final, tal cual lo imprime el módulo
+                + _nxl("runasppl", "RunAsPPL enabled") + "\n")
     _mods = ("gpp_autologin", "reg-winlogon", "runasppl")
     _per = _nxc_split_by_module(_mix_out, _mods)
     assert "Usernames:" in _per["gpp_autologin"] and "Passwords:" in _per["gpp_autologin"]
@@ -9501,68 +9510,138 @@ def _selftest_impl():
 
     # reg-winlogon: DefaultUser/DefaultPassword extraídos como dict
     _rw = _parse_reg_winlogon(_per["reg-winlogon"])
-    assert _rw["DefaultUserName"] == "Operator" and _rw["DefaultPassword"] == "P@ssw0rd"
+    assert _rw["DefaultUserName"] == "Operator" and _rw["DefaultPassword"] == "P@ssw0rd"   # sin el NUL final (antes _pool_add la descartaba)
 
     # runasppl: enabled → True; disabled → False; sin línea → None
     assert _parse_runasppl(_per["runasppl"]) is True
-    assert _parse_runasppl("runasppl 1.1.1.1 445 H RunAsPPL disabled") is False
+    assert _parse_runasppl(_nxl("runasppl", "RunAsPPL disabled")) is False
     assert _parse_runasppl("") is None
 
-    # eventlog_creds: pares Username:/Password: consecutivos
-    _ev_out = ("eventlog... 1.1.1.1 445 H Credentials found! net use \\\\srv /u:bob /p:Summer24\n"
-               "eventlog... 1.1.1.1 445 H Username: bob\n"
-               "eventlog... 1.1.1.1 445 H Password: Summer24\n")
-    assert _parse_eventlog_creds(_ev_out) == [("bob", "Summer24")]
+    # eventlog_creds: cada acierto = 'Credentials found! <línea>' + Username:/Password: SOLO si su grupo
+    # casó (eventlog_creds.py). Un acierto con solo contraseña (6+ car.) ya no desplaza los pares siguientes.
+    _ev_out = "\n".join([
+        _nxl("eventlog_creds", "Credentials found! C:\\tools\\app.exe -p Sup3rS3cret"),
+        _nxl("eventlog_creds", "Password: Sup3rS3cret"),
+        _nxl("eventlog_creds", "Credentials found! net use \\\\srv\\share /user:corp\\bob Summer24"),
+        _nxl("eventlog_creds", "Username: corp\\bob"),
+        _nxl("eventlog_creds", "Password: Summer24"),
+        _nxl("eventlog_creds", "Credentials found! tool.exe -u onlyuser")])
+    assert _parse_eventlog_creds(_ev_out) == [("corp\\bob", "Summer24")], _parse_eventlog_creds(_ev_out)
 
-    # powershell_history: C:\path [ KW1 KW2 ] por fichero con palabras sensibles
-    _ps_out = ("powershe... 1.1.1.1 445 H C:\\Users\\alice\\...\\ConsoleHost_history.txt [ PASSWORD KEY ]\n"
-               "powershe... 1.1.1.1 445 H \\tInvoke-WebRequest -Uri http://x -Headers @{Authorization='Bearer xyz'}\n")
+    # powershell_history: 'C:\<ruta> [ KW1 KW2 ]' por fichero con palabras sensibles; la ruta puede llevar
+    # ESPACIOS (perfil 'John Doe'); las líneas del historial salen como '\t<línea>'.
+    _ps_out = "\n".join([
+        _nxl("powershell_history", "C:\\Users\\John Doe\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\ConsoleHost_history.txt [ PASSW KEY ]"),
+        _nxl("powershell_history", "\tInvoke-WebRequest -Uri http://x -Headers @{Authorization='Bearer xyz'}"),
+        _nxl("powershell_history", "C:\\Users\\alice\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\ConsoleHost_history.txt")])
     _ph = _parse_powershell_history(_ps_out)
-    assert len(_ph) == 1 and _ph[0][0].startswith("C:\\Users\\alice") and set(_ph[0][1]) == {"PASSWORD", "KEY"}
+    assert len(_ph) == 1 and _ph[0][0].startswith("C:\\Users\\John Doe\\") and set(_ph[0][1]) == {"PASSW", "KEY"}, _ph
 
     # winscp: parser multi-session con separadores '======='
-    _wsc_out = ("winscp     1.1.1.1 445 H =======prod-ftp=======\n"
-                "winscp     1.1.1.1 445 H HostName: ftp.corp.local\n"
-                "winscp     1.1.1.1 445 H UserName: svc_backup\n"
-                "winscp     1.1.1.1 445 H Password: Welcome1\n")
+    _wsc_out = "\n".join([_nxl("winscp", "=======prod-ftp======="), _nxl("winscp", "HostName: ftp.corp.local"),
+                          _nxl("winscp", "UserName: svc_backup"), _nxl("winscp", "Password: Welcome1")])
     _ws = _parse_winscp(_wsc_out)
     assert _ws == [("prod-ftp", "ftp.corp.local", "svc_backup", "Welcome1")]
 
-    # rdcman: BUG real — asumía los 3 campos en UNA línea; el formato real (como sus hermanos
-    # dploot winscp/mremoteng/putty) es UNA línea highlight() por campo.
-    _rdc_out = ("rdcman     1.1.1.1 445 H Server: srv-rdp.corp.local\n"
-                "rdcman     1.1.1.1 445 H Username: svc_rdp\n"
-                "rdcman     1.1.1.1 445 H Password: P@ssw0rd!\n")
-    assert _parse_rdcman(_rdc_out) == [("svc_rdp", "P@ssw0rd!", "srv-rdp.corp.local")]
-    assert _parse_rdcman("rdcman 1.1 445 H profileName=P server=S username=U password=P") == []  # formato viejo (incorrecto), ya no debe matchear nada
+    # rdcman (v1.5.1): UNA línea por credencial '[winuser][perfil] servidor - user:pass' (o sin servidor);
+    # empieza por '[' → antes _nxc_payload_lines la descartaba como banner.
+    _rdc_out = "\n".join([
+        _nxl("rdcman", "[alice][prod] srv-rdp.corp.local - CORP\\svc_rdp:P@ss:w0rd!"),
+        _nxl("rdcman", "[alice][prod] srv-rdp.corp.local - CORP\\svc_rdp:P@ss:w0rd!"),   # repetida (dos bucles del módulo)
+        _nxl("rdcman", "[alice][cred2] svc_other:Pw2")])
+    assert _parse_rdcman(_rdc_out) == [("svc_rdp", "P@ss:w0rd!", "srv-rdp.corp.local"), ("svc_other", "Pw2", "")]
+    assert _parse_rdcman(_nxl("rdcman", "Server: S")) == []   # el formato inventado de antes ya no casa
 
-    # veeam: sin ningún test previo (hueco de cobertura cerrado, sin bug encontrado) — formato
-    # real citado: log.highlight(f'{Description}: {UserName}:{Password}'), sin espacios en
-    # torno al colon interno que separa user de pass.
-    _veeam_out = ("veeam      1.1.1.1 445 H VeeamBackupSvc: svc_backup:Welcome1\n"
-                  "veeam      1.1.1.1 445 H MS SQL Server (DESKTOP-ABC\\SQLEXPRESS): sa:toor\n")
-    assert _parse_veeam(_veeam_out) == [
-        ("svc_backup", "Welcome1", "VeeamBackupSvc"),
-        ("sa", "toor", "MS SQL Server (DESKTOP-ABC\\SQLEXPRESS)"),
-    ]
+    # veeam (v1.5.1): TABLA 'Username Password Description' + separador + filas f"{u:<40} {p:<40} {d}"
+    _veeam_out = "\n".join([
+        _nxl("veeam", f"{'Username':<40} {'Password':<40} Description"),
+        _nxl("veeam", f"{'--------':<40} {'--------':<40} -----------"),
+        _nxl("veeam", f"{'svc_backup':<40} {'Welcome1':<40} Veeam service account"),
+        _nxl("veeam", f"{'sa':<40} {'toor':<40} ")])
+    assert _parse_veeam(_veeam_out) == [("svc_backup", "Welcome1", "Veeam service account"), ("sa", "toor", "")], _parse_veeam(_veeam_out)
+
+    # mremoteng (v1.5.1): f"{name}:{host} - {domain}\\{username}:{password}"
+    _mr_out = "\n".join([
+        _nxl("mremoteng", "[*] Found confCons.xml file: Users\\alice\\AppData\\Roaming\\mRemoteNG\\confCons.xml"),
+        _nxl("mremoteng", "Srv RDP: RDP://10.0.0.5:3389 - CORP\\admin:Pa:ss"),
+        _nxl("mremoteng", "web01:  - web01\\bob:x y")])
+    assert _parse_mremoteng(_mr_out) == [("admin", "Pa:ss", "10.0.0.5"), ("bob", "x y", "")], _parse_mremoteng(_mr_out)
+
+    # putty (v1.5.1): bloque de clave privada vs bloque de credenciales de PROXY (no es una clave SSH)
+    _pu_out = "\n".join([
+        _nxl("putty", '[+] Private key found for user "alice", saved to /root/.nxc/modules/PuTTY/k.sec'),
+        _nxl("putty", "Sessionname: s1"), _nxl("putty", "Host: h1:22"), _nxl("putty", "Protocol: ssh"),
+        _nxl("putty", '[+] Found proxy credentials for user "alice"'),
+        _nxl("putty", "Sessionname: s2"), _nxl("putty", "Host: h2:22"), _nxl("putty", "Protocol: ssh"),
+        _nxl("putty", "Proxy Host: px:8080"), _nxl("putty", "Proxy Username: pu"), _nxl("putty", "Proxy Password: pp")])
+    assert _parse_putty_sessions(_pu_out) == [("s1", "h1:22", "ssh")]
+    assert _parse_putty_proxy(_pu_out) == [("s2", "px:8080", "pu", "pp")]
 
     # keepass_discover: procesos + ficheros
-    _kp_out = ('keepass_... 1.1.1.1 445 H Found process "KeePass.exe" with PID 1234 (user alice)\n'
-               "keepass_... 1.1.1.1 445 H Found C:\\Users\\alice\\Documents\\passwords.kdbx\n")
+    _kp_out = "\n".join([_nxl("keepass_discover", 'Found process "KeePass.exe" with PID 1234 (user alice)'),
+                         _nxl("keepass_discover", "Found C:\\Users\\alice\\Documents\\passwords.kdbx")])
     _kp = _parse_keepass_discover(_kp_out)
     assert _kp["processes"] == [("KeePass.exe", "1234", "alice")]
     assert _kp["files"] == ["C:\\Users\\alice\\Documents\\passwords.kdbx"]
 
     # bitlocker / uac / install_elevated / spooler / printnightmare / remove-mic / ntlmv1
-    assert _parse_bitlocker("bitlocker 1.1 445 H BitLocker is enabled on drive C: (Encryption Method: XTS_AES_256)\n"
-                            "bitlocker 1.1 445 H BitLocker is disabled on drive D:") == [("C:", True), ("D:", False)]
-    assert _parse_uac("uac 1.1 445 H UAC Status: 0 (UAC Disabled)") is False
-    assert _parse_uac("uac 1.1 445 H UAC Status: 1 (UAC Enabled)") is True
-    assert _parse_install_elevated("install_... 1.1 445 H AlwaysInstallElevated Status: 1 (Enabled)") == 2
-    assert _parse_install_elevated("install_... 1.1 445 H AlwaysInstallElevated Status: 0 (Disabled)") == 0
-    assert _parse_spooler("spooler 1.1 445 H Spooler service enabled") is True
-    assert _parse_printnightmare("printni... 1.1 445 H Vulnerable, next step https://github.com/ly4k/PrintNightmare") is True
-    assert _parse_remove_mic("remove-... 1.1 445 H Potentially vulnerable to CVE-2019-1040, next step: ...") is True
+    assert _parse_bitlocker(_nxl("bitlocker", "BitLocker is enabled on drive C: (Encryption Method: XTS_AES_256)") + "\n"
+                            + _nxl("bitlocker", "BitLocker is disabled on drive D:")) == [("C:", True), ("D:", False)]
+    assert _parse_uac(_nxl("uac", "UAC Status: 0 (UAC Disabled)")) is False
+    assert _parse_uac(_nxl("uac", "UAC Status: 1 (UAC Enabled)")) is True
+    assert _parse_install_elevated(_nxl("install_elevated", "AlwaysInstallElevated Status: 1 (Enabled)")) == 2
+    assert _parse_install_elevated(_nxl("install_elevated", "AlwaysInstallElevated Status: 0 (Disabled)")) == 0
+    assert _parse_spooler(_nxl("spooler", "Spooler service enabled")) is True
+    assert _parse_printnightmare(_nxl("printnightmare", "Vulnerable, next step https://github.com/ly4k/PrintNightmare")) is True
+    assert _parse_remove_mic(_nxl("remove-mic", "Potentially vulnerable to CVE-2019-1040, next step: ...")) is True
+    # ntlmv1 (ntlmv1.py v1.5.1): SOLO imprime con nivel 0-2 → 'NTLMv1 allowed on: <host> - LmCompatibilityLevel = N'
+    assert _parse_ntlmv1(_nxl("ntlmv1", "NTLMv1 allowed on: 10.10.11.222 - LmCompatibilityLevel = 2")) is True
+    assert _parse_ntlmv1(_nxl("ntlmv1", "[*] algo")) is None and _parse_ntlmv1("") is None   # sin línea ≠ "no vulnerable"
+    assert _parse_ntlmv1("NTLMv1 supported") is None   # el formato inventado de antes ya no casa
+
+    # gpp_privileges (SMB, gpp_privileges.py v1.5.1): '[+] Privileges extracted from <ruta>:' + '<Priv>: a, b'
+    _gpp_out = "\n".join([
+        "SMB         10.10.11.222    445    DC01             [+] corp.local\\bob:Pw",
+        _nxl("gpp_privileges", "[*] Searching for GptTmpl.inf files"),
+        _nxl("gpp_privileges", "[+] Privileges extracted from corp.local/Policies/{31B2F340-016D-11D2-945F-00C04FB984F9}/MACHINE/Microsoft/Windows NT/SecEdit/GptTmpl.inf:"),
+        _nxl("gpp_privileges", "SeDebugPrivilege: Administrators, svc_dbg"),
+        _nxl("gpp_privileges", "SeNetworkLogonRight: Everyone, BUILTIN\\Remote Desktop Users")])
+    _gper = _nxc_split_by_module(_gpp_out, ("gpp_privileges",))["gpp_privileges"]
+    assert _parse_gpp_privileges(_gper) == [("SeDebugPrivilege", ["Administrators", "svc_dbg"]),
+                                            ("SeNetworkLogonRight", ["Everyone", "BUILTIN\\Remote Desktop Users"])]
+    _gres, _gseen = {"findings": []}, set()
+    assert _gpp_priv_findings(_gres, "bob", _gper, _gseen) is True
+    assert any(sv == "alta" and "SeDebugPrivilege" in t and t.startswith("SMB (cred bob)") for sv, t in _gres["findings"])
+    assert any(sv == "info" and "SeNetworkLogonRight" in t for sv, t in _gres["findings"])
+    assert _gpp_priv_findings(_gres, "bob", _gper, _gseen) is True and len(_gres["findings"]) == 2   # dedup por _add_once
+    # y ya NO va en el lote LDAP (módulo SMB: nxc abortaría el lote entero)
+    assert _nxc_bad_module(" Module GPP_PRIVILEGES is not supported for protocol ldap", ("dump-computers", "gpp_privileges")) == "gpp_privileges"
+
+    # get-desc-users: SOLO las descripciones cuentan; la línea de login con 'Password' en la contraseña NO
+    _gd_out = "\n".join([
+        "LDAP        10.10.11.222    389    DC01             [+] corp.local\\bob:Password123!",
+        _nxl("get-desc-users", "[+] Found following users: ", "389"),
+        _nxl("get-desc-users", "User: Administrator description: Built-in account", "389"),
+        _nxl("get-desc-users", "User: svc_backup description: Password: B4ckup2024!", "389")])
+    assert _desc_users_hits(_gd_out) == [("svc_backup", "Password: B4ckup2024!")], _desc_users_hits(_gd_out)
+    assert _desc_users_hits("LDAP 10.0.0.1 389 DC [+] corp.local\\bob:Password123!\n"
+                            + _nxl("get-desc-users", "User: Administrator description: Built-in account", "389")) == []
+
+    # ms17-010 / smbghost / webdav: 'no pudo comprobar' ≠ 'no vulnerable'
+    assert _nxc_unchecked("ms17-010", _nxl("ms17-010", "[-] 10.10.11.222 Unable to detect if this host is vulnerable")) is not None
+    assert _nxc_unchecked("ms17-010", _nxl("ms17-010", "[-] 10.10.11.222 does NOT appear vulnerable")) is None
+    assert _nxc_unchecked("smbghost", _nxl("smbghost", "[-] Error while connecting to host: timed out")) is not None
+    assert _nxc_unchecked("webdav", _nxl("webdav", "[-] Error enumerating WebDAV: STATUS_ACCESS_DENIED")) is not None
+    assert _nxc_unchecked("webdav", _nxl("webdav", "WebClient Service enabled on: 10.10.11.222")) is None
+    _ur = {"findings": []}
+    assert _unchecked_finding(_ur, "webdav", _nxl("webdav", "[-] Error enumerating WebDAV: STATUS_ACCESS_DENIED")) is True
+    assert _ur["findings"][0][0] == "info" and "NO CONCLUYENTE" in _ur["findings"][0][1]
+    assert _unchecked_finding(_ur, "webdav", "") is False
+
+    # daclread: 'SID not found' = no leyó ninguna DACL (no es 'sin derechos')
+    assert _daclread_unresolved(_nxl("daclread", "[-] Principal SID not found in LDAP (bob@corp.local)", "389")) == ["Principal SID not found in LDAP (bob@corp.local)"]
+    assert _daclread_unresolved(_nxl("daclread", "[-] Target SID not found in LDAP (Domain Admins)", "389")) == ["Target SID not found in LDAP (Domain Admins)"]
+    assert _daclread_unresolved(_nxl("daclread", "ACE[0] info", "389")) == []
 
     # ── Privesc Windows offline (--winpeas): distila señales de formato ESTABLE (la tabla de
     # 'whoami /priv', el valor de registro AlwaysInstallElevated, la ruta de imagen del servicio),
@@ -9747,47 +9826,69 @@ def _selftest_impl():
     assert any("NOPASSWD" in t and "find" in t for _s, t in _lpe_f), _lpe_f                       # lo de antes sigue saliendo
 
     # enum_cve
-    _cve_out = ("enum_cve 1.1 445 H CVE-2021-34527 - PrintNightmare - Vulnerable\n"
-                "enum_cve 1.1 445 H CVE-2022-26925 - PetitPotam-like - Vulnerable\n")
+    _cve_out = (_nxl("enum_cve", "CVE-2021-34527 - PrintNightmare - Vulnerable") + "\n"
+                + _nxl("enum_cve", "CVE-2022-26925 - PetitPotam-like - Vulnerable") + "\n")
     _cves = _parse_enum_cve(_cve_out)
     assert ("CVE-2021-34527", "Vulnerable") in _cves and ("CVE-2022-26925", "Vulnerable") in _cves
 
     # dump-computers / get-info-users / get-userPassword / subnets
-    assert _parse_dump_computers("dump-co... 1.1 389 H DC01.htb.local  10.0.0.1  Windows Server 2022\n"
-                                  "dump-co... 1.1 389 H WS01.htb.local  10.0.0.5  Windows 10") == [
-        ("DC01.htb.local", "10.0.0.1", "Windows Server 2022"),
-        ("WS01.htb.local", "10.0.0.5", "Windows 10"),
+    # dump-computers (v1.5.1): f"{dNSHostName} ({operatingSystem})" — sin IP
+    assert _parse_dump_computers(_nxl("dump-computers", "[+] Found the following computers:", "389") + "\n"
+                                 + _nxl("dump-computers", "DC01.htb.local (Windows Server 2022)", "389") + "\n"
+                                 + _nxl("dump-computers", "WS01.htb.local (Windows 10)", "389")) == [
+        ("DC01.htb.local", "", "Windows Server 2022"),
+        ("WS01.htb.local", "", "Windows 10"),
     ]
-    assert _parse_get_info_users("get-inf... 1.1 389 H User: admin                Info: password=Welcome1 (old)") \
+    assert _parse_get_info_users(_nxl("get-info-users", "User: admin                Info: password=Welcome1 (old)", "389")) \
         == [("admin", "password=Welcome1 (old)")]
-    assert _parse_get_user_password("get-use... 1.1 389 H User: svc_legacy userPassword: SuperSecret!") \
+    assert _parse_get_user_password(_nxl("get-userPassword", "User: svc_legacy userPassword: SuperSecret!", "389")) \
         == [("svc_legacy", "SuperSecret!")]
-    _sites, _snets = _parse_subnets('subnets  1.1 389 H Site "HQ" (Subnet:10.0.0.0/24) (description:"HQ Site")')
+    _sites, _snets = _parse_subnets(_nxl("subnets", 'Site "HQ" (Subnet:10.0.0.0/24) (description:"HQ Site")', "389"))
     assert "HQ" in _sites and "10.0.0.0/24" in _snets
 
     # enum_ca con ESC8
-    _ca_out = ("enum_ca    1.1.1.1 445 H Active Directory Certificate Services Found.\n"
-                "enum_ca    1.1.1.1 445 H http://ca01/certsrv/certfnsh.asp\n"
-                "enum_ca    1.1.1.1 445 H Web enrollment found on HTTP (ESC8).\n")
+    _ca_out = "\n".join([_nxl("enum_ca", "Active Directory Certificate Services Found."),
+                         _nxl("enum_ca", "http://ca01/certsrv/certfnsh.asp"),
+                         _nxl("enum_ca", "Web enrollment found on HTTP (ESC8).")])
     _ca = _parse_enum_ca(_ca_out)
     assert _ca["found"] and _ca["esc8"] and "http://ca01/certsrv/certfnsh.asp" in _ca["urls"]
 
     # ioxidresolver
-    assert _parse_ioxidresolver("ioxidre... 1.1.1.1 445 H Address: 192.168.99.5\n"
-                                 "ioxidre... 1.1.1.1 445 H Address: 10.0.5.1") == ["192.168.99.5", "10.0.5.1"]
+    # ioxidresolver: el módulo imprime la dirección CON el NUL final del NDR
+    assert _parse_ioxidresolver(_nxl("ioxidresolver", "Address: 192.168.99.5\x00") + "\n"
+                                + _nxl("ioxidresolver", "Address: 10.0.5.1\x00")) == ["192.168.99.5", "10.0.5.1"]
 
-    # MSSQL: enum_logins / enum_impersonate
-    _el_out = ("enum_log... 1.1 1433 H Login Name                          Type            Status\n"
-                "enum_log... 1.1 1433 H ----------                          ----            ------\n"
-                "enum_log... 1.1 1433 H sa                                  SQL Login       sysadmin: enabled")
+    # MSSQL (v1.5.1): enum_logins = tabla; enum_impersonate/enum_links = '[+] cabecera' + '[*]   - item'
+    _dagrp = "CORP\\Domain Admins"
+    _el_out = "\n".join([
+        _nxl("enum_logins", "[*] Enumerated logins", "1433"),
+        _nxl("enum_logins", f"{'Login Name':<35} {'Type':<15} Status", "1433"),
+        _nxl("enum_logins", f"{'----------':<35} {'----':<15} ------", "1433"),
+        _nxl("enum_logins", f"{'sa':<35} {'SQL User':<15} ENABLED", "1433"),
+        _nxl("enum_logins", f"{_dagrp:<35} {'Windows Group':<15} ENABLED", "1433"),
+        _nxl("enum_logins", f"{'cert_login':<35} {'Certificate Login':<15} DISABLED", "1433")])   # desborda la columna: 1 solo espacio
     _rows = _parse_enum_logins(_el_out)
-    assert any("sa" == r[0] and "sysadmin" in r[2] for r in _rows)
-    assert _parse_enum_impersonate("enum_imp... 1.1 1433 H Users with impersonation rights:\n"
-                                    "enum_imp... 1.1 1433 H dbo\n"
-                                    "enum_imp... 1.1 1433 H sql_admin") == ["dbo", "sql_admin"]
+    assert _rows == [("sa", "SQL User", "ENABLED"), ("CORP\\Domain Admins", "Windows Group", "ENABLED"),
+                     ("cert_login", "Certificate Login", "DISABLED")], _rows
+    assert _parse_enum_impersonate(_nxl("enum_impersonate", "[+] Users with impersonation rights:", "1433") + "\n"
+                                   + _nxl("enum_impersonate", "[*]   - dbo", "1433") + "\n"
+                                   + _nxl("enum_impersonate", "[*]   - sql_admin", "1433")) == ["dbo", "sql_admin"]
+    assert _parse_enum_impersonate(_nxl("enum_impersonate", "[-] No users with impersonation rights found.", "1433")) == []
+    assert _parse_enum_links(_nxl("enum_links", "[+] Linked servers found:", "1433") + "\n"
+                             + _nxl("enum_links", "[*]   - SQL01\\EXPRESS", "1433") + "\n"
+                             + _nxl("enum_links", "[*]   - LINKED02", "1433") + "\n"
+                             + _nxl("enum_links", "[*] Linked server: LINKED02", "1433") + "\n"
+                             + _nxl("enum_links", "[*]   - Local login: sa", "1433") + "\n"
+                             + _nxl("enum_links", "[*]   - Remote login: sa", "1433")) == ["SQL01\\EXPRESS", "LINKED02"]
+    assert _parse_enum_links(_nxl("enum_links", "[-] No linked servers found.", "1433")) == []
+    # mssql_cbt (solo rama de desarrollo de nxc): los 4 textos reales
+    assert _parse_mssql_cbt(_nxl("mssql_cbt", "TLS not required: Channel Binding Token NOT REQUIRED", "1433")) is True
+    assert _parse_mssql_cbt(_nxl("mssql_cbt", "Connection successful: Channel Binding Token NOT REQUIRED", "1433")) is True
+    assert _parse_mssql_cbt(_nxl("mssql_cbt", "Connection failed: Channel Binding Token REQUIRED", "1433")) is False
+    assert _parse_mssql_cbt(_nxl("mssql_cbt", "Local auth: CANNOT check Channel Binding Token configuration", "1433")) is None
 
     # Gating en _dump_sam_lsa: RunAsPPL enabled → sugiere nanodump/handlekatz/procdump como MANUAL
-    _ppl_out_batched = ("runasppl   1.1.1.1 445 H RunAsPPL enabled\n")
+    _ppl_out_batched = _nxl("runasppl", "RunAsPPL enabled") + "\n"
     _real_nxc_bin_g, _real_rc_g = globals()["nxc_bin"], run_capture
     def _fake_ppl_run(cmd, timeout=None, quiet=False, **kw):
         if "--sam" in cmd: return 0, ""
