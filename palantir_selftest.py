@@ -10733,8 +10733,10 @@ def _selftest_impl():
 
     def _t48_mk_smtp(vcode):
         class _T48Smtp:
-            def __init__(self, ip, port, timeout=None):
+            def __init__(self, ip=None, port=None, timeout=None, **kw):
                 self.esmtp_features = {"auth": ""}   # AUTH anunciado, SIN starttls
+            def connect(self, ip, port):
+                return (220, b"mx ESMTP OpenSMTPD 6.6.1")   # el saludo 220 lleva la versión
             def ehlo(self, name):
                 return (250, b"Hello")
             def verify(self, user):
@@ -10752,6 +10754,21 @@ def _selftest_impl():
     assert any(sev == "media" and "AUTH ofrecido SIN STARTTLS" in t for sev, t in _t48_smtp_res["findings"])
     assert any(sev == "media" and "VRFY habilitado" in t for sev, t in _t48_smtp_res["findings"])
     assert any("smtp-user-enum -M VRFY" in n for n in _t48_smtp_res["next"])
+    # saludo 220 → cruce versión→CVE (antes se descartaba y el texto del EHLO no llevaba versión)
+    assert any("OpenSMTPD" in t and "CVE" in t for _, t in _t48_smtp_res["findings"]), _t48_smtp_res["findings"]
+    # 465 = TLS implícito → SMTP_SSL (no el SMTP en claro, que siempre fallaba)
+    _t48_used = []
+    _t48_ssl0 = smtplib.SMTP_SSL
+    class _T48SmtpSSL(_t48_mk_smtp(250)):
+        def __init__(self, *a, **kw):
+            _t48_used.append("ssl")
+            super().__init__(*a, **kw)
+    smtplib.SMTP, smtplib.SMTP_SSL = _t48_mk_smtp(250), _T48SmtpSSL
+    try:
+        fp_smtp("10.0.0.6", [{"port": 465}], [], {}, False)
+    finally:
+        smtplib.SMTP, smtplib.SMTP_SSL = _t48_smtp_cls0, _t48_ssl0
+    assert _t48_used == ["ssl"], _t48_used
 
     with tempfile.TemporaryDirectory() as _t48_smtp_d:
         _t48_smtp_wl = Path(_t48_smtp_d) / "names.txt"
@@ -10772,6 +10789,24 @@ def _selftest_impl():
     assert any(sev == "info" and "no sirve para enumerar usuarios" in t for sev, t in _t48_smtp_res2["findings"])
     assert any(sev == "media" and "jdoe@corp.local" in t and "asmith@corp.local" in t for sev, t in _t48_smtp_res2["findings"])
     assert any("rockyou.txt -f -I 10.0.0.6 pop3" in n for n in _t48_smtp_res2["next"])
+    # dominio RCPT: 'dc01.corp.htb' (FQDN de host) → dominio de correo 'corp.htb'
+    _t48_rcs = []
+    with tempfile.TemporaryDirectory() as _t48_sd2:
+        _t48_wl2 = Path(_t48_sd2) / "names.txt"
+        _t48_wl2.write_text("jdoe\n")
+        _t48_u0, _t48_w0, _t48_r0 = SMTP_USERLIST, shutil.which, run_capture
+        globals()["SMTP_USERLIST"] = str(_t48_wl2)
+        shutil.which = lambda name: "smtp-user-enum" if name == "smtp-user-enum" else _t48_w0(name)
+        globals()["run_capture"] = lambda cmd, timeout=None, **kw: (_t48_rcs.append(cmd) or (0, ""))
+        smtplib.SMTP = _t48_mk_smtp(252)
+        try:
+            fp_smtp("10.0.0.6", [{"port": 25}], [], {}, True, domains=["dc01.corp.htb"])
+        finally:
+            smtplib.SMTP = _t48_smtp_cls0
+            shutil.which = _t48_w0
+            globals()["run_capture"] = _t48_r0
+            globals()["SMTP_USERLIST"] = _t48_u0
+    assert _t48_rcs and _t48_rcs[0][_t48_rcs[0].index("-D") + 1] == "corp.htb", _t48_rcs
 
     # fp_subdomains: DNS pasivo (hackertarget) + subdomain takeover confirmado por CNAME+GET.
     def _t48_http_get_sub(url, timeout=8, **kw):
@@ -10883,7 +10918,9 @@ def _selftest_impl():
         if cmd[:2] == ["odat", "sidguesser"]:
             return 0, "[+] 'XE' is a valid SID.\n"
         if cmd[:2] == ["odat", "passwordguesser"]:
-            return 0, "[+] 'scott'/'tiger' is a valid credential (CONNECT)\n"
+            # formato REAL de odat (src/PasswordGuesser.py:200,312 y Utils.getCredentialsFormated)
+            return 0, ("[+] Valid credentials found: scott/tiger. Continue...                \n"
+                       "[+] Accounts found on 10.0.0.7:1521/sid:XE: \nscott/tiger\n")
         return 1, ""
 
     globals()["have"] = lambda t: t in ("tnscmd10g", "odat")
@@ -10896,6 +10933,133 @@ def _selftest_impl():
     assert any(sev == "critica" and "scott/tiger" in t and "SID XE" in t for sev, t in _t48_ora_res["findings"])
     assert any("odat utlfile" in n and "--putFile" in n for n in _t48_ora_res["next"])
     assert any("scott/tiger" in k for k in _t48_ora_res.get("_cmd_for", {}))
+    # _parse_odat_creds: ambos formatos reales de odat (línea por cuenta y resumen final)
+    assert _parse_odat_creds("[+] Valid credentials found: scott/tiger. Continue... \n") == [("scott", "tiger")]
+    assert _parse_odat_creds("[+] Accounts found on 1.2.3.4:1521/sid:XE: \nscott/tiger\nsys/Pa.ss\n") == [("scott", "tiger"), ("sys", "Pa.ss")]
+    assert _parse_odat_creds("[-] No found a valid account on 1.2.3.4:1521/sid:XE") == []
+
+    # fp_mssql: 'sa' es cuenta SQL local → --local-auth (si no, nxc la prueba como DOMINIO\sa); la sesión nula no
+    _t5_cmds = []
+    _t5_real = (globals()["run_capture"], globals()["nxc_bin"])
+    globals()["nxc_bin"] = lambda: "nxc"
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (_t5_cmds.append(cmd) or (1, "MSSQL 1.2.3.4 1433 H [-] sa: failed"))
+    try:
+        fp_mssql("1.2.3.4", [{"port": 1433}], [], {}, False)
+    finally:
+        globals()["run_capture"], globals()["nxc_bin"] = _t5_real
+    _t5_sa = [c for c in _t5_cmds if "-u" in c and c[c.index("-u") + 1] == "sa"]
+    _t5_nu = [c for c in _t5_cmds if "-u" in c and c[c.index("-u") + 1] == ""]
+    assert _t5_sa and all("--local-auth" in c for c in _t5_sa), _t5_cmds
+    assert _t5_nu and not any("--local-auth" in c for c in _t5_nu), _t5_cmds
+
+    # fp_ftp: 421 en USER (error_temp), EOF sin saludo y LIST con canal PASV rechazado ya no tumban la fase
+    import ftplib as _t5ftp
+    _t5_ftp0 = _t5ftp.FTP
+
+    class _T5FtpTemp:
+        def connect(self, ip, port, timeout=None):
+            pass
+        def getwelcome(self):
+            return "220 hi"
+        def login(self, u, p):
+            raise _t5ftp.error_temp("421 Too many connections")
+        def sendcmd(self, c):
+            return "500 no"
+        def quit(self):
+            pass
+        def close(self):
+            pass
+
+    class _T5FtpEof(_T5FtpTemp):
+        def connect(self, ip, port, timeout=None):
+            raise EOFError
+
+    class _T5FtpListFail(_T5FtpTemp):
+        def login(self, u, p):
+            return "230 ok"
+        def set_pasv(self, v):
+            pass
+        def retrlines(self, cmd, cb):
+            raise OSError("pasv refused")
+        def quit(self):
+            raise EOFError
+
+    for _t5c in (_T5FtpTemp, _T5FtpEof):
+        _t5ftp.FTP = _t5c
+        try:
+            _t5r = fp_ftp("10.0.0.5", [{"port": 21}], [], {}, False)
+        finally:
+            _t5ftp.FTP = _t5_ftp0
+        assert any("tras 2 intentos" in st["output"] for st in _t5r["steps"]), _t5r["steps"]
+    _t5ftp.FTP = _T5FtpListFail
+    try:
+        _t5r = fp_ftp("10.0.0.5", [{"port": 21}], [], {}, False)
+    finally:
+        _t5ftp.FTP = _t5_ftp0
+    assert any(sv == "alta" and "login anónimo permitido" in t and "LIST falló" in t for sv, t in _t5r["findings"]), _t5r["findings"]
+
+    # fp_nfs: 'root escape:True' (nxc) NO es no_root_squash → lectura de la raíz con --ls /; 'rwx' también es escribible
+    _t5_have = globals()["have"]
+    globals()["have"] = lambda t: False
+    globals()["nxc_bin"] = lambda: "nxc"
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, (
+        "NFS 10.0.0.1 2049 X [*] Supported NFS versions: (3, 4) (root escape:True)\n"
+        "NFS 10.0.0.1 2049 X /srv   rwx   1.0KB/10.0GB   /srv   No network\n"
+        "NFS 10.0.0.1 2049 X /ro    r--   1.0KB/10.0GB   /ro    No network\n"))
+    try:
+        _t5n = fp_nfs("10.0.0.1", [{"port": 2049}], [], {}, False)
+    finally:
+        globals()["have"], globals()["run_capture"], globals()["nxc_bin"] = _t5_have, _t5_real[0], _t5_real[1]
+    assert not any("no_root_squash" in t for _, t in _t5n["findings"]), _t5n["findings"]
+    assert any("root escape" in t for _, t in _t5n["findings"]) and any("nfs 10.0.0.1 --ls /" in n for n in _t5n["next"]), _t5n["next"]
+    assert any("ESCRIBIBLE" in t and "/srv" in t for _, t in _t5n["findings"]), _t5n["findings"]
+    assert not any("ESCRIBIBLE" in t and "/ro" in t for _, t in _t5n["findings"])
+
+    # _snmp_walk_juicy: snmpwalk con -On (OIDs numéricos) para que _parse_snmp_loot case la salida
+    _t5_sw = []
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (_t5_sw.append(cmd) or (0, ".1.3.6.1.4.1.77.1.2.25.1.1.5.admin = STRING: \"admin\"\n"))
+    try:
+        _snmp_walk_juicy(_fp("snmp", "SNMP", [161]), "1.2.3.4", "public")
+    finally:
+        globals()["run_capture"] = _t5_real[0]
+    assert _t5_sw and all("-On" in c for c in _t5_sw), _t5_sw
+    assert _parse_snmp_loot('.1.3.6.1.4.1.77.1.2.25.1.1.5.97 = STRING: "bob"\n'
+                            '.1.3.6.1.2.1.25.6.3.1.2.4 = STRING: "OpenSSH 7.2"\n') == {
+        "emails": [], "users": ["bob"], "software": ["OpenSSH 7.2"], "raw_lines": 2}
+
+    # _parse_finger_users: líneas de estado/banner/Solaris '???' no son usuarios
+    assert _parse_finger_users("Login: root   Name: root\nDirectory: /root  Shell: /bin/bash\n"
+                               "Last login Mon Jan  1 00:00 (UTC) on pts/0\nNever logged in.\nNo mail.\nNo Plan.\n") == ["root"]
+    assert _parse_finger_users("Login  Name  TTY  Idle  When  Where\nadmin                  ???\nroot  Super-User  console  <Jan 1>\n") == ["root"]
+    assert _parse_finger_users("Welcome to cfingerd\n") == []
+
+    # fp_imap_pop3: AUTH=PLAIN anunciado en 993 (TLS implícito) NO es 'sin STARTTLS'; en 143 sí
+    _t5_gb = globals()["grab_banner"]
+    globals()["grab_banner"] = lambda *a, **kw: ""
+    try:
+        _t5_caps = "Capabilities: AUTH=PLAIN IMAP4rev1"
+        _t5i = fp_imap_pop3("1.2.3.4", [{"port": 993}],
+                            [{"port": 993, "proto": "tcp", "tunnel": "ssl", "scripts": {"imap-capabilities": _t5_caps}}], {}, False)
+        _t5i2 = fp_imap_pop3("1.2.3.4", [{"port": 143}],
+                             [{"port": 143, "proto": "tcp", "tunnel": "", "scripts": {"imap-capabilities": _t5_caps}}], {}, False)
+        _t5i3 = fp_imap_pop3("1.2.3.4", [{"port": 143}],      # ssl-cert de OTRO servicio (443) no es del correo
+                             [{"port": 443, "proto": "tcp", "tunnel": "ssl",
+                               "scripts": {"ssl-cert": "Subject: commonName=web.corp.htb, emailAddress=a@corp.htb"}}], {}, False)
+    finally:
+        globals()["grab_banner"] = _t5_gb
+    assert not any("AUTH=PLAIN SIN STARTTLS" in t for _, t in _t5i["findings"]), _t5i["findings"]
+    assert any("AUTH=PLAIN SIN STARTTLS" in t for _, t in _t5i2["findings"]), _t5i2["findings"]
+    assert not any("ssl-cert" in t for _, t in _t5i3["findings"]), _t5i3["findings"]
+
+    # _parse_rsync_modules: módulos reales; errores y MOTD fuera
+    assert _parse_rsync_modules("public         \tPublic files\nbackup\nWelcome to the server\n") == ["public", "backup"]
+    assert _parse_rsync_modules("rsync: failed to connect to 1.2.3.4: Connection refused (111)\n"
+                                "rsync error: error in socket IO (code 10) at clientserver.c(139)\n") == []
+
+    # fp_ssh: sin banner, el cruce de CVEs usa producto+versión de nmap (no solo 'OpenSSH')
+    _t5s = fp_ssh("1.2.3.4", [{"port": 22, "name": "ssh", "product": "OpenSSH", "version": "7.2p2", "banner": "", "scripts": {}}],
+                  [{"port": 22, "name": "ssh", "scripts": {}}], {}, False)
+    assert any("CVE-2018-15473" in t for _, t in _t5s["findings"]), _t5s["findings"]
 
     # _acl_chain_cmds (pura): cadena de 2 saltos grupo-intermedio→WriteDacl→DCSync, con y sin hash.
     _t48_acl = _acl_chain_cmds("IT Admins", "jdoe", "Passw0rd!", False, "corp.local", "10.0.0.1", "DC=corp,DC=local")

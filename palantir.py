@@ -3382,7 +3382,7 @@ def _ftp_modcopy(ip, port):
         f.connect(ip, port, timeout=10)
         try:
             f.login("anonymous", "anonymous@palantir")   # algunos exigen login; otros aceptan SITE sin él
-        except ftplib.error_perm as _swallowed:
+        except (ftplib.Error, EOFError) as _swallowed:      # 530 / 421 (error_temp) / EOF
             _dbg('FTP mod_copy: login anónimo rechazado', _swallowed)
         resp = ""
         try:
@@ -3398,7 +3398,7 @@ def _ftp_modcopy(ip, port):
                 pass
         if resp.startswith("350"):
             return resp
-    except OSError as _swallowed:
+    except (OSError, EOFError, ftplib.Error) as _swallowed:
         _dbg('FTP mod_copy: no pude conectar', _swallowed)
     return None
 
@@ -3420,18 +3420,22 @@ def fp_ftp(ip, ports, services, host, deep):
                 except ftplib.Error as _swallowed:
                     _dbg('FTP: no pude activar el modo pasivo', _swallowed)
                 listing = []
+                _list_failed = False
                 try:
                     f.retrlines("LIST", listing.append)
-                except ftplib.Error as _swallowed:
+                except (ftplib.Error, OSError, EOFError) as _swallowed:
+                    # canal de datos PASV rechazado/filtrado (OSError) o 4xx/5xx: el login anónimo YA entró
+                    _list_failed = True
                     _dbg('FTP: el LIST falló — listado vacío', _swallowed)
                 try:
                     f.quit()
-                except ftplib.Error:
+                except (ftplib.Error, OSError, EOFError):
                     f.close()
                 body = (welcome + "\n" + "\n".join(listing)).strip()
                 _step(res, f"ftplib: login anonymous@{ip}:{port} + LIST", True, body)
-                res["findings"].append(("alta", f"FTP {port}: login anónimo permitido "
-                                                f"({len(listing)} entradas listadas)"))
+                res["findings"].append(("alta", f"FTP {port}: login anónimo permitido " +
+                                        ("(el LIST falló: canal de datos no disponible, listado no comprobado)"
+                                         if _list_failed else f"({len(listing)} entradas listadas)")))
                 # A#4: cruza el banner de bienvenida (ProFTPD/vsftpd/CoreFTP…) con _VERSION_CVES
                 for _hit in _banner_cves(welcome):
                     res["findings"].append((_hit["severity"],
@@ -3455,8 +3459,8 @@ def fp_ftp(ip, ports, services, host, deep):
                 res["next"].append(f"hydra -L users.txt -P /usr/share/wordlists/rockyou.txt ftp://{ip}:{port}")
                 last_err = None
                 break                             # anónimo denegado: no tiene sentido reintentar
-            except OSError as e:
-                last_err = e                      # timeout/conexión: reintenta una vez
+            except (OSError, EOFError, ftplib.Error) as e:
+                last_err = e                      # timeout/conexión/421/EOF sin saludo: reintenta una vez
         if last_err is not None:
             _step(res, f"ftplib: conectar {ip}:{port}", False,
                   f"error de conexión tras 2 intentos: {last_err}  "
@@ -6123,18 +6127,18 @@ def fp_nfs(ip, ports, services, host, deep):
         rc, out = run_capture([nxc, "nfs", ip, "--shares"], timeout=40)
         _step(res, f"{nxc} nfs {ip} --shares", rc == 0, out,
               note="exports NFS y sus permisos (complementa a showmount; marca escribibles y no_root_squash)")
-        # no_root_squash: montas como root → SUID shell = root en el objetivo. Win directo.
+        # 'root escape:True' (nxc nfs.py try_root_escape) = desde un export se alcanza la RAÍZ del
+        # sistema de ficheros adivinando file handles. NO dice nada de no_root_squash.
         if re.search(r"root escape:\s*True", out, re.I):
-            exp = shlex.quote(export_paths[0] if export_paths else "/EXPORT")
-            res["findings"].append(("critica", "NFS: no_root_squash probable (root escape: True) → montar como root y escalar con un binario SUID"))
-            res["next"].append(
-                f"sudo mount -o rw,nolock -t nfs {ip}:{exp} /mnt/x && "
-                "cp /bin/bash /mnt/x/rootbash && sudo chown root:root /mnt/x/rootbash && "
-                "sudo chmod 4755 /mnt/x/rootbash   # en el objetivo: /mnt/x/rootbash -p  → root")
-        # exports escribibles (rw): se puede plantar ficheros (claves SSH, cron, webshell…)
-        for perms, share in re.findall(r"\b(rw-|r--)\s+\S+\s+(/\S+)", out):
-            if perms == "rw-":
-                res["findings"].append(("alta", f"NFS export ESCRIBIBLE (rw): {share}"))
+            _resc_f = "NFS: 'root escape' posible (nxc) → desde un export se alcanza la raíz del sistema de ficheros del servidor (lectura de todo el disco, p. ej. /etc/shadow, claves SSH)"
+            res["findings"].append(("alta", _resc_f))
+            _resc_cmd = f"{nxc} nfs {ip} --ls /   # lista la raíz del servidor a través del 'root escape' (solo lectura); sigue con --ls /etc, --get-file"
+            res["next"].append(_resc_cmd)
+            _attach_cmd(res, _resc_f, [_resc_cmd])
+        # exports escribibles: nxc imprime 'rwx' si ACCESS3_EXECUTE también es cierto, no solo 'rw-'
+        for perms, share in re.findall(r"\b([r-][w-][x-])\s+\S+\s+(/\S+)", out):
+            if perms[1] == "w":
+                res["findings"].append(("alta", f"NFS export ESCRIBIBLE ({perms}): {share}"))
     _rpc_nse_all = []
     for lbl, txt in _nse_for(services, host, ("nfs", "rpcinfo")):
         _rpc_nse_all.append(txt or "")
@@ -6768,7 +6772,13 @@ def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
     for p in ports:
         port = p["port"]
         try:
-            srv = smtplib.SMTP(ip, port, timeout=8)
+            if port == 465:       # SMTPS: TLS implícito; el 'smtplib.SMTP' en claro siempre fallaba aquí
+                import ssl as _ssl
+                srv = smtplib.SMTP_SSL(timeout=8, context=_ssl._create_unverified_context())   # lab: certs autofirmados
+            else:
+                srv = smtplib.SMTP(timeout=8)
+            _gcode, _gmsg = srv.connect(ip, port)       # el saludo 220 lleva el producto y la versión
+            _greet = _gmsg.decode("latin-1", "replace") if isinstance(_gmsg, bytes) else str(_gmsg)
             code, _ = srv.ehlo("palantir")
             feats = ", ".join(sorted(srv.esmtp_features)) if srv.esmtp_features else "(ninguna anunciada)"
             body = [f"EHLO → {code}", f"features: {feats}"]
@@ -6776,7 +6786,7 @@ def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
             vtxt = vmsg.decode("latin-1", "replace") if isinstance(vmsg, bytes) else str(vmsg)
             body.append(f"VRFY root → {vcode} {vtxt}")
             # A#4: cruza el banner EHLO completo con _VERSION_CVES (OpenSMTPD/Postfix/Exim versions)
-            _ehlo_banner = "\n".join(body) + "\n" + " ".join(srv.esmtp_features or [])
+            _ehlo_banner = _greet + "\n" + "\n".join(body) + "\n" + " ".join(srv.esmtp_features or [])
             for _hit in _banner_cves(_ehlo_banner):
                 res["findings"].append((_hit["severity"],
                     f"SMTP {port}: {_hit['desc']} — {_hit['cve']} (versión {_hit['version']}){_hit['cvss']}"))
@@ -6805,7 +6815,8 @@ def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
     # conocido (--vhost/-D o autodescubierto). RCPT distingue usuario válido (250) de inexistente
     # (550); VRFY/EXPN suelen estar capados (p. ej. hMailServer). Ritmo moderado (-m 10) a
     # propósito: con demasiada paralelización el servidor descarta respuestas y da 0 FALSOS.
-    dom = extra_domain or (sorted(domains)[0] if domains else None)
+    # base_domain: sorted(domains)[0] podía ser el FQDN de un host (dc01.corp.htb), no el dominio de correo
+    dom = extra_domain or (sorted({base_domain(d) for d in domains})[0] if domains else None)
     if deep and dom:
         sue = shutil.which("smtp-user-enum")
         if not sue:
@@ -6863,13 +6874,21 @@ def fp_imap_pop3(ip, ports, services, host, deep):
     _mail_cert_hosts, _mail_cert_emails = set(), set()
     _mail_caps = {"login_disabled": False, "starttls": False, "auth_plain": False,
                   "auth_login": False, "auth_cram_md5": False, "sasl": False}
+    _mail_ports = {p["port"] for p in ports}
+    _tls_ports = {p["port"] for p in services if (p.get("tunnel") or "") == "ssl"} | {993, 995}
     for lbl, txt in _nse_for(services, host, ("imap", "pop3", "ssl-cert")):
+        _lm = re.search(r"\((\d+)/", lbl)
+        _lport = int(_lm.group(1)) if _lm else None
+        if _lport is not None and _lport not in _mail_ports:
+            continue                               # ssl-cert de 443/636/3389…: no es de este servicio de correo
         _step(res, f"nmap {lbl}", True, txt, note="lo que ya sacó nmap con sus scripts NSE para este servicio")
         # A#25 ssl-cert harvester: CN/SAN → hostname (vhost + /etc/hosts); emailAddress → identidad
         if "ssl-cert" in lbl.lower() or "subject" in txt.lower():
             _c = _parse_mail_ssl_cert(txt)
             _mail_cert_hosts.update(_c["hostnames"])
             _mail_cert_emails.update(_c["emails"])
+        if _lport in _tls_ports:
+            continue                               # TLS implícito (993/995): AUTH PLAIN va cifrado, no hay STARTTLS que anunciar
         if "capabilities" in lbl.lower() or "LOGINDISABLED" in txt or "STLS" in txt or "STARTTLS" in txt:
             _caps = _parse_mail_capabilities(txt)
             for k, v in _caps.items():
@@ -6929,9 +6948,11 @@ def _snmp_walk_juicy(res, ip, comm):
     """Walk dirigido a los OIDs jugosos con la community dada (procesos y sus argumentos
     —a veces con credenciales—, software, usuarios, puertos) y marca si aparecen secretos."""
     for oid, desc in _SNMP_OIDS:
-        rc, o2 = run_capture(["snmpwalk", "-v2c", "-c", comm, "-t", "3", "-r", "1", ip, oid], timeout=40)
+        # -On: OIDs NUMÉRICOS (man snmpcmd). Sin él net-snmp imprime 'iso.3.6…' o 'HOST-RESOURCES-MIB::…'
+        # y _parse_snmp_loot (que busca '1.3.6.1.…') no casa nada.
+        rc, o2 = run_capture(["snmpwalk", "-v2c", "-On", "-c", comm, "-t", "3", "-r", "1", ip, oid], timeout=40)
         vb = [l for l in o2.splitlines() if "=" in l]
-        _step(res, f"snmpwalk -v2c -c {comm} {ip} {oid}", bool(vb), o2, note=desc)
+        _step(res, f"snmpwalk -v2c -On -c {comm} {ip} {oid}", bool(vb), o2, note=desc)
         if "parámetros" in desc and re.search(r"(?i)(pass|pwd|secret|\s-p\s|/user:)", o2):
             _spc_f = f"SNMP: posibles credenciales en los parámetros de procesos (community '{comm}', OID …25.4.2.1.5)"
             res["findings"].append(("alta", _spc_f))
@@ -7065,8 +7086,10 @@ def fp_oracle(ip, ports, services, host, deep):
         f"sqlplus scott/tiger@{ip}/XE   # probar credenciales por defecto",
     ])
     if have("tnscmd10g"):
-        rc, out = run_capture(["tnscmd10g", "version", "-h", ip], timeout=20)
-        _step(res, f"tnscmd10g version -h {ip}", rc == 0, out, note="versión del listener TNS")
+        _tp = ports[0]["port"] if ports else 1521
+        _tpa = ["-p", str(_tp)] if _tp != 1521 else []      # listener en puerto no estándar
+        rc, out = run_capture(["tnscmd10g", "version", "-h", ip] + _tpa, timeout=20)
+        _step(res, f"tnscmd10g version -h {ip}" + "".join(f" {x}" for x in _tpa), rc == 0, out, note="versión del listener TNS")
     else:
         res["missing"].append("tnscmd10g")
     return res
@@ -7313,7 +7336,8 @@ def fp_ssh(ip, ports, services, host, deep):
         res["next"].append(f"ssh-audit {ip}   # auditoría completa de algoritmos SSH (confirma Terrapin/CBC/MACs/KEX débiles)")
     # A#4: cruza el banner SSH (OpenSSH_x.y) con _VERSION_CVES (p. ej. CVE-2018-15473 userenum).
     for p in ports:
-        _ssh_banner = (p.get("banner") or p.get("product") or "") if isinstance(p, dict) else ""
+        _ssh_banner = ((p.get("banner") or " ".join(x for x in (p.get("product"), p.get("version")) if x))
+                       if isinstance(p, dict) else "")   # sin banner: producto+versión de nmap (solo el producto no casa ninguna versión)
         if not _ssh_banner:
             continue
         for _hit in _banner_cves(_ssh_banner):
@@ -7540,9 +7564,11 @@ def fp_mssql(ip, ports, services, host, deep):
         _mssql_auth_ok = False
         _mssql_auth_user = None
         for user, lbl in (("sa", "'sa' sin contraseña"), ("", "sesión nula (Windows auth)")):
-            rc, out = run_capture([nxc, "mssql", ip, "-u", user, "-p", ""], timeout=40)
+            # 'sa' es una cuenta SQL local: sin --local-auth nxc la autentica como DOMINIO\sa (Windows auth)
+            _la = ["--local-auth"] if user == "sa" else []
+            rc, out = run_capture([nxc, "mssql", ip, "-u", user, "-p", ""] + _la, timeout=40)
             ok = _nxc_ok(out)
-            _step(res, f"{nxc} mssql {ip} -u '{user}' -p ''", ok, out,
+            _step(res, f"{nxc} mssql {ip} -u '{user}' -p ''" + "".join(" " + x for x in _la), ok, out,
                   note=f"probar {lbl} (MSSQL a menudo trae 'sa' sin contraseña → xp_cmdshell → RCE)")
             if re.search(r"\(Pwn3d!\)", out) or ok:
                 _mssql_login_f = f"MSSQL: login como {lbl} (posible RCE vía xp_cmdshell)"
@@ -7564,7 +7590,7 @@ def fp_mssql(ip, ports, services, host, deep):
         if _mssql_auth_ok:
             _m_auth = _mssql_auth_user or "sa"
             _mssql_mods = ("enum_logins", "enum_links", "enum_impersonate", "mssql_cbt")
-            rc, _mout, _ = _run_nxc_mods(res, [nxc, "mssql", ip, "-u", _m_auth, "-p", ""], _mssql_mods, 120)
+            rc, _mout, _ = _run_nxc_mods(res, [nxc, "mssql", ip, "-u", _m_auth, "-p", ""] + (["--local-auth"] if _m_auth == "sa" else []), _mssql_mods, 120)
             _mshown = f"{nxc} mssql {ip} -u {shlex.quote(_m_auth)} -p '' " + " ".join(f"-M {m}" for m in _mssql_mods)
             _mper = _nxc_split_by_module(_mout or "", _mssql_mods)
             _mhit = False
@@ -12021,6 +12047,18 @@ def fp_docker(ip, ports, services, host, deep):
     return res
 
 
+def _parse_rsync_modules(out):
+    """Módulos de `rsync --list-only rsync://host/`: rsync imprime '%-15s\t%s' (nombre, TAB, comentario);
+    se descartan errores ('rsync: …', 'rsync error: …', '@ERROR') y el MOTD (frases con espacios simples).
+    Puro."""
+    mods = []
+    for ln in (out or "").splitlines():
+        m = re.match(r"([A-Za-z0-9_][\w.\-]*)(?:\t|\s{2,}|$)", ln)
+        if m and not re.match(r"(?i)(rsync|@error)", ln):
+            mods.append(m.group(1))
+    return list(dict.fromkeys(mods))
+
+
 def _parse_finger_users(out):
     """Nombres de usuario de una salida de `finger`: el 1er token de cada fila que parezca
     un login (letra/'_' inicial), saltando la cabecera ('Login  Name  Tty…'), los avisos
@@ -12040,6 +12078,13 @@ def _parse_finger_users(out):
             continue
         w = tok[0]
         if w.lower() in ("login", "no", "finger:", "finger") or w.startswith("["):
+            continue
+        # líneas de estado del finger GNU/BSD tras 'Login: x': 'Last login …', 'Never logged in.',
+        # 'On since …', 'Mail last read …', 'New mail …', 'Plan:'; y banners ('Welcome to …')
+        if re.match(r"\s*(last\s+login|never\s+logged|on\s+since|mail\s|new\s+mail|unread|plan:|project:|welcome\b|directory:|shell:)", line, re.I):
+            continue
+        # Solaris: una cuenta inexistente sale como 'admin   ???' — no existe, no es un usuario
+        if len(line.split()) >= 2 and line.split()[1] == "???":
             continue
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", w):
             users.append(w)
@@ -12274,13 +12319,15 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
             elif proto == "rsync":
                 r = _fp("rsync", "rsync", [p["port"] for p in ports])
                 if have("rsync"):
-                    rc, out_ = run_capture(["rsync", "-av", "--list-only", f"rsync://{ip}/"], timeout=30)
-                    _step(r, f"rsync -av --list-only rsync://{ip}/", rc == 0, out_,
+                    _rsp = ports[0]["port"] if ports else 873
+                    _rsu = f"rsync://{ip}/" if _rsp == 873 else f"rsync://{ip}:{_rsp}/"
+                    rc, out_ = run_capture(["rsync", "-av", "--list-only", _rsu], timeout=30)
+                    _step(r, f"rsync -av --list-only {_rsu}", rc == 0, out_,
                           note="listar los módulos (carpetas) que el demonio rsync sirve sin autenticación")
-                    mods = [l.split()[0] for l in out_.splitlines() if l and not l.startswith(" ")]
+                    mods = _parse_rsync_modules(out_) if rc == 0 else []
                     for mdl in mods:
                         r["findings"].append(("media", f"rsync módulo: {mdl}"))
-                        r["next"].append(f"rsync -av --list-only rsync://{ip}/{mdl}   # contenido del módulo")
+                        r["next"].append(f"rsync -av --list-only {_rsu}{mdl}   # contenido del módulo")
                 else:
                     r["missing"].append("rsync")
                 for lbl, txt in _nse_for(services, host, ("rsync",)):
@@ -13603,11 +13650,30 @@ def cc_snmp(ip, ports, deep, domain=None):
     return res
 
 
+def _parse_odat_creds(out):
+    """Credenciales de `odat passwordguesser`. Formato REAL (odat src/PasswordGuesser.py y Utils.py):
+    '[+] Valid credentials found: user/pass. Continue... ' por cada cuenta y, al final,
+    '[+] Accounts found on IP:PORT/sid:XE: ' seguido de una línea 'user/pass' por cuenta (sin comillas)."""
+    found = []
+    for u, pw in re.findall(r"Valid credentials found:\s*([^/\s]+)/(.+?)\.\s+Continue", out or ""):
+        found.append((u, pw.strip()))
+    if not found:
+        m = re.search(r"Accounts found on [^\n]*:\s*\n((?:[^\s/\n]+/\S+[ \t]*\n?)+)", out or "")
+        if m:
+            for ln in m.group(1).splitlines():
+                if "/" in ln.strip():
+                    u, _, pw = ln.strip().partition("/")
+                    found.append((u, pw))
+    return list(dict.fromkeys(found))
+
+
 def cc_oracle(ip, ports, deep, domain=None):
     res = _cc_res("oracle", "Oracle TNS", [p["port"] for p in ports])
     if have("tnscmd10g"):
-        rc, out = run_capture(["tnscmd10g", "version", "-h", ip], timeout=20)
-        _step(res, f"tnscmd10g version -h {ip}", rc == 0, out, note="versión del listener TNS")
+        _tp = ports[0]["port"] if ports else 1521
+        _tpa = ["-p", str(_tp)] if _tp != 1521 else []      # listener en puerto no estándar
+        rc, out = run_capture(["tnscmd10g", "version", "-h", ip] + _tpa, timeout=20)
+        _step(res, f"tnscmd10g version -h {ip}" + "".join(f" {x}" for x in _tpa), rc == 0, out, note="versión del listener TNS")
     if have("odat"):
         for p in ports:
             port = p["port"]
@@ -13626,8 +13692,8 @@ def cc_oracle(ip, ports, deep, domain=None):
             for sid in (detected or ["XE", "ORCL", "XEXDB"])[:3]:
                 cmd = ["odat", "passwordguesser", "-s", ip, "-p", str(port), "-d", sid]
                 rc, out = run_capture(cmd, timeout=500)
-                creds = re.findall(r"'([^']+)'/'([^']+)'", out)
-                ok = bool(creds) or re.search(r"valid credential|Valid account", out, re.I) is not None
+                creds = _parse_odat_creds(out)
+                ok = bool(creds)
                 _step(res, shlex.join(cmd), ok, out,
                       note=f"probar cuentas/contraseñas por defecto de Oracle contra el SID {sid}")
                 for u, pw in creds:
