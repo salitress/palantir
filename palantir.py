@@ -821,6 +821,12 @@ def run_capture(cmd, timeout=None, input_text=None, env=None, quiet=False):
         rc, out = None, _ANSI_RE.sub("", out).strip()
     except FileNotFoundError:
         rc, out = None, ""
+    except OSError as e:
+        # p. ej. E2BIG ('Argument list too long') si un argumento supera el límite del kernel, o
+        # EACCES: sin esto la excepción subía hasta el 'except Exception' de la fase y se perdía
+        # el footprint entero del protocolo (auditoría SMB 1.1). Se trata como "no se pudo lanzar".
+        warn(f"no pude lanzar '{cmd[0]}': {e}")
+        rc, out = None, ""
     _log_nxc_output(cmd, out)
     if VERBOSE:
         print(f"{C_GREY}    » {out or '(sin salida)'}{C_RESET}", flush=True)
@@ -5018,9 +5024,36 @@ def _is_probably_binary(data):
     return nontext / len(data) > 0.30
 
 
+def _smbclient_unsafe_name(rel):
+    """True si un nombre remoto NO puede ir dentro de un script '-c' de smbclient. smbclient
+    trocea '-c' por ';' SIN respetar comillas (Samba client.c, process_command_string), así
+    que un fichero llamado 'a;rm x;b.txt' haría que el 'get' ejecutara 'rm x' en el share: el
+    nombre lo pone el OBJETIVO, no el operador. También la comilla doble (cierra el argumento)
+    y los caracteres de control. Puro → testeable sin red."""
+    return any(c in rel for c in ';"') or any(ord(c) < 32 for c in rel)
+
+
+def _smbclient_get_batches(gets, limit=60000):
+    """Parte la lista de 'get ...' en lotes cuyo script '-c' quepa holgado en UN argumento
+    (Linux limita cada argumento a 128 KiB — MAX_ARG_STRLEN): con un share de cientos de
+    ficheros de ruta larga (SYSVOL) un único '-c' daba E2BIG. Mide en bytes UTF-8. Puro."""
+    batches, cur, size = [], [], 0
+    for g in gets:
+        n = len(g.encode("utf-8", "replace")) + 2          # + '; '
+        if cur and size + n > limit:
+            batches.append(cur)
+            cur, size = [], 0
+        cur.append(g)
+        size += n
+    if cur:
+        batches.append(cur)
+    return batches
+
+
 def _loot_eligible(files, cap):
-    """De (rel, size) elige lo descargable: tamaño en (0, cap], sin travesía '..', sin comilla
-    doble en el nombre (rompería el script -c de smbclient al armar 'get "rel" "local"' — el
+    """De (rel, size) elige lo descargable: tamaño en (0, cap], sin travesía '..', sin ';' ni
+    comilla doble ni caracteres de control en el nombre (ver _smbclient_unsafe_name: romperían
+    — o inyectarían comandos en — el script -c de smbclient al armar 'get "rel" "local"'; el
     nombre lo pone el share remoto, no el operador) y descarta ruido de logs de instalador
     (_SPIDER_FP_PATH_RE). Devuelve (elegibles[:_LOOT_MAX_FILES], nº_por_encima_del_cap,
     nº_descartados_como_ruido, nº_descartados_por_comilla). Puro → testeable sin red."""
@@ -5031,7 +5064,7 @@ def _loot_eligible(files, cap):
             continue
         if sz <= 0 or ".." in rel.replace("\\", "/").split("/"):
             continue
-        if '"' in rel:            # rompería el -c de smbclient (get "rel" "local"); nombre no confiable
+        if _smbclient_unsafe_name(rel):   # inyectaría/rompería el -c de smbclient; nombre no confiable
             skipped_quote += 1
             continue
         if _SPIDER_FP_PATH_RE.search(rel):             # log de instalador/Windows Update → ruido
@@ -5131,7 +5164,7 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
         _step(res, f"smbclient //{target}/{share} {' '.join(conn + auth)} -c 'recurse ON; ls'   # --loot: nada bajo el cap",
               bool(files), out, note=f"--loot: 0 ficheros ≤ {LOOT_MAX_MB} MB en '{share}' "
               f"({len(files)} fichero(s); {skipped_big} por encima del cap; {skipped_fp} ruido de instalador; "
-              f"{skipped_quote} con comilla doble en el nombre)")
+              f"{skipped_quote} con ';', comilla o carácter de control en el nombre — NO descargados, bájalos a mano)")
         return
     # Directorio local de botín: <base>/loot/<share>/ (o un temporal si no hay --salida).
     import tempfile
@@ -5146,8 +5179,8 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
             continue
         gets.append(f'get "{rel}" "{local}"')
         local_map.append((rel, local, sz))
-    if gets:
-        run_capture(["smbclient", f"//{target}/{share}"] + conn + auth + ["-c", "prompt OFF; " + "; ".join(gets)], timeout=600)
+    for _batch in _smbclient_get_batches(gets):
+        run_capture(["smbclient", f"//{target}/{share}"] + conn + auth + ["-c", "prompt OFF; " + "; ".join(_batch)], timeout=600)
     # Grep LOCAL de lo descargado (+ marca por nombre los binarios de alto valor).
     # El VALOR del secreto va en el TEXTO del hallazgo (lo que el operador quiere leer); al bloque
     # de comandos solo van recetas REALES de cracking (vault/clave/GPP). La evidencia línea-a-línea
@@ -5196,7 +5229,7 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
           "\n".join(evidence[:200]) if evidence else "\n".join(f"{rel}  ({sz}B)" for rel, _l, sz in local_map[:50]),
           note=f"--loot: {looted} fichero(s) ≤ {LOOT_MAX_MB} MB descargados de '{share}' a {loot_root} "
                f"({with_hits} con coincidencia; {skipped_big} por encima del cap; {skipped_fp} ruido de instalador; "
-               f"{skipped_quote} con comilla doble en el nombre)")
+               f"{skipped_quote} con ';', comilla o carácter de control en el nombre — NO descargados, bájalos a mano)")
 
 
 def _fs_safe(name):
@@ -5219,8 +5252,14 @@ def _smb_spider(res, ip, share, user):
         local = f.rsplit("\\", 1)[-1]                  # nombre local limpio (sin la ruta remota)
         # f viene del listado del propio objetivo: se cita con shlex.quote (no comillas a
         # mano) antes de ir a un comando que el operador va a copiar/pegar en su shell.
-        inner = f'get "{f}" "{local}"'
-        _smbf_cmd = f"smbclient //{ip}/{share} {auth_s} -c {shlex.quote(inner)}   # descargar"
+        if _smbclient_unsafe_name(f):
+            # ';'/comilla en el nombre: dentro de un '-c' smbclient lo trocearía y ejecutaría el
+            # resto como comandos. Se sugiere la sesión interactiva, donde no se trocea por ';'.
+            _smbf_cmd = (f"smbclient //{ip}/{share} {auth_s}   # sesión interactiva: el nombre lleva "
+                         "';' o comillas y NO puede ir en un -c; dentro, usa 'get' con el nombre entre comillas")
+        else:
+            inner = f'get "{f}" "{local}"'
+            _smbf_cmd = f"smbclient //{ip}/{share} {auth_s} -c {shlex.quote(inner)}   # descargar"
         res["next"].append(_smbf_cmd)
         _attach_cmd(res, _smbf_f, [_smbf_cmd])
 
@@ -16314,10 +16353,15 @@ def _creds_enum_smb(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, doma
                 "administrator -use-ldap   # explota noPac (confirmado arriba) — paso MANUAL")
 
 
-def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, domain, use_krb, base, sec_file, A, shown_sec, shown_auth, kb, mask):
+def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, domain, use_krb, base, sec_file, A, shown_sec, shown_auth, kb, mask, ldap_pw=None):
     """Fase 5d/LDAP — ver _creds_enum. Extraído como split mecánico (mismo cuerpo, sin cambio de comportamiento); con mucho el bloque más grande de _creds_enum (delegación, AS-REP/Kerberoasting, AD CS, grupos privilegiados, BloodHound/ldeep...)."""
     maq_f = None   # se rellena más abajo solo si is_dc (MachineAccountQuota es por dominio,
                     # no por host) — queda en None si no, para el cruce con ESC1 de más abajo
+    # DN base del dominio: se usa en las consultas ldapsearch Y, sin condición, en la sugerencia
+    # de daclread de DCSync del final. Antes solo se asignaba dentro del bloque de ldapsearch,
+    # así que con -H (hash), contraseña vacía, sin ldapsearch o en un host no-DC saltaba
+    # UnboundLocalError y se perdía TODA la fase de credenciales aportadas (auditoría LDAP C2).
+    base_dn = ",".join(f"dc={p}" for p in domain.split(".") if p) if domain else ""
     # Al revés que el salto de SMB (más abajo): si una ejecución ANTERIOR ya dejó la lista
     # COMPLETA de usuarios del dominio (este mismo run por SMB, o un --resume previo — ver
     # el seed de `seen` en provided_creds_check), LDAP tampoco necesita repetirla. Con las
@@ -16526,14 +16570,14 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         rc, out = _run_capture_retry([nxc, "ldap", ip] + A() + ["-M", "tombstone"], timeout=60, quiet=True)
         _tomb = _parse_nxc_tombstone(out)
         _tomb_via_ldapsearch = False
-        if _tomb["status"] == "nomodule" and domain and sec_file and have("ldapsearch"):
+        if _tomb["status"] == "nomodule" and domain and ldap_pw and have("ldapsearch"):
             # El nxc instalado no trae 'tombstone' (ninguna release hasta v1.5.1 lo trae): la MISMA
             # consulta de solo lectura con ldapsearch y el control Show Deleted.
             _step(res, f"{nxc} ldap {ip} {shown_auth} -M tombstone", False, mask(out),
                   note="este NetExec no trae el módulo 'tombstone' → se consulta con ldapsearch")
             _tomb_base = "CN=Deleted Objects," + ",".join(f"DC={p}" for p in domain.split("."))
             rc, out = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-E", "!1.2.840.113556.1.4.417", "-b", _tomb_base, "(isDeleted=TRUE)",
                  "sAMAccountName", "description", "lastKnownParent"], timeout=30, quiet=True)
             _tomb = _parse_ldif_tombstone(out)
@@ -16588,10 +16632,9 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # Solo con SECRETO EN CLARO (ldapsearch no soporta pass-the-hash) — con -H (hash)
         # se salta. La contraseña va por -y FICHERO (0600, el mismo sec_file de nxc -p),
         # nunca en el argv/ps.
-        if domain and sec_file and have("ldapsearch"):
-            base_dn = ",".join(f"dc={p}" for p in domain.split("."))
+        if domain and ldap_pw and have("ldapsearch"):
             rc, tout = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(objectClass=trustedDomain)", "trustPartner", "trustDirection",
                  "trustType", "trustAttributes"], timeout=20, quiet=True)
             tshown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
@@ -16626,7 +16669,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # escalada activa (adivinar una credencial, aunque sea 1 intento/cuenta), así que
             # queda como sugerencia MANUAL ('-M pre2k' de nxc SÍ la prueba; palantir no).
             rc, p2out = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(&(objectClass=computer)(userAccountControl=4128))", "sAMAccountName"],
                 timeout=30, quiet=True)
             p2shown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
@@ -16653,7 +16696,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # ahí es el diseño normal de AD, el hallazgo real es un servidor MIEMBRO con el flag.
             # Mismo bind ya autenticado que trusts/pre2k — SOLO LECTURA, ninguna coerción aquí.
             rc, udout = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(&(objectCategory=computer)(userAccountControl:1.2.840.113556.1.4.803:=524288)(!(primaryGroupID=516)))",
                  "sAMAccountName"], timeout=30, quiet=True)
             udshown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
@@ -16689,7 +16732,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # (is_hash nunca llega aquí). Solo LECTURA — manipular la PRP o volcar el RODC es
             # escalada activa, queda como sugerencia MANUAL.
             rc, roout = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn,
                  "(&(objectClass=computer)(userAccountControl:1.2.840.113556.1.4.803:=67108864))",
                  "sAMAccountName", "dNSHostName", "managedBy", "msDS-RevealOnDemandGroup",
@@ -16764,7 +16807,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # marca que, si comprometes ese RODC, su hash forja tickets RODC-scoped (un Golden
             # Ticket LIMITADO al alcance de replicación del RODC, no al dominio entero). Lectura.
             rc, rkout = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(&(objectClass=user)(sAMAccountName=krbtgt_*))", "sAMAccountName"],
                 timeout=30, quiet=True)
             rk_shown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
@@ -16811,7 +16854,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # víctima se autentique. palantir ya detecta la UNconstrained; esta es la hermana
             # restringida, igual de explotable. Solo lectura (pedir el ticket es activo).
             rc, cdout = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(msDS-AllowedToDelegateTo=*)",
                  "sAMAccountName", "msDS-AllowedToDelegateTo", "userAccountControl"], timeout=30, quiet=True)
             cd_shown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
@@ -16840,7 +16883,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # QUIÉN desde ldapsearch): se detecta que está puesto y se recomienda resolverlo con
             # bloodyAD. Solo lectura.
             rc, rbout = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(msDS-AllowedToActOnBehalfOfOtherIdentity=*)", "sAMAccountName"],
                 timeout=30, quiet=True)
             rb_shown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
@@ -16865,7 +16908,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # acota a cuentas de PERSONA (los equipos lo llevan legítimamente) para bajar el
             # ruido. Solo lectura — listar/abusar la clave es activo.
             rc, scout = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(&(objectCategory=person)(objectClass=user)(msDS-KeyCredentialLink=*))", "sAMAccountName"],
                 timeout=30, quiet=True)
             sc_shown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
@@ -16893,7 +16936,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # equipos HABILITADOS (bit ACCOUNTDISABLE=2 fuera), excluyendo el propio DC
             # (primaryGroupID=516) para no listar algo esperado. Solo lectura.
             rc, plsout = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn,
                  "(&(objectClass=computer)(!(userAccountControl:1.2.840.113556.1.4.803:=2))(!(primaryGroupID=516)))",
                  "sAMAccountName", "pwdLastSet"], timeout=30, quiet=True)
@@ -16925,7 +16968,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # equipos donde aplica (SharpGPOAbuse/pygpoabuse). Se omiten los dos GPO por defecto
             # (Default Domain Policy / Default Domain Controllers Policy) del listado por ruido.
             rc, gpoout = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(objectClass=groupPolicyContainer)",
                  "displayName", "cn", "gPCFileSysPath"], timeout=30, quiet=True)
             gpo_shown = (f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -y *** "
@@ -16963,7 +17006,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # (BloodHound/daclread) → se delega. Solo lectura. Dedup: si '-M laps' ya sacó
             # contraseñas (marcador distinto) esto sigue siendo útil (dice que hay MÁS equipos).
             rc, lapsexp = _run_capture_retry(
-                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", sec_file.name,
+                ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(|(ms-Mcs-AdmPwdExpirationTime=*)(msLAPS-PasswordExpirationTime=*))", "sAMAccountName"],
                 timeout=30, quiet=True)
             laps_comps = _ldif_samaccountnames(lapsexp)
@@ -17923,6 +17966,16 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
         sec_file.write(secret + "\n")
         sec_file.close()
         os.chmod(sec_file.name, 0o600)
+    # 'ldapsearch -y FICHERO' usa el contenido ÍNTEGRO del fichero como contraseña (man
+    # ldapsearch), salto de línea final incluido: reutilizar el fichero de 'nxc -p' (que acaba
+    # en '\n') mandaba 'pass\n' en cada bind → 'Invalid credentials (49)' en las 12 consultas
+    # seguidas, con riesgo de BLOQUEAR la cuenta recién validada. Fichero aparte, sin '\n'.
+    ldap_pw_file = None
+    if secret and not is_hash and np == "ldap":
+        ldap_pw_file = tempfile.NamedTemporaryFile("w", delete=False, suffix=".ldappw")
+        ldap_pw_file.write(secret)
+        ldap_pw_file.close()
+        os.chmod(ldap_pw_file.name, 0o600)
     use_la = local_auth and np in _NXC_LOCAL_AUTH_PROTOS
 
     # BUG real (operator-reported, confirmado en vivo contra 3 objetivos reales — mismo fix que
@@ -17958,15 +18011,17 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
                             domain, use_krb, base, _scope, A, shown_auth, mask)
         elif np == "ldap":
             _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen,
-                             domain, use_krb, base, sec_file, A, shown_sec, shown_auth, kb, mask)
+                             domain, use_krb, base, sec_file, A, shown_sec, shown_auth, kb, mask,
+                             ldap_pw=ldap_pw_file.name if ldap_pw_file else None)
         _creds_enum_fix_certipy_conn(res)
         _creds_enum_fix_certipy_bin(res)
     finally:
-        if sec_file:
-            try:
-                os.unlink(sec_file.name)
-            except OSError as _swallowed:
-                _dbg('no pude borrar un temporal con credenciales', _swallowed)
+        for _tmpf in (sec_file, ldap_pw_file):
+            if _tmpf:
+                try:
+                    os.unlink(_tmpf.name)
+                except OSError as _swallowed:
+                    _dbg('no pude borrar un temporal con credenciales', _swallowed)
 
 
 # ── Fuerza bruta de LISTAS con hydra (ssh/ftp/smb) — Fase 5d ──────────────────────

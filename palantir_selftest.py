@@ -1952,6 +1952,24 @@ def _selftest_impl():
     # Fix: un nombre con comilla doble rompería el -c de smbclient (get "rel" "local") — se descarta.
     _elig_q, _, _, _sq = _loot_eligible([("a\"b.txt", 100), ("ok2.txt", 100)], 1024 * 1024)
     assert _sq == 1 and [r for r, _ in _elig_q] == ["ok2.txt"], (_elig_q, _sq)
+    # Regresión (auditoría SMB 1.2): smbclient trocea '-c' por ';' SIN respetar comillas, así
+    # que un fichero remoto 'a;rm x.txt;b.txt' haría que el 'get' ejecutara 'rm x.txt' en el
+    # share (el nombre lo pone el objetivo). Se descarta igual que la comilla y los de control.
+    _elig_s, _, _, _ss = _loot_eligible([("a;rm x.txt;b.txt", 10), ("dir\\n\x07.txt", 10), ("ok3.txt", 10)], 1024 * 1024)
+    assert _ss == 2 and [r for r, _ in _elig_s] == ["ok3.txt"], (_elig_s, _ss)
+    assert _smbclient_unsafe_name('x;y') and _smbclient_unsafe_name('x"y') and _smbclient_unsafe_name("x\ny")
+    assert not _smbclient_unsafe_name("Dept Shares\\IT\\web.config") and not _smbclient_unsafe_name("año (1).txt")
+    # Regresión (auditoría SMB 1.1): 800 'get' de ruta larga en UN solo '-c' superan el límite de
+    # 128 KiB por argumento de Linux → OSError E2BIG que tumbaba todo el footprint SMB. Se parte
+    # en lotes holgados, sin perder ni reordenar ninguno; y run_capture ya no propaga OSError.
+    _gets = [f'get "Policies\\{{{i:08d}-AAAA-BBBB-CCCC-DDDDDDDDDDDD}}\\Machine\\Preferences\\Groups\\Groups.xml" "/tmp/loot/SYSVOL/{i}/Groups.xml"' * 2
+             for i in range(800)]
+    _gb = _smbclient_get_batches(_gets)
+    assert len(_gb) > 1 and [g for b in _gb for g in b] == _gets, len(_gb)
+    assert all(len(("prompt OFF; " + "; ".join(b)).encode()) < 100000 for b in _gb), [len("; ".join(b)) for b in _gb]
+    assert _smbclient_get_batches([]) == [] and _smbclient_get_batches(["get a b"]) == [["get a b"]]
+    _rc_big, _out_big = run_capture(["true", "x" * 200000], timeout=5, quiet=True)
+    assert _rc_big is None and _out_big == "", (_rc_big, _out_big)
     # _loot_grep: exige un VALOR tras la palabra sensible (pocos FP) y ETIQUETA cada coincidencia.
     _graw = _loot_grep("password: Welcome123!\n"
                        "# acuerdate de cambiar tu password mas tarde\n"      # prosa sin valor → NO cuenta
@@ -5081,12 +5099,16 @@ def _selftest_impl():
     # solo lectura) y la restauración queda como paso MANUAL — nunca se ejecuta ACTION=restore.
     # Tres desenlaces: legible con objetos (hallazgo), no legible (NADA de hallazgo, y la nota dice
     # que eso no equivale a "no hay") y un nxc sin el módulo (ldapsearch manual con el control).
-    def _tomb_run(tomb_out, ldif=None):
+    _ldap_pw_seen = []
+
+    def _tomb_run(tomb_out, ldif=None, secret="Secret123", is_hash=False, have_sd=False):
         cmds = []
         _real_have = globals()["have"]
 
         def _fake(cmd, timeout=None, quiet=False, **kw):
             cmds.append(cmd)
+            if cmd[0] == "ldapsearch" and "-y" in cmd:
+                _ldap_pw_seen.append(Path(cmd[cmd.index("-y") + 1]).read_bytes())
             if cmd[0] == "ldapsearch" and "(isDeleted=TRUE)" in cmd:
                 return 0, ldif or ""
             if "tombstone" in cmd:
@@ -5097,14 +5119,18 @@ def _selftest_impl():
         globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
             (lambda: "FAKE_NXC"), _fake, (lambda: None))
         globals()["have"] = lambda t: (ldif is not None) if t == "ldapsearch" else _real_have(t)
+        _real_sd = globals()["_secretsdump_bin"]
+        if have_sd:
+            globals()["_secretsdump_bin"] = lambda: "FAKE_SECRETSDUMP"
         res = _fp("reuse-ldap", "x", [389])
         try:
-            _creds_enum(res, "FAKE_NXC", "ldap", "10.0.0.1", "svc_restore", "Secret123",
-                        False, False, True, 389, 389, None, domain="corp.local")
+            _creds_enum(res, "FAKE_NXC", "ldap", "10.0.0.1", "svc_restore", secret,
+                        is_hash, False, True, 389, 389, None, domain="corp.local")
         finally:
             globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"] = (
                 _real_nxc_bin2, _real_run_capture, _real_certipy_bin)
             globals()["have"] = _real_have
+            globals()["_secretsdump_bin"] = _real_sd
         return res, cmds
 
     _tres, _tcmds = _tomb_run(_tomb_found)
@@ -5167,6 +5193,20 @@ def _selftest_impl():
     assert len(_trest_l) == 1 and _trest_l[0].startswith("Restore-ADObject -Identity '1c6b1deb") and "-M tombstone" not in _trest_l[0], _trest_l
     _tsteps_l = [s for s in _tres_l["steps"] if "tombstone" in s["cmd"] or "isDeleted" in s["cmd"]]
     assert [s["ok"] for s in _tsteps_l] == [False, True] and "Secret123" not in _tsteps_l[1]["cmd"], _tsteps_l
+    # Regresión (auditoría LDAP C1): 'ldapsearch -y FICHERO' usa el contenido ÍNTEGRO como
+    # contraseña. El fichero de 'nxc -p' acaba en '\n' y se reutilizaba → cada bind mandaba
+    # 'Secret123\n' ("Invalid credentials"), 12 fallos seguidos sobre la cuenta recién validada
+    # (riesgo de bloqueo). El de ldapsearch es otro fichero, SIN salto de línea final.
+    assert _ldap_pw_seen and all(b == b"Secret123" for b in _ldap_pw_seen), _ldap_pw_seen
+    # Regresión (auditoría LDAP C2): con pass-the-hash (sin fichero de contraseña → sin bloque
+    # ldapsearch) y secretsdump presente, la sugerencia de daclread de DCSync usaba un `base_dn`
+    # que solo se asignaba dentro del bloque ldapsearch → UnboundLocalError que tumbaba TODA la
+    # fase de credenciales aportadas. Ahora el DN base existe siempre.
+    _ldap_pw_seen.clear()
+    _tres_pth, _tcmds_pth = _tomb_run(_tomb_empty, ldif=_tomb_ldif, secret="aad3b435b51404eeaad3b435b51404ee",
+                                      is_hash=True, have_sd=True)
+    assert not _ldap_pw_seen and not any(c[0] == "ldapsearch" for c in _tcmds_pth), _tcmds_pth   # sin clave en claro no hay bind simple
+    assert any("TARGET_DN=" in n and "DC=CORP,DC=LOCAL" in n and "RIGHTS=DCSync" in n for n in _tres_pth["next"]), _tres_pth["next"]
 
     # Fixture multi-ESC (2.10.0 G6/7/8 + 2.20.0 G9/10 + 2.21.0 G11-15): ESC2/3/4/7/9/11/13/15/16 →
     # agente Any-Purpose on-behalf-of (ESC2), agente de inscripción (ESC3), reescritura a ESC1 (ESC4),
