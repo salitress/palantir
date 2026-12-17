@@ -247,9 +247,13 @@ def _selftest_impl():
     # discover_domains: sin truncar por TLD y con dominios AD de TLD no 'de laboratorio'
     def _dd(sc="", ex=""):
         return discover_domains([{"scripts": {"x": sc}, "banner": "", "extrainfo": ex}], {})
-    assert _dd("dc1.corp.com is up") == ["dc1.corp.com"]                       # antes: 'dc1.corp'
+    assert _dd("dc1.corp.com is up") == []                                     # antes: 'dc1.corp' (truncado)
+    assert _dd("DNS_Computer_Name: dc1.corp.com") == ["dc1.corp.com"]          # TLD real: solo por campo de AD
+    # nombres ajenos al objetivo en texto libre (cabeceras, enlaces de NSE) NO son dominios detectados
+    assert _dd("http-generator: WordPress 5.8 https://wordpress.org/\nreport to https://nmap.org/x\n"
+               "see https://go.microsoft.com/fwlink emailAddress=admin@apachefriends.org") == []
     assert _dd("Domain name: oscp.exam\nFQDN: dc01.oscp.exam") == ["dc01.oscp.exam", "oscp.exam"]
-    assert _dd("DNS_Domain_Name: secura.yzx") == ["secura.yzx"]                # TLD fuera de la lista
+    assert _dd("DNS_Domain_Name: secura.yzx") == ["secura.yzx"]                # TLD fuera de la lista: por campo
     assert _dd(ex="Domain: sequel.htb0., Site: Default") == ["sequel.htb"]     # extrainfo de LDAP con sufijo '0.'
     assert _dd("Domain: WORKGROUP") == []                                      # un workgroup no es un dominio
     assert base_domain("dc01.inlanefreight.htb") == "inlanefreight.htb"
@@ -3320,6 +3324,24 @@ def _selftest_impl():
         globals()["run_capture"] = _real_la_rc
     assert any(s == "media" and "channel binding en 'Never'" in t for s, t in _lares3["findings"]), _lares3["findings"]
     assert not any("signing NO requerido" in t for _s, t in _lares3["findings"])   # LDAP signing SÍ forzado
+
+    # NTLM desactivado (HTB Voleur): el banner enseña los valores INICIALES de nxc
+    # ('signing:None', 'channel binding:Never') porque no pudo medirlos → ni "NO requerido" ni
+    # "Never": un único "NO comprobable".
+    def _fake_la_rc_nontlm(cmd, timeout=None, **kw):
+        return 0, ("LDAP 10.0.0.1 389 DC [*] None (name:DC) (domain:voleur.htb) "
+                   "(signing:None) (channel binding:Never) (NTLM:False)\n"
+                   "LDAP 10.0.0.1 389 DC [-] voleur.htb\\: STATUS_NOT_SUPPORTED")
+    globals()["run_capture"] = _fake_la_rc_nontlm
+    try:
+        _lares_nt = _fp("ldap", "LDAP", [389])
+        nxc_auth("FAKE_NXC", "ldap", "10.0.0.1", _lares_nt)
+    finally:
+        globals()["run_capture"] = _real_la_rc
+    assert sum("NO comprobable (NTLM desactivado" in t for _s, t in _lares_nt["findings"]) == 1, _lares_nt["findings"]
+    assert not any("signing NO requerido" in t or "channel binding en 'Never'" in t
+                   for _s, t in _lares_nt["findings"]), _lares_nt["findings"]
+    assert "_ldap_signing_disabled" not in _lares_nt
 
     # Ni 'signing:' ni 'channel binding:' en el banner (versión de nxc que no los imprime, o
     # parseo fallido) → "NO comprobado", nunca silencio total (que se lee como "sin problema").

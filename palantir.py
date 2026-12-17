@@ -625,9 +625,12 @@ UDP_PORTS = "53,69,111,123,137,161,500,623,1434,1900,5353"
 
 # TLDs de lab para descubrir el dominio de los servicios enumerados.
 # El lookahead final impide TRUNCAR: 'dc1.corp.com' ya no da 'dc1.corp' (el TLD debe terminar el nombre).
-# 'com|net|org|exam|offsec|yzx' cubren dominios de labs OSCP/PEN-200; el resto de TLD se recoge de los
-# campos estructurados de AD (_DOM_FIELD_RE).
-_DOM_RE = re.compile(r"\b([a-z0-9][a-z0-9.\-]*\.(?:htb|local|lan|thm|box|vl|corp|internal|com|net|org|exam|offsec|yzx))"
+# En TEXTO LIBRE (salida de NSE, banners) solo TLD de laboratorio: 'com|net|org' NO, porque ahí salen
+# nombres ajenos al objetivo ('wordpress.org', 'nmap.org', 'go.microsoft.com'…) que acabarían como
+# "dominio detectado", en /etc/hosts con --add-hosts y hasta como dominio AD. Un dominio real de
+# cualquier TLD ('medtech.com') entra por los campos estructurados de AD (_DOM_FIELD_RE), por los
+# nombres del certificado o por -D/--domain.
+_DOM_RE = re.compile(r"\b([a-z0-9][a-z0-9.\-]*\.(?:htb|local|lan|thm|box|vl|corp|internal|exam|offsec))"
                      r"\b(?![\-.]?[a-z0-9])", re.I)
 # Campos de nmap/AD que SIEMPRE llevan un dominio, con cualquier TLD: 'Domain: sequel.htb0.' (extrainfo
 # de LDAP; el '0.' es el sufijo del site), 'DNS_Domain_Name: x', 'Domain name: x', 'FQDN: x'…
@@ -4875,6 +4878,16 @@ def nxc_auth(nxc, proto, ip, res):
                   note=f"probar si {lbl} abre sesión por {proto.upper()} sin contraseña (credencial por defecto, 1 intento)")
             if proto == "ldap":
                 ldap_tried = True
+            if proto == "ldap" and not ldap_signing_done and re.search(r"\(NTLM:False\)", out or ""):
+                # NTLM desactivado en el DC: nxc mide signing y channel binding con un bind NTLM
+                # (ldap.py: check_ldap_signing/check_ldaps_cbt); si ese bind no llega a hacerse,
+                # el banner enseña los valores INICIALES ('signing:None', 'channel binding:Never'),
+                # que no son un resultado. Ni "sin proteger" ni "forzado": no comprobable así.
+                ldap_signing_done = True
+                res["findings"].append(("info",
+                    "LDAP: signing/channel binding NO comprobable (NTLM desactivado en el DC: nxc los "
+                    "mide con un bind NTLM, así que 'signing:None'/'channel binding:Never' del banner "
+                    "son valores por defecto, no un resultado)"))
             if proto == "ldap" and not ldap_signing_done:
                 signing = _parse_nxc_ldap_signing(out)
                 cbt = _parse_nxc_ldap_cbt(out)
