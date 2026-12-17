@@ -2103,6 +2103,198 @@ def _selftest_impl():
     finally:
         globals()["have"], globals()["run_capture"] = _real_have_loot, _real_rc_loot
     assert _loot_cmds[0][:2] == ["smbclient", "//10.129.232.130/IT"] and "-I" not in _loot_cmds[0]
+    # Regresión (auditoría SMB 1.3): smbclient imprime también los atributos V d t s r c o n e
+    # (Samba util.c, attr_strs); 'n' (no indexado) y 'c' (comprimido) son habituales en Windows y
+    # antes se pegaban al nombre ('passwords.txt   An') → get con nombre falso. Dir 'Dn' = directorio.
+    _ls_attr = ("\\\n"
+                "  passwords.txt                       An      120  Mon Jan  1 00:00:00 2024\n"
+                "  web.config                          Ac      300  Mon Jan  1 00:00:00 2024\n"
+                "  Docs                                Dn        0  Mon Jan  1 00:00:00 2024\n"
+                "  my notes.txt                        Hn       55  Mon Jan  1 00:00:00 2024\n")
+    assert _smb_recurse_files(_ls_attr) == [("passwords.txt", 120), ("web.config", 300), ("my notes.txt", 55)], _smb_recurse_files(_ls_attr)
+    assert _interesting_files(_ls_attr) == ["passwords.txt", "web.config"], _interesting_files(_ls_attr)
+    # Regresión (auditoría SMB 1.8): _nxc_has_data recibe la salida CRUDA (con el log INFO de nxc
+    # --verbose, que no empieza por '[') y daba siempre True → la compuerta de _smb_ad_enum no cerraba.
+    _nxc_raw_denied = ("[18:53:42] INFO     Socket info: host=1.2.3.4, hostname=1.2.3.4, kerberos=False"
+                       "                  connection.py:174\n"
+                       "           INFO     Creating SMBv1 connection to 1.2.3.4                    smb.py:555\n"
+                       "SMB  1.2.3.4  445  DC  [+] dom\\: \n"
+                       "SMB  1.2.3.4  445  DC  [-] Error enumerating domain users: STATUS_ACCESS_DENIED\n")
+    assert _nxc_has_data(_nxc_raw_denied) is False
+    assert _nxc_has_data(_nxc_raw_denied + "SMB  1.2.3.4  445  DC  500: DOM\\Administrator (SidTypeUser)\n") is True
+    # Regresión (auditoría SMB 1.5): claves compuestas/JSON/PHP/unattend que el grep de contenido no veía.
+    for _ln in ('"password": "Sup3rS3cret!"', "UserPassword=Abc123", "DomainAdminPassword=Xx1",
+                "AdminPassword=foo", "MYSQL_ROOT_PASSWORD=r00t", "APP_SECRET=zz", 'strPassword = "pw1"',
+                '$dbpass = "pw2"', '"DefaultPassword"="pw3"', "define('DB_PASSWORD', 'pw4');",
+                "<Password><Value>pw5</Value></Password>", 'ConvertTo-SecureString "pw6" -AsPlainText -Force',
+                "sshpass -p pw8 ssh x@h"):
+        assert _loot_grep(_ln), _ln
+    for _ln in ("username,password,email", "please change your password later", "bypass = true", '"password": ""'):
+        assert not _loot_grep(_ln), _ln
+    # …y una línea de >400 caracteres con 'cpassword' (Groups.xml real de HTB Active) ya no se salta.
+    _long = '<Properties ' + 'x="y" ' * 70 + 'cpassword="edBSHOwhZLTjt/QS9FeIcJ83mjWA98gw9guKOhJOdcqh" userName="a"/>'
+    assert len(_long) > 400 and any("cpassword" in v for _, v in _loot_grep(_long))
+    # Regresión (auditoría SMB 1.6): fichero de texto UTF-16 (BOM o LE sin BOM) → se decodifica en vez de
+    # tratarlo como binario por los NUL.
+    assert "password=b" in _loot_decode_utf16("username=a\r\npassword=b".encode("utf-16"))
+    assert "password=b" in _loot_decode_utf16("password=b".encode("utf-16-le"))
+    assert _loot_decode_utf16(b"MZ\x00\x00\x90\x00\x03") is None and _loot_decode_utf16(b"hola") is None
+    # Regresión (auditoría SMB 1.7): formato REAL del spider de nxc 1.5.1 (smbspider.py):
+    # '//HOST/SHARE/ruta [lastm:… size:…]', con espacios en la ruta; --get-file necesita la ruta sin host ni share.
+    _sp_real = ("SMB 10.10.11.222 445 DC [*] Started spidering\n"
+                "SMB 10.10.11.222 445 DC //10.10.11.222/Development/Automation/Ansible/tox.ini [lastm:'2023-01-01 10:00' size:10]\n"
+                "SMB 10.10.11.222 445 DC //10.10.11.222/Department Shares/IT/web.config [lastm:'n\\a' size:5 offset:0 regex:'passw']\n"
+                "SMB 10.10.11.222 445 DC //10.10.11.222/Department Shares/IT/Old Files/x.txt [lastm:'n\\a' size:5]\n")
+    _sp_hits = _parse_spider_hits(_sp_real)
+    assert _sp_hits == ["//10.10.11.222/Development/Automation/Ansible/tox.ini",
+                        "//10.10.11.222/Department Shares/IT/web.config",
+                        "//10.10.11.222/Department Shares/IT/Old Files/x.txt"], _sp_hits
+    assert _spider_hit_relpath(_sp_hits[0], "Development") == "Automation\\Ansible\\tox.ini"
+    assert _spider_hit_relpath(_sp_hits[2], "Department Shares") == "IT\\Old Files\\x.txt"
+    # Regresión (auditoría SMB: hueco de cobertura): un fichero de alto valor por encima del tope se lista.
+    assert _loot_big_hivalue([("Backup\\ntds.dit", 50 * 2 ** 20), ("a.txt", 50 * 2 ** 20), ("d.vhdx", 10), ("SYSTEM", 3 * 2 ** 20)],
+                             2 * 2 ** 20) == [("Backup\\ntds.dit", 50 * 2 ** 20), ("SYSTEM", 3 * 2 ** 20)]
+
+    # _loot_share (auditoría SMB: mensajes engañosos, --hide-secrets, atribución, alto valor > cap).
+    import tempfile as _tf_loot
+    _real_have_ls, _real_rc_ls, _real_show_ls = globals()["have"], run_capture, globals()["SHOW_SECRETS"]
+    _ls_calls = []
+
+    def _fake_ls_fail(cmd, timeout=None, **kw):
+        _ls_calls.append((cmd, kw))
+        return 1, "session setup failed: NT_STATUS_LOGON_FAILURE"
+    globals()["have"] = lambda *_a, **_k: True
+    globals()["run_capture"] = _fake_ls_fail
+    try:
+        _r_fail = _fp("loot-test", "x", [445])
+        _loot_share(_r_fail, "10.0.0.5", "Finance", ["-U", "corp\\svc%Summer2024!"], None, cred_label="svc")
+        globals()["SHOW_SECRETS"] = False
+        _r_hide = _fp("loot-test", "x", [445])
+        _ls_calls.clear()
+        _loot_share(_r_hide, "10.0.0.5", "Finance", ["-U", "corp\\svc%Summer2024!"], None, cred_label="svc")
+    finally:
+        globals()["have"], globals()["run_capture"], globals()["SHOW_SECRETS"] = _real_have_ls, _real_rc_ls, _real_show_ls
+    assert "NO se pudo listar" in _r_fail["steps"][0]["note"] and "NT_STATUS_LOGON_FAILURE" in _r_fail["steps"][0]["note"]
+    assert "0 ficheros" not in _r_fail["steps"][0]["note"] and _r_fail["steps"][0]["ok"] is False
+    assert "Summer2024!" not in _r_hide["steps"][0]["cmd"] and "***" in _r_hide["steps"][0]["cmd"], _r_hide["steps"][0]["cmd"]
+    assert _ls_calls[0][1].get("mask") == ["Summer2024!"], _ls_calls[0][1]
+    # run_capture(mask=…): la línea impresa y la de commands.log llevan '***', no la contraseña.
+    import contextlib as _cl_m
+    import io as _io_m
+    _buf_m = _io_m.StringIO()
+    with _cl_m.redirect_stdout(_buf_m):
+        run_capture(["true", "-U", "u%Sup3rPass"], timeout=5, mask=["Sup3rPass"])
+    assert "Sup3rPass" not in _buf_m.getvalue() and "***" in _buf_m.getvalue(), _buf_m.getvalue()
+    # atribución: un fichero que ya estaba en disco y que el 'get' de esta identidad NO reescribe no se
+    # atribuye a ella; el que sí bajó, sí. Y un ntds.dit grande se lista aunque no se baje.
+    with _tf_loot.TemporaryDirectory() as _td_loot:
+        _ls_out = ("  old.txt                             A       40  Mon Jan  1 00:00:00 2024\n"
+                   "  new.txt                             A       40  Mon Jan  1 00:00:00 2024\n"
+                   "  ntds.dit                            A 52428800  Mon Jan  1 00:00:00 2024\n")
+        _pre_dir = Path(_td_loot) / "loot" / "Share"
+        _pre_dir.mkdir(parents=True)
+        (_pre_dir / "old.txt").write_text("password=FromOtherIdentity\n")
+
+        def _fake_ls_get(cmd, timeout=None, **kw):
+            if "recurse ON; ls" in cmd[-1]:
+                return 0, _ls_out
+            for _g in cmd[-1].split("; "):
+                if _g.startswith('get "new.txt"'):
+                    Path(_g.split('"')[3]).write_text("password=Fresh123\n")
+            return 0, ""
+        globals()["have"] = lambda *_a, **_k: True
+        globals()["run_capture"] = _fake_ls_get
+        try:
+            _r_attr = _fp("loot-test", "x", [445])
+            _loot_share(_r_attr, "10.0.0.5", "Share", ["-U", "bob%x"], _td_loot, cred_label="bob")
+        finally:
+            globals()["have"], globals()["run_capture"] = _real_have_ls, _real_rc_ls
+    _attr_f = [t for _s, t in _r_attr["findings"]]
+    assert any("new.txt" in t and "Fresh123" in t for t in _attr_f), _attr_f
+    assert not any("old.txt" in t for t in _attr_f), _attr_f
+    assert any("ntds.dit" in t and "NO descargado" in t for t in _attr_f), _attr_f
+
+    # fp_smb: (1.4/1.9/1.10) la sesión nula solo ve IPC$ y guest sí ve 'Public' → se recorre guest; el
+    # hallazgo de IPC$ no se da por lectura; share de despliegue leído por sesión nula → '-N', no 'Administrator';
+    # (1.11) 'smbclient -L' con share de nombre con espacios.
+    def _fake_fp_ids(cmd, timeout=None, **kw):
+        if cmd[0] == "smbclient" and "-L" in cmd:
+            return 0, ("\tSharename       Type      Comment\n\t---------       ----      -------\n"
+                       "\tDepartment Shares Disk      \n\tIPC$            IPC       IPC Service (Disk server)\n")
+        if cmd[0] == "smbclient":
+            _ids_calls.append(cmd)
+            return 0, ""
+        if "--shares" in cmd:
+            _u = cmd[cmd.index("-u") + 1]
+            _hdr = "SMB 10.0.0.5 445 H [*] Windows (name:H) (domain:D) (signing:False) (SMBv1:None)\nSMB 10.0.0.5 445 H [+] D\\{}: \n".format(_u)
+            if _u == "":
+                return 0, _hdr + "SMB 10.0.0.5 445 H IPC$            READ            Remote IPC\n"
+            if _u == "guest":
+                return 0, _hdr + ("SMB 10.0.0.5 445 H Public          READ            \n"
+                                  "SMB 10.0.0.5 445 H REMINST         READ            \n")
+            return 1, ""
+        return 0, ""
+    _ids_calls = []
+    _real_nxcbin_ids, _real_loot_ids = globals()["nxc_bin"], globals()["LOOT"]
+    globals()["have"] = lambda name: name in ("smbclient", "nxc")
+    globals()["nxc_bin"] = lambda: "/usr/bin/nxc"
+    globals()["run_capture"] = _fake_fp_ids
+    globals()["LOOT"] = False
+    try:
+        _idres = fp_smb("10.0.0.5", [{"port": 445}], [{"port": 445, "name": "smb", "scripts": {}}], {}, False)
+    finally:
+        globals()["have"], globals()["run_capture"], globals()["nxc_bin"], globals()["LOOT"] = _real_have_ls, _real_rc_ls, _real_nxcbin_ids, _real_loot_ids
+    _id_f = [t for _s, t in _idres["findings"]]
+    assert not any("legible (READ) vía sesión nula" in t for t in _id_f), _id_f      # IPC$ no es lectura
+    assert any("legible (READ) vía invitado" in t for t in _id_f), _id_f
+    assert any("share visible: Department Shares" in t for t in _id_f), _id_f
+    assert {c[1] for c in _ids_calls if "ls" in c[-1]} >= {"//10.0.0.5/Public", "//10.0.0.5/REMINST"}, _ids_calls
+    _dep_cmd = next(c for c in _idres["next"] if "mget" in c)
+    assert "-U guest%" in _dep_cmd and "Administrator" not in _dep_cmd, _dep_cmd
+    # sesión nula leyendo el share de despliegue → '-N' (antes: '-U Administrator', variable residual del bucle)
+    def _fake_fp_null(cmd, timeout=None, **kw):
+        if cmd[0] == "smbclient":
+            return 0, ""
+        if "--shares" in cmd:
+            _u = cmd[cmd.index("-u") + 1]
+            if _u == "":
+                return 0, "SMB 10.0.0.5 445 H [+] D\\: \nSMB 10.0.0.5 445 H REMINST         READ            \n"
+            return 1, ""
+        return 0, ""
+    globals()["have"] = lambda name: name in ("smbclient", "nxc")
+    globals()["nxc_bin"] = lambda: "/usr/bin/nxc"
+    globals()["run_capture"] = _fake_fp_null
+    globals()["LOOT"] = False
+    try:
+        _nres = fp_smb("10.0.0.5", [{"port": 445}], [{"port": 445, "name": "smb", "scripts": {}}], {}, False)
+    finally:
+        globals()["have"], globals()["run_capture"], globals()["nxc_bin"], globals()["LOOT"] = _real_have_ls, _real_rc_ls, _real_nxcbin_ids, _real_loot_ids
+    _ndep = next(c for c in _nres["next"] if "mget" in c)
+    assert " -N " in _ndep and "Administrator" not in _ndep, _ndep
+    # (mensajes engañosos) DC cuyos sondeos --shares no responden: "no se pudo comprobar", no "SIN sesión anónima".
+    globals()["have"] = lambda name: name == "nxc"
+    globals()["nxc_bin"] = lambda: "/usr/bin/nxc"
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (None, "")
+    try:
+        _dcres = fp_smb("10.0.0.5", [{"port": 445}, {"port": 88}],
+                        [{"port": 445, "name": "smb", "scripts": {}}, {"port": 88, "name": "kerberos-sec", "scripts": {}}], {}, False)
+    finally:
+        globals()["have"], globals()["run_capture"], globals()["nxc_bin"] = _real_have_ls, _real_rc_ls, _real_nxcbin_ids
+    _dc_f = [t for _s, t in _dcres["findings"]]
+    assert any("no se pudo comprobar la sesión anónima" in t for t in _dc_f), _dc_f
+    assert not any("SIN sesión anónima" in t for t in _dc_f), _dc_f
+    # _smb_ad_enum: --rid-brute sin respuesta ≠ "denegado".
+    _real_prog_ad = globals()["_run_capture_progressive"]
+    globals()["_run_capture_progressive"] = lambda cmd, **kw: (None, "")
+    try:
+        _adres = _fp("smb", "SMB", [445])
+        _smb_ad_enum(_adres, "/usr/bin/nxc", "10.0.0.5", "", anon_readable=False)
+    finally:
+        globals()["_run_capture_progressive"] = _real_prog_ad
+    _ad_f = [t for _s, t in _adres["findings"]]
+    assert any("no respondió" in t and "NO se pudo comprobar" in t for t in _ad_f), _ad_f
+    assert not any("RID cycling y shares denegados" in t for t in _ad_f), _ad_f
+
     # _loot_hivalue_hint / _LOOT_HIVALUE_NAME_RE: ficheros de alto valor por NOMBRE (binarios que el
     # grep de texto no vería) + su receta de cracking.
     assert "KeePass" in _loot_hivalue_hint("Backups\\secrets.kdbx")

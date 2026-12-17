@@ -797,7 +797,7 @@ def run(cmd, timeout=None, outfile=None, quiet_stdout=False):
         err(f"no se encuentra '{cmd[0]}' en el PATH."); return None
 
 
-def run_capture(cmd, timeout=None, input_text=None, env=None, quiet=False):
+def run_capture(cmd, timeout=None, input_text=None, env=None, quiet=False, mask=()):
     """Como run(), pero CAPTURA stdout+stderr para meterlo en el informe.
     Devuelve (rc, texto). rc=None si el binario no existe o salta el timeout
     (en ese caso 'texto' trae la salida parcial que hubiera). Si 'env' es un dict,
@@ -812,9 +812,14 @@ def run_capture(cmd, timeout=None, input_text=None, env=None, quiet=False):
     Si `cmd` es una invocación de nxc, se le añade --verbose SIEMPRE (ver
     _ensure_nxc_verbose: fiabilidad del parser, no tiene que ver con VERBOSE/-v de
     palantir) y su salida cruda queda volcada a commands.log (ver _log_nxc_output) —
-    nunca a pantalla por eso solo, solo si --verbose/-v de palantir también está activo."""
+    nunca a pantalla por eso solo, solo si --verbose/-v de palantir también está activo.
+    `mask`: cadenas (secretos que van en el argv, p. ej. el 'pass' de 'smbclient -U user%pass') que se
+    sustituyen por '***' en la línea que se IMPRIME y se escribe en commands.log (--hide-secrets)."""
     cmd = _ensure_nxc_verbose(cmd)
     line = shlex.join(cmd)
+    for _m in mask:
+        if _m:
+            line = line.replace(_m, "***").replace(shlex.quote(_m), "***")
     if not quiet or VERBOSE:
         print(f"{C_GREY}    $ {line}{C_RESET}", flush=True)
     _log(line)
@@ -4061,8 +4066,14 @@ def _nxc_has_data(out):
     'PROTO  IP  PUERTO  HOST' seguido de contenido que NO empieza por un tag [*]/[+]/[-]
     (p. ej. 'IPC$  READ', '500: DOM\\Administrator (SidTypeUser)', 'Minimum password
     length: 7'). Heurística conservadora: ante la duda dice que SÍ hay datos (prefiere no
-    cortar de más; el riesgo malo sería saltarse una enum que SÍ habría funcionado)."""
+    cortar de más; el riesgo malo sería saltarse una enum que SÍ habría funcionado).
+    Recibe la salida CRUDA de run_capture (con el --verbose forzado): las líneas del log interno
+    de la librería ('           INFO     Creating SMBv1 connection…  smb.py:555', reprs de objetos…)
+    NO empiezan por '[' y contaban como datos, dejando la compuerta siempre abierta — se quitan
+    antes de mirar (mismo filtro que _strip_nxc_noise)."""
     for line in out.splitlines():
+        if _NXC_NOISE_RE.search(line) or _NXC_OBJREPR_RE.search(line):
+            continue
         s = line.strip()
         if not s:
             continue
@@ -4918,6 +4929,10 @@ def _smb_ad_enum(res, nxc, ip, auth_user=None, anon_readable=False, base=None):
                     res["findings"].append(("info", pp))
                 if pol.get("lockout_threshold") in ("None", "0"):
                     res["findings"].append(("alta", "AD: sin bloqueo de cuentas (lockout = None/0) — password spraying sin riesgo de bloquear a nadie contra la lista de usuarios ya enumerada"))
+    elif rc is None or not (out or "").strip():
+        res["findings"].append(("info",
+            f"SMB: {ident} aceptada, pero el RID cycling no respondió (timeout o salida vacía): NO se pudo comprobar "
+            "la lectura anónima → repite --rid-brute/--users/--pass-pol a mano"))
     else:
         res["findings"].append(("info",
             f"SMB: {ident} aceptada pero sin lectura anónima (RID cycling y shares denegados) → "
@@ -4988,8 +5003,12 @@ def _deploy_shares(share_names):
 
 # Línea de `smbclient ls`: "  NOMBRE<relleno>ATRIBS   TAMAÑO  Www Mmm DD HH:MM:SS AAAA".
 # El recorrido recursivo intercala líneas "\subdir" que fijan el directorio actual.
+# Atributos que imprime smbclient (Samba libcli/smb/util.c, attr_strs): V D A H S N R d t s r c o n e
+# — antes solo se admitían DAHSRN y una línea con 'n' (no indexado) o 'c' (comprimido), muy habituales
+# en Windows ('An', 'DHn'), arrastraba el atributo al nombre del fichero.
+_SMB_LS_ATTRS = "VDAHSNRdtsrcone"
 _SMB_LS_RE = re.compile(
-    r"^\s+(?P<name>.+?)\s+(?P<attr>[DAHSRN]*)\s+\d+\s+"
+    r"^\s+(?P<name>.+?)\s+(?P<attr>[" + _SMB_LS_ATTRS + r"]*)\s+\d+\s+"
     r"\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4}\s*$")
 
 
@@ -5016,7 +5035,7 @@ def _interesting_files(out):
 
 # Línea de `smbclient ls` con el TAMAÑO capturado (para --loot: decidir qué baja por tamaño).
 _SMB_LS_SIZE_RE = re.compile(
-    r"^\s+(?P<name>.+?)\s+(?P<attr>[DAHSRN]*)\s+(?P<size>\d+)\s+"
+    r"^\s+(?P<name>.+?)\s+(?P<attr>[" + _SMB_LS_ATTRS + r"]*)\s+(?P<size>\d+)\s+"
     r"\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4}\s*$")
 
 
@@ -5062,6 +5081,17 @@ _LOOT_PATTERNS = [
         r"aad3b435b51404eeaad3b435b51404ee:[0-9a-f]{32}|\b[0-9a-f]{32}:[0-9a-f]{32}\b")),
     ("cabecera Authorization", re.compile(r"(?i)authorization\s*:\s*(?:bearer|basic)\s+[A-Za-z0-9+/=._\-]{8,}")),
     ("JWT", re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{6,}")),
+    # Claves COMPUESTAS y formatos que el patrón de arriba no ve (auditoría SMB 1.5): prefijo pegado
+    # ('UserPassword=', 'MYSQL_ROOT_PASSWORD=', 'DefaultPassword'), clave entrecomillada de JSON/.reg
+    # ('"password": "x"', '"DefaultPassword"="x"'), 'define(\'DB_PASSWORD\', \'x\')' de PHP, '$dbpass = "x"'.
+    ("clave compuesta de secreto", re.compile(
+        r"(?i)(?:[A-Za-z0-9_.\-]*(?:pass(?:word|wd)|pwd|secret|token|api[_-]?key|apikey|access[_-]?key)"
+        r"|(?:db|sql|ftp|smb|ldap|mail|admin|user|root|sys|app|web)[_-]?pass)"
+        r"[A-Za-z0-9_]{0,3}[\"']?\s*(?:[:=]{1,2}|=>|[\"']\s*,\s*)\s*[\"']?[^\s\"'<>#,;)]+")),
+    ("password en XML", re.compile(r"(?i)<(?:\w+:)?\w*password>\s*(?:<value>\s*)?[^<\s]")),
+    ("secreto en línea de comandos", re.compile(
+        r"(?i)ConvertTo-SecureString\s+[\"']?[^\s\"']+.*-AsPlainText|\bsshpass\s+-p\s*\S+|"
+        r"\bnet\s+use\s+\S+\s+(?:/user:\S+\s+[^/\s]\S*|[^/\s]\S*\s+/user:\S+)")),
 ]
 # Ficheros de ALTO VALOR por TIPO/NOMBRE: se reportan AUNQUE el grep de contenido no case (p. ej.
 # un KeePass .kdbx o un .pfx son binarios → el grep los salta, pero son oro). (basename, ruta).
@@ -5098,7 +5128,20 @@ def _loot_grep(text):
     hits, seen = [], set()
     for line in text.splitlines():
         s = line.strip()
-        if not s or len(s) > 400:                      # línea gigante (minificado/blob) → no es cred legible
+        if not s:
+            continue
+        if len(s) > 400:
+            # Línea gigante (minificado/blob): no se greppea entera, pero un Groups.xml real trae el
+            # 'cpassword' en una línea de ~480 caracteres → se busca solo ese patrón y se cita la
+            # ventana alrededor del valor (antes se saltaba y se perdía el valor).
+            m = _LOOT_PATTERNS[3][1].search(s)
+            if m:
+                w = s[max(0, m.start() - 40):m.start() + 120]
+                if (_LOOT_PATTERNS[3][0], w) not in seen:
+                    seen.add((_LOOT_PATTERNS[3][0], w))
+                    hits.append((_LOOT_PATTERNS[3][0], w))
+            if len(hits) >= _LOOT_HITS_PER_FILE:
+                break
             continue
         for label, rx in _LOOT_PATTERNS:
             if rx.search(s):
@@ -5129,6 +5172,21 @@ def _is_probably_binary(data):
         return False
     nontext = sum(1 for b in data if b < 9 or (13 < b < 32))
     return nontext / len(data) > 0.30
+
+
+def _loot_decode_utf16(data):
+    """Texto de un fichero UTF-16 (BOM FF FE / FE FF, o UTF-16LE sin BOM por patrón de NULs en las
+    posiciones impares: Notepad 'Unicode', Out-File/transcripts de PowerShell, .reg), o None si no
+    lo parece. Sin esto _is_probably_binary los tomaba por binarios (por los NUL) y no se
+    examinaban (auditoría SMB 1.6). Puro → testeable sin red."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", errors="replace")
+    sample = data[:4096]
+    if len(sample) >= 4 and b"\x00" in sample:
+        odd, even = sample[1::2], sample[0::2]
+        if odd.count(0) >= 0.9 * len(odd) and even.count(0) <= 0.1 * len(even):
+            return data.decode("utf-16-le", errors="replace")
+    return None
 
 
 def _smbclient_unsafe_name(rel):
@@ -5179,6 +5237,18 @@ def _loot_eligible(files, cap):
             continue
         eligible.append((rel, sz))
     return eligible[:_LOOT_MAX_FILES], skipped_big, skipped_fp, skipped_quote
+
+
+_LOOT_BIG_NAME_RE = re.compile(
+    _LOOT_HIVALUE_NAME_RE.pattern[:-2] + r"|.+\.(?:vhdx?|dmp|zip|7z|bak))$", re.I)
+
+
+def _loot_big_hivalue(files, cap):
+    """(rel, tamaño) de los ficheros de ALTO VALOR por nombre que superan el tope de tamaño y por tanto
+    no se descargan (ntds.dit, hives SYSTEM/SAM, .vhdx, .dmp, .zip…): se listan en el informe en vez de
+    quedar solo como un contador. Salta nombres no seguros para el '-c'. Puro → testeable sin red."""
+    return [(rel, sz) for rel, sz in files
+            if sz > cap and _LOOT_BIG_NAME_RE.search(rel) and not _smbclient_unsafe_name(rel)][:20]
 
 
 def _loot_value_summary(hits, limit=3):
@@ -5263,45 +5333,85 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
     tag = f" (cred {cred_label})" if cred_label else ""
     target = smb_target if smb_target else ip
     conn = ["-I", ip] if smb_target and smb_target != ip else []
-    rc, out = run_capture(["smbclient", f"//{target}/{share}"] + conn + auth + ["-c", "recurse ON; ls"], timeout=120)
+    # --hide-secrets: la contraseña/hash va en el argv ('-U user%pass') → se enmascara en la línea
+    # impresa, en commands.log y en el comando guardado en el informe.
+    _msk = []
+    if not SHOW_SECRETS:
+        for _i, _a in enumerate(auth):
+            if _i and auth[_i - 1] == "-U" and "%" in _a and _a.split("%", 1)[1]:
+                _msk.append(_a.split("%", 1)[1])
+    _rk = {"mask": _msk} if _msk else {}
+
+    def _shown(txt):
+        for _m in _msk:
+            txt = txt.replace(_m, "***")
+        return txt
+    _auth_s = _shown(' '.join(conn + auth))
+    rc, out = run_capture(["smbclient", f"//{target}/{share}"] + conn + auth + ["-c", "recurse ON; ls"], timeout=120, **_rk)
     files = _smb_recurse_files(out)
     cap = int(LOOT_MAX_MB * 1024 * 1024)
     eligible, skipped_big, skipped_fp, skipped_quote = _loot_eligible(files, cap)
+    _partial = " — OJO: el listado se cortó por timeout, puede estar incompleto" if rc is None and files else ""
+    # Ficheros de alto valor por encima del tope (ntds.dit, hives, .vhdx, .zip, .dmp…): no se bajan, pero
+    # se LISTAN para que no desaparezcan tras un simple contador (auditoría SMB, hueco de cobertura).
+    for rel, sz in _loot_big_hivalue(files, cap):
+        res["findings"].append(("alta", (
+            f"Botín{tag} '{share}': {rel} — fichero de alto valor de {sz / 1048576:.1f} MB por encima del "
+            f"tope de {LOOT_MAX_MB} MB, NO descargado (sube el tope con --loot N o bájalo a mano)")[:400]))
     if not eligible:
-        _step(res, f"smbclient //{target}/{share} {' '.join(conn + auth)} -c 'recurse ON; ls'   # --loot: nada bajo el cap",
+        if not files and (rc is None or rc != 0 or "NT_STATUS" in out):
+            # El listado FALLÓ (logon failure, access denied, NOT_SUPPORTED con Kerberos, timeout):
+            # no es "0 ficheros", es que no se pudo comprobar nada.
+            _st = re.search(r"NT_STATUS_\w+", out)
+            _step(res, f"smbclient //{target}/{share} {_auth_s} -c 'recurse ON; ls'   # --loot: listado FALLIDO",
+                  False, out, note=f"--loot: NO se pudo listar '{share}' "
+                  f"({_st.group(0) if _st else 'timeout o sin respuesta'}) — no se comprobó nada, no significa que esté vacío")
+            return
+        _step(res, f"smbclient //{target}/{share} {_auth_s} -c 'recurse ON; ls'   # --loot: nada bajo el cap",
               bool(files), out, note=f"--loot: 0 ficheros ≤ {LOOT_MAX_MB} MB en '{share}' "
               f"({len(files)} fichero(s); {skipped_big} por encima del cap; {skipped_fp} ruido de instalador; "
-              f"{skipped_quote} con ';', comilla o carácter de control en el nombre — NO descargados, bájalos a mano)")
+              f"{skipped_quote} con ';', comilla o carácter de control en el nombre — NO descargados, bájalos a mano){_partial}")
         return
     # Directorio local de botín: <base>/loot/<share>/ (o un temporal si no hay --salida).
     import tempfile
     loot_root = (Path(base) / "loot" / _fs_safe(share)) if base else Path(tempfile.mkdtemp(prefix="palantir_loot_"))
     # Descarga: un smbclient con todos los 'get' (dirs locales creados antes; smbclient no los crea).
-    gets, local_map = [], []
+    gets, local_map, _pre = [], [], {}
     for rel, sz in eligible:
         local = loot_root / rel.replace("\\", "/")
         try:
             local.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
             continue
+        try:
+            _pre[local] = local.stat().st_mtime_ns     # ¿ya estaba en disco (otra identidad / --resume)?
+        except OSError:
+            _pre[local] = None
         gets.append(f'get "{rel}" "{local}"')
         local_map.append((rel, local, sz))
     for _batch in _smbclient_get_batches(gets):
-        run_capture(["smbclient", f"//{target}/{share}"] + conn + auth + ["-c", "prompt OFF; " + "; ".join(_batch)], timeout=600)
+        run_capture(["smbclient", f"//{target}/{share}"] + conn + auth + ["-c", "prompt OFF; " + "; ".join(_batch)], timeout=600, **_rk)
     # Grep LOCAL de lo descargado (+ marca por nombre los binarios de alto valor).
     # El VALOR del secreto va en el TEXTO del hallazgo (lo que el operador quiere leer); al bloque
     # de comandos solo van recetas REALES de cracking (vault/clave/GPP). La evidencia línea-a-línea
     # va a un _step (visible en el HTML), nunca como comando.
-    looted, with_hits, evidence = 0, 0, []
+    looted, with_hits, evidence, _stale = 0, 0, [], 0
     for rel, local, _sz in local_map:
         try:
+            _post = local.stat().st_mtime_ns
             data = local.read_bytes()
         except OSError:
+            continue
+        if _pre.get(local) is not None and _post == _pre[local]:
+            # el 'get' de ESTA identidad no escribió nada (fallo/denegado): el fichero lo bajó antes otra
+            # identidad o una ejecución previa → no se atribuye a esta credencial (auditoría SMB 1.12).
+            _stale += 1
             continue
         looted += 1
         is_hivalue = bool(_LOOT_HIVALUE_NAME_RE.search(rel))
         local_rel = f"loot/{_fs_safe(share)}/" + rel.replace("\\", "/")
-        if _is_probably_binary(data[:4096]):
+        _u16 = _loot_decode_utf16(data)
+        if _u16 is None and _is_probably_binary(data[:4096]):
             if is_hivalue:                              # binario de oro (.kdbx/.pfx/…): grep no lo ve → márcalo por nombre
                 with_hits += 1
                 hint = _loot_hivalue_hint(rel)
@@ -5310,7 +5420,7 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
                 res["findings"].append(("alta", _bf))
                 evidence.append(f"{local_rel}  (binario de alto valor)")
             continue
-        text = data.decode("utf-8", errors="replace")
+        text = _u16 if _u16 is not None else data.decode("utf-8", errors="replace")
         hits = _loot_grep(text)
         if not hits and not is_hivalue:
             continue
@@ -5336,7 +5446,8 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
           "\n".join(evidence[:200]) if evidence else "\n".join(f"{rel}  ({sz}B)" for rel, _l, sz in local_map[:50]),
           note=f"--loot: {looted} fichero(s) ≤ {LOOT_MAX_MB} MB descargados de '{share}' a {loot_root} "
                f"({with_hits} con coincidencia; {skipped_big} por encima del cap; {skipped_fp} ruido de instalador; "
-               f"{skipped_quote} con ';', comilla o carácter de control en el nombre — NO descargados, bájalos a mano)")
+               f"{skipped_quote} con ';', comilla o carácter de control en el nombre — NO descargados, bájalos a mano"
+               f"; {_stale} ya estaban en disco sin que esta identidad los reescribiera){_partial}")
 
 
 def _fs_safe(name):
@@ -5376,6 +5487,9 @@ def _smb_spider(res, ip, share, user):
 _SPIDER_SECRET_REGEX = r"passw|pwd|pword|secret|cred|connectionstring|BEGIN RSA|BEGIN OPENSSH|api[_-]?key"
 # Una línea de resultado del spider de nxc lleva la ruta UNC del fichero ("//share/dir/f").
 _SPIDER_PATH_RE = re.compile(r"(//[^\s\[\]]+)")
+# Formato REAL de nxc 1.5.1 (smbspider.py): '//HOST/SHARE/ruta con espacios [lastm:… size:…]' o '… [dir]'.
+# La ruta puede llevar espacios ('Department Shares'), así que se toma hasta el ' [lastm:'/' [dir]'.
+_SPIDER_REAL_RE = re.compile(r"(//\S+?/.+?)\s+\[(?:lastm:|dir\])")
 
 
 def _parse_spider_hits(out):
@@ -5387,9 +5501,9 @@ def _parse_spider_hits(out):
     for line in out.splitlines():
         if re.search(r"\[[*+\-]\]", line) or "spidering" in line.lower():
             continue
-        m = _SPIDER_PATH_RE.search(line)
+        m = _SPIDER_REAL_RE.search(line) or _SPIDER_PATH_RE.search(line)
         if m:
-            hits.append(m.group(1)[:150])
+            hits.append(m.group(1)[:400])
     return list(dict.fromkeys(hits))[:30]
 
 
@@ -5401,12 +5515,15 @@ def _spider_hit_relpath(unc, share):
     Quita el prefijo del share y normaliza a separadores '\\' (los que espera SMB). Puro →
     testeable sin red."""
     rel = (unc or "").lstrip("/")
-    pref = share.rstrip("/") + "/"
-    if rel.startswith(pref):
-        rel = rel[len(pref):]
-    elif "/" in rel:
-        rel = rel.split("/", 1)[1]   # fallback: quita el 1er componente (el share que imprime nxc)
-    return rel.replace("/", "\\")
+    parts = rel.split("/")
+    sh = share.rstrip("/")
+    if parts[0] == sh:                    # formato '//share/ruta' (sin host)
+        parts = parts[1:]
+    elif len(parts) > 2 and parts[1] == sh:   # formato REAL de nxc: '//HOST/share/ruta'
+        parts = parts[2:]
+    elif len(parts) > 1:
+        parts = parts[1:]                 # fallback: quita el 1er componente
+    return "\\".join(parts)
 
 
 # #31: ficheros de LOG de instalación/sistema de Windows donde el regex de secretos casa con la
@@ -5496,9 +5613,13 @@ def fp_smb(ip, ports, services, host, deep, base=None):
         _step(res, f"smbclient -N -L //{ip}", rc == 0, out,
               note="listar comparticiones SIN credenciales (sesión nula): muchos servidores lo permiten")
         for line in out.splitlines():
-            m = re.match(r"\s*(\S+)\s+Disk\s*(.*)", line)
+            # El nombre puede llevar espacios ('Department Shares  Disk'): se toma hasta la 1ª columna
+            # de tipo (Disk/IPC/Printer) y solo cuenta si ese tipo es Disk.
+            m = re.match(r"\s*(.+?)\s+(Disk|IPC|Printer)\b\s*(.*)", line)
+            if m and m.group(2) != "Disk":
+                m = None
             if m and m.group(1) not in ("Sharename", "IPC$", "print$"):
-                res["findings"].append(("media", f"SMB share visible: {m.group(1)}  {m.group(2).strip()}"))
+                res["findings"].append(("media", f"SMB share visible: {m.group(1)}  {m.group(3).strip()}"))
     else:
         res["missing"].append("smbclient")
     if have("rpcclient"):
@@ -5562,7 +5683,8 @@ def fp_smb(ip, ports, services, host, deep, base=None):
     if nxc:
         working = None
         anon_readable = False   # ¿alguna identidad anónima/invitado leyó algo real (share/Null Auth)?
-        spider_user, spider_out = None, ""
+        _spider_ids = []   # [(identidad, [shares legibles reales])]: TODAS las que leen algo (no solo la 1ª)
+        _probe_inconclusive = False   # ¿alguna identidad NO llegó a dar respuesta de nxc (timeout/vacío)?
         signing = None   # SMB signing requerido: lo imprime el banner de nxc SIEMPRE, incluso si
         # el login de esta identidad falla — basta con leerlo de la 1ª respuesta que lo traiga.
         smbv1 = None     # SMBv1 habilitado: mismo banner, misma lógica de "leerlo una vez".
@@ -5570,6 +5692,8 @@ def fp_smb(ip, ports, services, host, deep, base=None):
             rc, out = run_capture([nxc, "smb", ip, "-u", user, "-p", "", "--shares"], timeout=60)
             _step(res, f"{nxc} smb {ip} -u '{user}' -p '' --shares", rc == 0, out,
                   note=f"listar comparticiones y permisos como {lbl} (muchos SMB dejan abierta la sesión nula/invitado)")
+            if rc is None or not re.search(r"\[[-+*]\]", out or ""):
+                _probe_inconclusive = True
             if signing is None:
                 signing = _parse_nxc_signing(out)
             if smbv1 is None:
@@ -5593,12 +5717,15 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                     _attach_cmd(res, _emptylogin_f, [
                         f"nxc smb {ip} -u {shlex.quote(user or 'USER')} -p '' --users --rid-brute"
                         "   # identidad con contraseña vacía: enumera usuarios locales y RIDs por SAMR"])
-            if re.search(r"\bREAD\b", out):
+            # Solo cuenta como lectura un share REAL: 'IPC$ READ' (lo tiene hasta la sesión nula de un
+            # DC cerrado) no es botín, y antes fijaba spider_out/anon_readable con ese único share y
+            # dejaba sin recorrer los shares legibles de las identidades siguientes (auditoría SMB 1.4/1.9).
+            _rshares = _smb_readable_shares(out)
+            if _rshares:
                 anon_readable = True
                 _read_f = f"SMB: al menos un share legible (READ) vía {lbl}"
                 res["findings"].append(("alta", _read_f))
-                if spider_out == "":
-                    spider_user, spider_out = user, out
+                _spider_ids.append((user, _rshares))
                 # Sin un next-step explícito, este hallazgo (sin CVE/ataque fuerte en el texto)
                 # caía al fallback genérico de quick_wins/_cmds_for: "primeros N del pool
                 # combinado SMB+LDAP" — y ese pool, en un DC con credenciales aportadas, trae el
@@ -5607,7 +5734,6 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                 # share legible por guest mostraba 'impacket-GetNPUsers'/'GetUserSPNs' con una
                 # credencial de dominio real, sin ninguna relación con el share. _attach_cmd ata
                 # el paso de verdad (navegar el share a mano) a ESTE hallazgo.
-                _rshares = _smb_readable_shares(out)
                 if _rshares:
                     _rauth = "-N" if not user else f"-U {shlex.quote(user + '%')}"
                     _attach_cmd(res, _read_f, [
@@ -5659,8 +5785,14 @@ def fp_smb(ip, ports, services, host, deep, base=None):
             # porque fp_smb no sabe nada de MSRPC (cada fp_* es independiente).
             res["_signing_disabled"] = True
         # Spidering de los shares legibles (solo lectura) para localizar botín
-        if spider_out and have("smbclient"):
-            shares = _smb_readable_shares(spider_out)
+        if _spider_ids and have("smbclient"):
+            # share → identidad que lo lee (la 1ª que lo ve; las siguientes añaden los que la anterior
+            # no veía: p. ej. la sesión nula solo IPC$ y guest sí 'Public').
+            _share_user = {}
+            for _sid_user, _sid_shares in _spider_ids:
+                for _sh in _sid_shares:
+                    _share_user.setdefault(_sh, _sid_user)
+            shares = list(_share_user)
             if shares:
                 res["findings"].append(("info", f"SMB: spidering de {min(len(shares), 5)} share(s) legible(s): {', '.join(shares[:5])}"))
             # WDS/MDT/SCCM: un share de despliegue legible casi siempre esconde la cuenta de unión al
@@ -5670,9 +5802,12 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                 _dep_f = (f"SMB: share(s) de despliegue WDS/MDT/SCCM legible(s) — {', '.join(_dep[:5])} — "
                           "suelen guardar la credencial de unión al dominio en claro/Base64")
                 res["findings"].append(("alta", _dep_f))
-                _dep_u = spider_user or user or "USER"
+                # identidad que de verdad lee ese share (antes 'user', la variable residual del bucle,
+                # sugería '-U Administrator' para un share leído por sesión nula)
+                _dep_u = _share_user.get(_dep[0], "")
+                _dep_a = "-N" if not _dep_u else f"-U {shlex.quote(_dep_u + '%')}"
                 _dep_cmds = [
-                    f"smbclient '//{ip}/{_dep[0]}' -U {shlex.quote(_dep_u)} -c 'recurse ON; prompt OFF; mget *'   # baja el share de despliegue",
+                    f"smbclient {shlex.quote('//' + ip + '/' + _dep[0])} {_dep_a} -c 'recurse ON; prompt OFF; mget *'   # baja el share de despliegue",
                     "grep -rinaE 'UserID|UserPassword|DomainAdmin|AdminPassword|JoinAccount|Pass(word)?=' . "
                     "   # Bootstrap.ini / CustomSettings.ini → cuenta de unión al dominio",
                     "# además: unattend.xml / sysprep.inf y, dentro de los .wim, 'Autounattend' (7z x boot.wim) → "
@@ -5681,24 +5816,23 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                 res["next"] += _dep_cmds
                 _attach_cmd(res, _dep_f, _dep_cmds)
             for share in shares[:5]:
-                _smb_spider(res, ip, share, spider_user or "")
+                _smb_spider(res, ip, share, _share_user[share])
             # BOTÍN (por defecto): DESCARGA (solo lectura) los ficheros bajo el cap de tamaño de
             # CADA share legible y hace grep LOCAL de su CONTENIDO (+ marca binarios de alto valor
             # por nombre). Lee DENTRO de los ficheros, no solo sus nombres. Va a su propia sección
             # del informe ("🗂️ Botín de shares SMB") para no mezclarse con el ruido de SMB.
             if LOOT and shares:
-                _loot_auth = _smbclient_auth(spider_user or "")
                 _loot_fp = _fp("smb-loot", "🗂️ Botín de shares SMB (contenido descargado, solo lectura)", res["ports"])
                 for share in shares:
-                    _loot_share(_loot_fp, ip, share, _loot_auth, base)
+                    _loot_share(_loot_fp, ip, share, _smbclient_auth(_share_user[share]), base)
                 if _loot_fp["findings"]:
                     res["_loot_fp"] = _loot_fp
             # nxc content-spider: SOLO con --no-loot. Si el botín está activo (por defecto) ya lee
             # dentro de los ficheros, así que el spider de contenido de nxc sería ruido duplicado.
             elif SPIDER and shares:
-                su = spider_user or ""
-                _nxc_spider(res, nxc, ip, ["-u", su, "-p", ""], f"-u {shlex.quote(su)} -p ''",
-                            shares, SPIDER_PATTERN)
+                for su in dict.fromkeys(_share_user.values()):
+                    _nxc_spider(res, nxc, ip, ["-u", su, "-p", ""], f"-u {shlex.quote(su)} -p ''",
+                                [sh for sh in shares if _share_user[sh] == su], SPIDER_PATTERN)
         # ms17-010 (EternalBlue, CVE-2017-0143/0144/...)/smbghost (CVE-2020-0796)/webdav: CUALQUIER
         # host SMB (Windows suelto o DC, a diferencia de Zerologon que es SOLO de un DC) — por eso
         # van FUERA del "if is_domain_controller" de abajo. SIN credenciales (igual que Zerologon:
@@ -5912,7 +6046,11 @@ def fp_smb(ip, ports, services, host, deep, base=None):
             if working is not None:
                 _smb_ad_enum(res, nxc, ip, working, anon_readable=anon_readable, base=base)
             else:
-                res["findings"].append(("info", "DC detectado pero SIN sesión anónima (null/guest no entran) → la enum AD necesita credenciales"))
+                if _probe_inconclusive:
+                    # alguna identidad no respondió (timeout/salida vacía): NO se puede afirmar que no entren
+                    res["findings"].append(("info", "DC detectado; no se pudo comprobar la sesión anónima (nxc no respondió a algún sondeo --shares: timeout o salida vacía) → repítelo a mano; la enum AD necesita sesión o credenciales"))
+                else:
+                    res["findings"].append(("info", "DC detectado pero SIN sesión anónima (null/guest no entran) → la enum AD necesita credenciales"))
                 res["next"].append(f"nxc smb {ip} -u USER -p PASS --users --groups --pass-pol --rid-brute   # enum AD con credenciales (o pásaselas a palantir con -u/-p para la Fase 5d)")
     elif have("smbmap"):
         rc, out = run_capture(["smbmap", "-H", ip], timeout=60)
