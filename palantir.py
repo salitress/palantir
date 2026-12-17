@@ -1891,8 +1891,12 @@ def is_web(p):
                     or (_title not in ("", "not found")))
         if not _own_app:
             return False
-    if n == "http-proxy" or n.startswith("ncacn") or n == "http-rpc-epmap":
+    if n.startswith("ncacn") or n == "http-rpc-epmap":
         return False
+    if n == "http-proxy":
+        # nmap pone 'http-proxy' a un 8080 que -sV no identifica (entrada de tabla): solo es web si
+        # el sondeo de banner (HEAD /) obtuvo una respuesta HTTP; sin ella sigue siendo un proxy puro.
+        return p.get("banner", "").startswith("HTTP/")
     if n.startswith("http") or n in ("https", "http-alt", "ssl/http"):
         return True
     if p["tunnel"] == "ssl" and (n in ("", "unknown") or "http" in n):
@@ -2268,7 +2272,11 @@ def _collapse_catchall_hits(hits, min_count=40, frac=0.9, keep_sample=5):
     by_len = {}
     for h in mass:
         by_len[h.get("length")] = by_len.get(h.get("length"), 0) + 1
-    mode_len = max(by_len.items(), key=lambda kv: kv[1])[0]
+    mode_len, mode_cnt = max(by_len.items(), key=lambda kv: kv[1])
+    # Un catch-all devuelve la MISMA página: mismo status Y mismo tamaño. Con un status dominante
+    # pero tamaños dispersos (45 páginas 200 distintas = un sitio real) no se colapsa nada.
+    if mode_cnt < min_count or mode_cnt < frac * len(hits):
+        return hits
     atypical = sorted((h for h in mass if h.get("length") != mode_len),
                       key=lambda h: (-(h.get("length") or 0), h.get("path") or ""))[:keep_sample]
     collapsed_n = len(mass) - len(atypical)
@@ -2296,7 +2304,9 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
     if host_header:
         target, extra_h, otag = ip, ["-H", f"Host: {host_header}"], host_header
     else:
-        target, extra_h, otag = (hostname or ip), [], "root"
+        # La clave de la caché de --resume lleva el hostname (IP y vhost dan resultados distintos)
+        # y, abajo, las extensiones: reutilizar el JSON de otra configuración daría rutas ajenas.
+        target, extra_h, otag = (hostname or ip), [], (hostname or "root")
     root = f"{scheme}://{target}:{p['port']}/"
     url = f"{root}{subpath}FUZZ"
     extra = (["-e", ext] if ext else []) + extra_h
@@ -2315,6 +2325,10 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
     # Para calcular el path relativo (ver _ffuf_rec_to_hit): SIEMPRE la raíz (scheme://host:puerto/),
     # incluso con `subpath` — así un hit dentro de 'cgi-bin/' sale como 'cgi-bin/user.sh', no 'user.sh'.
     prefix = root
+    if ext:                                      # otras extensiones (-e) → otros resultados: otra clave de caché
+        otag = f"{otag}_e{hashlib.sha1(str(ext).encode()).hexdigest()[:8]}"
+    if not (not stealth and recursion):          # sin -recursion el árbol es otro
+        otag = f"{otag}_nr"
     if subpath:                                  # el .json de un seguimiento NO pisa el del fuzz raíz
         otag = f"{otag}_{subpath.strip('/')}"
     otag = re.sub(r"[^A-Za-z0-9_.-]", "_", otag)
@@ -2449,6 +2463,7 @@ class _FuzzLive:
         self.hits = {}
         self.new = []
         self.dropped = 0
+        self._sig_n = {}         # nº de hits por firma (status, length): detecta el catch-all dominante
         self.partial = []        # listas no recorridas enteras (cortadas/omitidas) — ver fuzz_dirs(partial=)
         self._min = min_interval
         self._clock = clock
@@ -2459,9 +2474,16 @@ class _FuzzLive:
         key = (hit.get("path"), hit.get("status"))
         if key in self.hits:
             return False
+        sig = (hit.get("status"), hit.get("length"))
         if len(self.hits) >= _LIVE_HITS_MAX:
-            self.dropped += 1
-            return False
+            # Tope anti-runaway: solo se descarta lo que ES el ruido del catch-all (la firma
+            # status+tamaño dominante). Un hit con otra firma — el real — se conserva (hasta 2× el
+            # tope, duro) para que un comodín de 20 000 filas no se trague el /admin 200 de después.
+            dom = max(self._sig_n, key=lambda k: self._sig_n[k])
+            if sig == dom or len(self.hits) >= 2 * _LIVE_HITS_MAX:
+                self.dropped += 1
+                return False
+        self._sig_n[sig] = self._sig_n.get(sig, 0) + 1
         self.hits[key] = hit
         self.new.append(hit)
         return True
@@ -2650,7 +2672,14 @@ def fuzz_vhost(ip, p, domain, wordlist, webdir, stealth=False, proxy=None):
     def _collect(results):
         o = []
         for r in results:
-            sub = r.get("input", {}).get("FUZZ")
+            # El campo 'host' del registro de ffuf es la cabecera Host REAL enviada (ya con FUZZ
+            # sustituido; pkg/runner/simple.go: req.Host = httpreq.Host). 'input.FUZZ' puede traer
+            # basura de la autocalibración (-ac): se usa solo si falta 'host'.
+            h = str(r.get("host") or "").strip().lower().rsplit(":", 1)[0] if r.get("host") else ""
+            if h and h.endswith("." + domain.lower()):
+                o.append({"host": h, "status": r.get("status"), "length": r.get("length")})
+                continue
+            sub = (r.get("input") or {}).get("FUZZ")
             if sub is not None:
                 o.append({"host": f"{sub}.{domain}", "status": r.get("status"),
                           "length": r.get("length")})
@@ -7423,8 +7452,14 @@ _CMS_TOOL = {"wordpress": "wpscan", "joomla": "joomscan", "drupal": "droopescan"
 
 def _detect_cms(whatweb_out):
     """¿Qué CMS delata whatweb? 'wordpress'/'joomla'/None (puro — testable sin red)."""
+    # Solo cuentan los NOMBRES de plugin de whatweb y el MetaGenerator/X-Powered-By: el texto libre
+    # (Title[Migrating from WordPress…], RedirectLocation[…], la URL con el hostname) no es evidencia.
+    txt = re.sub(r"https?://\S+", " ", whatweb_out or "")
+    txt = re.sub(r"([A-Za-z][\w-]*)\[([^\]]*)\]",
+                 lambda m: m.group(0) if m.group(1).lower() in ("metagenerator", "x-powered-by", "generator")
+                 else f"{m.group(1)}[]", txt)
     for name, rx in _CMS_RE.items():
-        if rx.search(whatweb_out or ""):
+        if rx.search(txt):
             return name
     return None
 
@@ -7505,6 +7540,8 @@ def _parse_creds_search(out):
 
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 _HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.S)
+_ASSET_TLDS = frozenset("png jpg jpeg gif svg webp avif bmp ico js mjs css map woff woff2 ttf otf eot "
+                        "mp4 webm mp3 json html htm php".split())
 # El truco clásico de ocultar CSS de navegadores viejísimos ('<style><!-- selector {
 # prop:valor; } --></style>') deja un comentario HTML "de verdad" cuyo contenido es solo
 # CSS — cero valor de seguridad (no es un TODO/credencial/nota de desarrollador). Sin
@@ -7521,7 +7558,10 @@ def _extract_emails_comments(body):
     el body que ya trae `_http_get`. `re.S` para que el comentario cace aunque
     ocupe varias líneas. Un comentario que es solo CSS (ver _CSS_RULE_RX) se descarta:
     no aporta nada de seguridad y genera falsos positivos 'alta' de pura plantilla vieja."""
-    emails = sorted(set(_EMAIL_RE.findall(body or "")))
+    # 'logo@2x.png' / 'jquery@3.6.0.min.js' (nombres de recurso con @) casan el regex: se descartan
+    # por TLD de fichero estático — si no, acaban como "usuarios" en ad_users.txt (kerbrute/spray).
+    emails = sorted({e for e in _EMAIL_RE.findall(body or "")
+                     if e.rsplit(".", 1)[-1].lower() not in _ASSET_TLDS})
     comments = [c.strip() for c in _HTML_COMMENT_RE.findall(body or "") if c.strip()]
     comments = [c for c in comments if not _CSS_RULE_RX.search(c)]
     return emails, comments
@@ -8556,6 +8596,19 @@ def _idor_candidates(param_urls, js_bodies=None):
                 hits.append({"url": u, "param": p, "value": v,
                              "value_type": t, "builders": builders})
     return hits
+
+
+def _idor_seq_url(hit):
+    """URL del candidato IDOR secuencial con el valor del parámetro sustituido por "$i" (para el
+    bucle `for i in $(seq …)` sugerido). Las partes fijas van entre comillas simples y "$i" entre
+    comillas dobles: así el shell lo expande y '&' no parte el comando. Si el valor no se localiza
+    en la URL se devuelve la URL tal cual, entrecomillada. Puro."""
+    u = hit["url"]
+    rx = re.compile(r"([?&]" + re.escape(hit["param"]) + r"=)" + re.escape(str(hit["value"])) + r"(?=[&#]|$)")
+    m = rx.search(u)
+    if not m:
+        return shlex.quote(u)
+    return shlex.quote(u[:m.end(1)]) + '"$i"' + shlex.quote(u[m.end():])
 
 
 # A#14 Upload-form bypass recommender: multipart + campo file → tabla de bypass.
@@ -10153,9 +10206,14 @@ def _wpscan_summary(out):
     """De la salida JSON de wpscan (-f json): (componente, nº vulns) por plugin/tema/core
     con vulnerabilidades conocidas + usuarios enumerados. Tolerante a JSON roto/parcial
     (nunca lanza — puro, testable con una salida fija)."""
+    # run_capture mezcla stdout+stderr: un aviso de Ruby antes/después del JSON rompe json.loads.
+    # Se decodifica el primer objeto JSON que empiece en '{' e ignora lo que sobre.
     try:
-        data = json.loads(out)
-    except (json.JSONDecodeError, TypeError):
+        _i = out.index("{")
+        data, _ = json.JSONDecoder().raw_decode(out, _i)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if not isinstance(data, dict):
         return None
     comps = []
     ver = data.get("version") or {}
@@ -10168,7 +10226,12 @@ def _wpscan_summary(out):
             if vulns:
                 comps.append((name, len(vulns)))
     users = sorted((data.get("users") or {}).keys())
-    return {"components": comps, "users": users, "total_vulns": sum(n for _, n in comps)}
+    # wpscan -f json: 'scan_aborted' = no llegó a escanear (p. ej. el sitio redirige a otro host);
+    # 'vuln_api.error' = sin --api-token: las listas de vulnerabilidades salen VACÍAS aunque las haya.
+    _api = data.get("vuln_api") if isinstance(data.get("vuln_api"), dict) else {}
+    return {"components": comps, "users": users, "total_vulns": sum(n for _, n in comps),
+            "aborted": str(data.get("scan_aborted") or ""),
+            "vuln_api_error": str(_api.get("error") or _api.get("http_error") or "")}
 
 
 # nuclei severity → severidad de palantir. 'low' cae a 'info' (SEV_ORDER no tiene 'baja',
@@ -10263,7 +10326,11 @@ def _http_get(url, timeout=8, method="GET", host=None, follow=True, max_bytes=65
             return getattr(r, "status", r.getcode()), hdrs, r.read(max_bytes).decode("latin-1", "replace")
     except urllib.error.HTTPError as e:
         hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
-        return e.code, hdrs, ""
+        try:                                       # el cuerpo de un 4xx/5xx también cuenta (GraphQL, firma de vhost…)
+            body = e.read(max_bytes).decode("latin-1", "replace")
+        except (OSError, ValueError):
+            body = ""
+        return e.code, hdrs, body
     except (urllib.error.URLError, OSError, ValueError):
         return None, {}, ""
 
@@ -10702,6 +10769,51 @@ def _fp_web_nuclei(res, url, port, xu):
         res["missing"].append("nuclei")
 
 
+def _joomscan_refs(out):
+    """Nº de referencias REALES a vulnerabilidades en la salida de joomscan: CVEs ('CVE : CVE-…') y
+    entradas 'EDB : …' que imprime el módulo de vulnerabilidades del core/componentes, más los
+    'Local File Disclosure found'. La cabecera '[+] Core Joomla Vulnerability' sale SIEMPRE
+    (OWASP/joomscan exploit/verexploit.pl: dprint antes de comprobar; si no hay, fprint 'Target
+    Joomla core is not vulnerable'), así que contar la palabra 'vulnerability' daba un falso
+    positivo 'alta' fijo. Puro."""
+    txt = re.sub(r"\x1b\[[0-9;]*m", "", out or "")
+    refs = set(re.findall(r"\bCVE-\d{4}-\d+\b", txt))
+    refs |= set(re.findall(r"(?m)^\W*EDB\s*:\s*(\S+)", txt))
+    return len(refs) + len(re.findall(r"Local File Disclosure found", txt))
+
+
+def _droopescan_summary(out):
+    """Resumen de la salida humana de droopescan (plantillas dscan/common/template/enumerate_*.mustache):
+    '[+] Possible version(s):' + líneas con sangría; '[+] Plugins/Themes found:' + entradas;
+    '[+] Possible interesting urls found:' + entradas. droopescan NO imprime CVEs ni la palabra
+    'vulnerab' → antes el regex nunca daba nada. Puro → {versions, modules, urls}."""
+    versions, modules, urls = [], 0, 0
+    sect = None
+    for ln in re.sub(r"\x1b\[[0-9;]*m", "", out or "").splitlines():
+        t = ln.strip()
+        if t.startswith("[+]"):
+            low = t.lower()
+            if "possible version" in low:
+                sect = "v"
+            elif "interesting" in low and "found" in low and "no " not in low[:8]:
+                sect = "u"
+            elif ("plugins found" in low or "themes found" in low or "modules found" in low):
+                sect = "m"
+            else:
+                sect = None
+            continue
+        if not t or not ln[:1].isspace():
+            continue
+        if sect == "v":
+            versions.append(t)
+        elif sect == "m":
+            if not t.startswith("http"):      # la línea siguiente con solo URL es el 'imu' de la entrada previa
+                modules += 1
+        elif sect == "u":
+            urls += 1
+    return {"versions": versions, "modules": modules, "urls": urls}
+
+
 def _fp_web_cms(res, url, port, whatweb_out):
     cms = _detect_cms(whatweb_out)
     if CMS_SCAN and cms == "wordpress":
@@ -10713,6 +10825,12 @@ def _fp_web_cms(res, url, port, whatweb_out):
                   note="WPScan: versión/plugins/temas/usuarios + vulnerabilidades conocidas (--cms-scan: opt-in)")
             summary = _wpscan_summary(out)
             if summary:
+                if summary["aborted"]:
+                    res["findings"].append(("info", f"WPScan {port}: ABORTADO ({summary['aborted'][:150]}) — "
+                                                    "NO es 'sin hallazgos': no se escaneó nada"))
+                elif summary["vuln_api_error"] and not summary["total_vulns"]:
+                    res["findings"].append(("info", f"WPScan {port}: sin API token de WPScan, no hay datos de "
+                                                    "vulnerabilidades — 0 vulns NO es fiable (wpscan --api-token)"))
                 if summary["total_vulns"]:
                     comps_s = "; ".join(f"{n} ({c} vuln)" for n, c in summary["components"][:5])
                     _wps_f = f"WPScan {port}: {summary['total_vulns']} vulnerabilidad(es) conocida(s) — {comps_s}"
@@ -10730,7 +10848,7 @@ def _fp_web_cms(res, url, port, whatweb_out):
             rc, out = run_capture(["joomscan", "--url", url], timeout=600)
             _step(res, f"joomscan --url {url}", rc == 0, out,
                   note="JoomScan: versión/componentes/vulnerabilidades conocidas de Joomla (--cms-scan: opt-in)")
-            n = len(re.findall(r"(?i)\bvulnerability\b|\bCVE-\d{4}-\d+\b", out))
+            n = _joomscan_refs(out)
             if n:
                 _joom_f = f"JoomScan {port}: {n} referencia(s) a vulnerabilidad en la salida (revisar detalle en los pasos)"
                 res["findings"].append(("alta", _joom_f))
@@ -10744,12 +10862,13 @@ def _fp_web_cms(res, url, port, whatweb_out):
             rc, out = run_capture(["droopescan", "scan", "drupal", "-u", url], timeout=600)
             _step(res, f"droopescan scan drupal -u {url}", rc == 0, out,
                   note="droopescan: versión/módulos/temas de Drupal + rutas interesantes (--cms-scan: opt-in)")
-            n = len(re.findall(r"(?i)\bvulnerab|\bCVE-\d{4}-\d+\b", out))
-            if n:
-                _droop_f = f"droopescan {port}: {n} referencia(s) a vulnerabilidad en la salida (revisar detalle en los pasos)"
-                res["findings"].append(("alta", _droop_f))
+            _ds = _droopescan_summary(out)
+            if _ds["versions"] or _ds["modules"] or _ds["urls"]:
+                _droop_f = (f"droopescan {port}: Drupal versión(es) posible(s) {', '.join(_ds['versions']) or '?'}; "
+                            f"{_ds['modules']} módulo(s)/tema(s), {_ds['urls']} URL(s) interesante(s) (detalle en los pasos)")
+                res["findings"].append(("info", _droop_f))
                 _attach_cmd(res, _droop_f, [
-                    f"droopescan scan drupal -u {url} | tee droop.txt ; grep -iE 'CVE|vulnerab|version' droop.txt   # lee la versión/módulos; luego 'searchsploit drupal <versión>'"])
+                    f"droopescan scan drupal -u {url} | tee droop.txt   # lee la versión/módulos; luego 'searchsploit drupal {(_ds['versions'] or ['<versión>'])[-1]}'"])
         else:
             res["missing"].append("droopescan")
 
@@ -10839,12 +10958,6 @@ def _fp_web_crawl(res, url, port, ip, target, hostname, _xu, whatweb_out):
                         _merge_extra_identities(str(_base), list(all_emails), label=f"web@{ip}:{port}")
                 except (OSError, AttributeError) as _swallowed:
                     _dbg('no pude calcular la carpeta base de resultados', _swallowed)
-                # A#4 version→CVE: pasa el whatweb_out por la tabla curada por si hay un CMS/
-                # componente con versión conocida vulnerable (PRTG/CF/vsftpd/etc. detectables aquí).
-                for _hit in _banner_cves(whatweb_out):
-                    res["findings"].append((_hit["severity"],
-                        f"Web {port}: {_hit['desc']} (versión detectada: {_hit['version']}) — {_hit['cve']}{_hit['cvss']}"))
-                    res["next"].append(f"{_hit['cmd']}   # CVE {_hit['cve']}")
                 # A#11 cloud-storage passivo: escanea el source HTML descargado buscando S3/Azure Blob/GCS.
                 _cloud_all = set()
                 for _u in crawled["urls"][:40]:
@@ -10923,8 +11036,9 @@ def _fp_web_crawl(res, url, port, ip, target, hostname, _xu, whatweb_out):
                     _has_opaque = any(h["value_type"] in ("md5", "sha1", "b64", "hex", "uuid") for h in _idor)
                     if _has_seq:
                         res["next"].append(
-                            "# IDOR mass-enum (seq): for i in $(seq 1 1000); do "
-                            f"curl -s -o out/$i.html '{_idor[0]['url']}' ; done   # autorizado → diff para encontrar privs")
+                            "# IDOR mass-enum (seq): mkdir -p out; for i in $(seq 1 1000); do "
+                            f"curl -s -o out/$i.html {_idor_seq_url(next(h for h in _idor if h['value_type'] == 'seq'))} ; "
+                            "done   # autorizado → diff para encontrar privs")
                     if _has_opaque:
                         _bld_hit = next((h for h in _idor if h.get("builders")), None)
                         _bld = ", ".join(_bld_hit["builders"]) if _bld_hit else ""
@@ -11061,6 +11175,12 @@ def fp_web_slow(ip, p, res, whatweb_out, host, deep, hostname=None, extra_urls=N
     if NUCLEI:
         _fp_web_nuclei(res, url, port, _xu)
     _fp_web_cms(res, url, port, whatweb_out)
+    # A#4 version→CVE: whatweb_out contra la tabla curada (PRTG/CF/vsftpd/etc. detectables aquí).
+    # NO depende del crawl: antes solo corría anidado dentro de katana (--crawl + URLs halladas).
+    for _hit in _banner_cves(whatweb_out):
+        res["findings"].append((_hit["severity"],
+            f"Web {port}: {_hit['desc']} (versión detectada: {_hit['version']}) — {_hit['cve']}{_hit['cvss']}"))
+        res["next"].append(f"{_hit['cmd']}   # CVE {_hit['cve']}")
     _fp_web_crawl(res, url, port, ip, target, hostname, _xu, whatweb_out)
 
 
@@ -24048,6 +24168,7 @@ def run_one(ip, name, args, folder=None):
             # sirve un árbol distinto. Se conecta a la IP con Host: <vhost> (no depende de
             # DNS). Acotado a 6 vhosts para no disparar el tiempo.
             vh_fqdns = sorted({h["host"] for _, hits in vhosts for h in hits})
+            _FUZZ_STOP.clear()   # el Ctrl-C de la Fase 6 cortó SOLO aquel fuzzing: sin esto fuzz_dirs sale al instante y 7b dice "sin resultados"
             if wls and vh_fqdns and len(vh_fqdns) <= 6:
                 phase(f"Fase 7b — fuzzing de directorios por vhost ({len(vh_fqdns)} nombre/s, Host: por cabecera)",
                       "cada vhost puede servir un árbol de directorios distinto; la Fase 6 solo vio el vhost por defecto del servidor")

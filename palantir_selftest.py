@@ -308,6 +308,9 @@ def _selftest_impl():
     assert is_web(fake(name="http", port=8080))
     assert is_web(fake(name="unknown", port=3000))       # puerto web típico (dev server) sin fingerprint de nmap → web
     assert not is_web(fake(name="unknown", port=2222))   # puerto no web desconocido → NO se fuzzea
+    # http-proxy (nmap lo pone a un 8080 sin identificar): web SOLO si el sondeo HEAD / obtuvo HTTP/
+    assert is_web(fake(name="http-proxy", port=8080, banner="HTTP/1.1 200 OK"))
+    assert not is_web(fake(name="http-proxy", port=8080, banner=""))
     # #7: bajo TUNNEL, ffuf baja la concurrencia (-t 8, no -t 40) para no saturar el pivot ni
     # devolver resultados parciales como completos.
     _real_run_ff, _real_tunnel_ff, _ff_cmd = globals()["_run_ffuf_stream"], TUNNEL, {}
@@ -363,6 +366,23 @@ def _selftest_impl():
     finally:
         globals()["run_ffuf"] = _real_run_ffuf
     assert len(_rf_calls) == 1
+
+    # --resume: la clave de la caché incluye hostname y extensiones. Antes 'ffuf_80_root_<lista>.json'
+    # valía para la IP, para el hostname y para cualquier --ext: reutilizaba rutas de OTRA configuración.
+    _fd_cached.write_text(json.dumps({"results": [{"input": {"FUZZ": "admin"}, "status": 200, "length": 123}]}))
+    _rf_calls.clear()
+    globals()["run_ffuf"] = lambda *a, **kw: (_rf_calls.append(a), [])[1]
+    globals()["RESUME"] = True
+    try:
+        fuzz_dirs("10.0.0.1", {"port": 80, "tunnel": "", "name": "http"}, [str(_fd_wl)], None, _fd_dir,
+                  hostname="box.htb")                     # otro host → NO reutiliza el .json de la IP
+        assert len(_rf_calls) == 1, _rf_calls
+        fuzz_dirs("10.0.0.1", {"port": 80, "tunnel": "", "name": "http"}, [str(_fd_wl)], ".php,.txt", _fd_dir)
+        assert len(_rf_calls) == 2, _rf_calls             # otra --ext → tampoco
+        fuzz_dirs("10.0.0.1", {"port": 80, "tunnel": "", "name": "http"}, [str(_fd_wl)], None, _fd_dir)
+        assert len(_rf_calls) == 2, _rf_calls             # misma config que el .json cacheado → SÍ lo reutiliza
+    finally:
+        globals()["run_ffuf"], globals()["RESUME"] = _real_run_ffuf, False
 
     # ── v2.32.0: marcadores '.done', --resume honesto, presupuesto y orden de wordlists ─────────
     # (1) ffuf real: -maxtime corta con rc=0 y deja un JSON VÁLIDO → solo el tiempo delata el corte.
@@ -600,6 +620,23 @@ def _selftest_impl():
     _cc_even = ([{"path": f"a{i}", "status": 200, "length": i} for i in range(50)]
                 + [{"path": f"b{i}", "status": 403, "length": i} for i in range(50)])
     assert _collapse_catchall_hits(_cc_even) is _cc_even             # 50/100 < 90% → intacto
+
+    # un sitio real con status dominante pero tamaños DISTINTOS no es un catch-all: no se colapsa
+    _cc_site = ([{"path": f"page{i}", "status": 200, "length": 1000 + i} for i in range(45)]
+                + [{"path": f"dir{i}/", "status": 301, "length": 0} for i in range(3)])
+    assert _collapse_catchall_hits(_cc_site) is _cc_site
+    # _FuzzLive: el tope anti-runaway descarta el ruido del catch-all, NO los hits reales posteriores
+    _real_lhm = globals()["_LIVE_HITS_MAX"]
+    globals()["_LIVE_HITS_MAX"] = 50
+    try:
+        _fl = _FuzzLive()
+        for _i in range(50):
+            _fl.add({"path": f"n{_i}", "status": 500, "length": 9})
+        assert not _fl.add({"path": "n_extra", "status": 500, "length": 9}) and _fl.dropped == 1
+        _fl.merge([{"path": "admin", "status": 200, "length": 77}, {"path": "backup.zip", "status": 200, "length": 5}])
+        assert {"admin", "backup.zip"} <= {h["path"] for h in _fl.snapshot()}, _fl.snapshot()
+    finally:
+        globals()["_LIVE_HITS_MAX"] = _real_lhm
 
     # detección de IIS para el mini-recon web
     assert _is_iis(fake(product="Microsoft IIS httpd", version="10.0"))
@@ -6328,6 +6365,9 @@ def _selftest_impl():
     # --cms-scan: detección de CMS (puro) + parseo de wpscan -f json (tolerante a JSON roto)
     assert _detect_cms("HTTPServer[Apache], WordPress[6.4.2], PHP[8.1]") == "wordpress"
     assert _detect_cms("MetaGenerator[Joomla! - Open Source CMS]") == "joomla"
+    assert _detect_cms("http://x [200 OK] Apache[2.4], Title[Migrating from WordPress to Hugo]") is None
+    assert _detect_cms("http://wordpress.box.htb/ [301 Moved] RedirectLocation[http://joomla.x/]") is None
+    assert _detect_cms("Title[Blog], WordPress, PHP[8.1]") == "wordpress"          # plugin sin versión (nombre pelado)
     assert _detect_cms("Apache, PHP") is None
     # _whatweb_products: solo tokens con firma propia ('Nombre[valor]'), sin el ruido
     # de fingerprinting (jQuery/cookies/IP...) ni duplicados, orden de aparición.
@@ -6359,6 +6399,60 @@ def _selftest_impl():
     _wps = _wpscan_summary(_wp_json)
     assert _wps["total_vulns"] == 3 and _wps["users"] == ["admin", "editor"]
     assert ("core 6.4.2", 1) in _wps["components"] and ("akismet", 2) in _wps["components"]
+    # wpscan: avisos de Ruby (stderr mezclado) alrededor del JSON no lo invalidan; scan_aborted y
+    # vuln_api.error (sin --api-token) se exponen en vez de parecer "0 vulnerabilidades"
+    _wps_noise = _wpscan_summary("warning: Ruby 3.0\n" + _wp_json + "\n[!] algo en stderr")
+    assert _wps_noise and _wps_noise["total_vulns"] == 3 and _wps_noise["aborted"] == ""
+    _wps_ab = _wpscan_summary(json.dumps({"scan_aborted": "The URL supplied redirects to http://box.htb/"}))
+    assert _wps_ab["aborted"].startswith("The URL supplied redirects") and _wps_ab["total_vulns"] == 0
+    _wps_nt = _wpscan_summary(json.dumps({"vuln_api": {"error": "No WPScan API Token given"}, "plugins": {"a": {}}}))
+    assert "API Token" in _wps_nt["vuln_api_error"]
+    _wps_nt_f = _nres_wp = _fp("web", "Web", [80])
+    _real_have_wp, _real_rc_wp, _real_cms_wp = globals()["have"], run_capture, globals()["CMS_SCAN"]
+    globals()["have"] = lambda name: name == "wpscan"
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, json.dumps({"scan_aborted": "redirects to http://box.htb/"}))
+    globals()["CMS_SCAN"] = True
+    try:
+        _fp_web_cms(_nres_wp, "http://10.0.0.1:80/", 80, "WordPress[6.4]")
+    finally:
+        globals()["have"], globals()["run_capture"], globals()["CMS_SCAN"] = _real_have_wp, _real_rc_wp, _real_cms_wp
+    assert any("WPScan 80: ABORTADO" in t for _s, t in _wps_nt_f["findings"]), _wps_nt_f["findings"]
+    # joomscan: la cabecera '[+] Core Joomla Vulnerability' sale SIEMPRE; solo cuentan CVE/EDB reales
+    # (OWASP/joomscan exploit/verexploit.pl: dprint + fprint 'Target Joomla core is not vulnerable')
+    _js_clean = ("[+] Core Joomla Vulnerability\n[++] Target Joomla core is not vulnerable\n"
+                 "[+] Checking Directory Listing\n[++] directory has directory listing :\n")
+    assert _joomscan_refs(_js_clean) == 0
+    _js_vuln = ("[+] Core Joomla Vulnerability\n[++] Joomla! 1.0.9 - (Weblinks) Blind SQL Injection\n"
+                "CVE : CVE-2006-7247\nEDB : https://www.exploit-db.com/exploits/1922/\n")
+    assert _joomscan_refs(_js_vuln) == 2
+    # droopescan: formato real de sus plantillas enumerate_*.mustache (sin CVEs ni la palabra 'vulnerab')
+    _ds_out = ("[+] Plugins found:\n    profile http://x/modules/profile/\n        http://x/modules/profile/LICENSE.txt\n"
+               "    php http://x/modules/php/\n\n[+] No themes found.\n\n"
+               "[+] Possible version(s):\n    7.56\n    7.57\n\n"
+               "[+] Possible interesting urls found:\n    Default admin - http://x/user/login\n")
+    _ds = _droopescan_summary(_ds_out)
+    assert _ds == {"versions": ["7.56", "7.57"], "modules": 2, "urls": 1}, _ds
+    assert _droopescan_summary("[+] No plugins found.\n[+] No interesting urls found.\n") == \
+        {"versions": [], "modules": 0, "urls": 0}
+    # emails: nombres de recurso con '@' (logo@2x.png, jquery@3.6.0.min.js) no son correos
+    _em, _ = _extract_emails_comments('<img src="logo@2x.png"><script src="jquery@3.6.0.min.js"></script> admin@box.htb')
+    assert _em == ["admin@box.htb"], _em
+    # IDOR secuencial: el comando sugerido sustituye el valor por "$i" (antes iteraba sobre una URL fija)
+    _idu = _idor_seq_url({"url": "http://x/api/user?id=42&v=1", "param": "id", "value": "42"})
+    assert _idu == "'http://x/api/user?id='\"$i\"'&v=1'", _idu
+    # whatweb → CVE de versión NO depende del crawl: fp_web_slow lo hace sin --crawl
+    _nres_bc = _fp("web", "Web", [80])
+    _real_have_bc = globals()["have"]
+    globals()["have"] = lambda name: False
+    try:
+        fp_web_slow("10.0.0.1", {"port": 80, "name": "http", "tunnel": ""}, _nres_bc, "ProFTPD 1.3.5", {}, False)
+    finally:
+        globals()["have"] = _real_have_bc
+    assert any("CVE-2015-3306" in t for _s, t in _nres_bc["findings"]), _nres_bc["findings"]
+    # Fase 7b: el Ctrl-C de la Fase 6 deja _FUZZ_STOP puesto; run_one lo limpia antes de la 7b
+    import inspect as _insp
+    _ro_src = _insp.getsource(run_one)
+    assert _ro_src.index("_FUZZ_STOP.clear()", _ro_src.index("vh_fqdns = sorted")) < _ro_src.index('phase(f"Fase 7b')
     # --crawl: parseo del jsonl de katana (esquema real: URL en request.endpoint,
     # formularios en response.forms — verificado en vivo contra inlanefreight.com)
     _katana_jsonl = "\n".join([
@@ -6995,6 +7089,36 @@ def _selftest_impl():
     _vh_sig = {"real.x": (200, 120, "A"), "catch.x": (301, 20, "B")}
     assert _drop_catchall(_vh_hits, (301, 20, "B"), lambda h: _vh_sig[h["host"]]) == [{"host": "real.x"}]
     assert _drop_catchall(_vh_hits, (None, 0, ""), lambda h: _vh_sig[h["host"]]) == _vh_hits  # sin baseline: no filtra
+
+    # fuzz_vhost lee el campo 'host' del registro de ffuf (la cabecera Host REAL enviada), no
+    # 'input.FUZZ': con -ac este puede traer basura de autocalibración (pkg/output/file_json.go: 'host').
+    _real_rff, _real_vs = globals()["run_ffuf"], globals()["_vhost_sig"]
+    globals()["run_ffuf"] = lambda *a, **kw: [
+        {"input": {"FUZZ": "admindWbVpRap"}, "host": "dev.box.htb", "status": 200, "length": 50},
+        {"input": {"FUZZ": "www"}, "status": 200, "length": 51}]      # sin 'host' → red de seguridad
+    globals()["_vhost_sig"] = lambda ip, p, host, max_bytes=65536: (404, 5, "x") if host.endswith(".box.htb") and host.split(".")[0] not in ("dev", "www") else (200, 50, host)
+    try:
+        _vh_out = fuzz_vhost("10.0.0.1", {"port": 80, "tunnel": "", "name": "http"}, "box.htb", "/tmp/wl", Path(tempfile.mkdtemp()))
+    finally:
+        globals()["run_ffuf"], globals()["_vhost_sig"] = _real_rff, _real_vs
+    assert [h["host"] for h in _vh_out] == ["dev.box.htb", "www.box.htb"], _vh_out
+    # _http_get conserva el cuerpo de un 4xx/5xx (GraphQL 400, firma de vhost, filtro -fs)
+    import io as _io_hg
+    import urllib.error as _ue
+    import urllib.request as _ur
+
+    class _FakeOpener:
+        def open(self, req, timeout=None):
+            raise _ue.HTTPError(req.full_url, 400, "Bad Request", {"Content-Type": "application/json"},
+                                _io_hg.BytesIO(b'{"errors":[{"message":"Must provide query string."}]}'))
+    _real_bo = _ur.build_opener
+    _ur.build_opener = lambda *h: _FakeOpener()
+    try:
+        _hg = _http_get("http://x/graphql")
+    finally:
+        _ur.build_opener = _real_bo
+    assert _hg[0] == 400 and "Must provide query string" in _hg[2], _hg
+    assert _hg[1].get("content-type") == "application/json"
 
     # fuzz_subdomains: _dig_a_ips descarta la(s) línea(s) de CNAME intermedio (acaban en '.',
     # nunca son una IP) y se queda solo con el/los registro(s) A finales. Puro, sin red.
