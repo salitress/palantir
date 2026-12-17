@@ -1384,6 +1384,10 @@ def _selftest_impl():
     # IP sola como target, sin '--kdcHost'/'-d' (confirmado en vivo que sobran una vez krb5.conf+reloj están listos)
     assert "nxc smb 10.129.232.130 -u ryan.naylor -p HollowOct31Nyt -k" in _krb_retry, _krb_retry
     assert "--kdcHost" not in _krb_retry and " -d " not in _krb_retry, _krb_retry
+    # el bloque tras el texto explicativo debe ser bash VÁLIDO (antes: '&&' al inicio de línea → rc 2)
+    _krb_body = _krb_retry.split("): ", 1)[1]
+    _bn = subprocess.run(["bash", "-n"], input=_krb_body, text=True, capture_output=True)
+    assert _bn.returncode == 0, (_bn.stderr, _krb_body)
     # provided_creds_check (1-a-1): el CredSSP de aardwolf por RDP genera un hallazgo 'media' +
     # next-step de verificación manual con xfreerdp, en vez de descartar la credencial en silencio
     # como si fuera un rechazo real (antes: ok=False y punto, sin ninguna señal distinta).
@@ -4397,6 +4401,15 @@ def _selftest_impl():
     assert "-hashes :dead" in _cred_use_cmd("smb", "10.0.0.1", "adm", "dead", is_hash=True)
     assert _cred_use_cmd("mssql", "10.0.0.1", "sa", "pw").startswith("impacket-mssqlclient sa:pw@10.0.0.1")
     assert _cred_use_cmd("ftp", "10.0.0.1", "u", "p").startswith("ftp 10.0.0.1")
+    # _cred_use_cmd: RDP con hash → '/pth:' (no '/p::hash'); MSSQL por Kerberos lleva dominio y FQDN del
+    # DC (no la IP pelada); un protocolo genérico (wmi) con use_krb añade '-k'.
+    _rdp_h = _cred_use_cmd("rdp", "10.0.0.1", "bob", "aabbcc", is_hash=True)
+    assert "/pth:aabbcc" in _rdp_h and "/p:" not in _rdp_h.replace("/pth:", ""), _rdp_h
+    _ms_k = _cred_use_cmd("mssql", "10.0.0.1", "bob", "pw", use_krb=True, domain="corp.local",
+                          dc_host="dc01.corp.local")
+    assert _ms_k.startswith("impacket-mssqlclient -k corp.local/bob@dc01.corp.local -dc-ip 10.0.0.1"), _ms_k
+    assert " -k " in _cred_use_cmd("wmi", "10.0.0.1", "bob", "pw", use_krb=True)
+    assert " -k " not in _cred_use_cmd("wmi", "10.0.0.1", "bob", "pw")
     assert _cred_use_cmd("vnc", "10.0.0.1", "", "p", port=5900).startswith("vncviewer 10.0.0.1 5900")
     assert _cred_use_cmd("imap", "10.0.0.1", "u", "p").startswith("nxc imap 10.0.0.1 -u u -p p")  # genérico
     # P2 (operator-asked, visto en vivo HTB Sauna/EGOTISTICAL-BANK.LOCAL): sin --dns-server, nxc
