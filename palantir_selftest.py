@@ -2818,6 +2818,15 @@ def _selftest_impl():
     assert _read_ad_users(_ad_dir) == ["administrator", "jon", "svc_sql"]
     assert _read_ad_users(Path(tempfile.mkdtemp())) == []
     assert _read_ad_users(None) == []
+    # Identidades NO-AD (SMTP/finger/web) entran en ad_users.txt para el spray pero NO cuentan como
+    # "usuarios AD conocidos": no deben apagar kerbrute. Una confirmación AD las promociona.
+    _na_dir = Path(tempfile.mkdtemp())
+    _merge_extra_identities(str(_na_dir), ["root", "postmaster@corp.local"])
+    assert sorted(_read_ad_users(_na_dir)) == ["postmaster", "root"]
+    assert _read_ad_users_ad_only(_na_dir) == []
+    _merge_write_ad_users(_na_dir, ["Root", "alice"])           # kerbrute/SMB confirman 'root' y 'alice'
+    assert sorted(_read_ad_users_ad_only(_na_dir)) == ["alice", "root"]
+    assert _read_ad_users_ad_only(None) == []
 
     # _spray_phase: rocía ad_users.txt con kerbrute passwordspray --safe; un acierto → hallazgo
     # crítico y la contraseña en claro (por defecto) en el paso guardado. kerbrute/run_capture mockeados.

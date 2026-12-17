@@ -10053,7 +10053,7 @@ def _merge_extra_identities(base, identities, label=""):
     if not norm or not base:
         return 0
     try:
-        merged = _merge_write_ad_users(base, norm)
+        merged = _merge_write_ad_users(base, norm, non_ad=True)
     except OSError:
         return 0
     return len(merged)
@@ -11617,7 +11617,14 @@ def _ad_users_path(base):
     return str(Path(base) / "ad_users.txt") if base else "ad_users.txt"
 
 
-def _merge_write_ad_users(base, users):
+def _nonad_users_path(base):
+    """Fichero hermano de ad_users.txt con las identidades que vienen de orígenes NO-AD (SMTP,
+    finger, SNMP, emails web): candidatos útiles para spray, pero NO prueban que el dominio ya se
+    haya enumerado (no deben apagar kerbrute). Ver _merge_write_ad_users(non_ad=True)."""
+    return Path(base) / ".ad_users_nonad.txt"
+
+
+def _merge_write_ad_users(base, users, non_ad=False):
     """Escribe <base>/ad_users.txt MEZCLANDO con lo que ya hubiera, en vez de pisarlo entero.
     Dos fuentes DISTINTAS escriben a este mismo fichero: kerbrute (Fase 5, adivina cuentas
     por wordlist contra Kerberos pre-auth) y la enum AD con credencial ya validada (Fase 5d,
@@ -11641,6 +11648,21 @@ def _merge_write_ad_users(base, users):
             _dbg('ad_users.txt previo ilegible — se sobrescribe', _swallowed)
     merged = _dedup_ci(existing + list(users))
     path.write_text("\n".join(merged) + "\n", encoding="utf-8")
+    # Marca de procedencia: una identidad no-AD se anota aparte; una AD (kerbrute/SMB/LDAP) la
+    # promociona (la quita de la lista no-AD). Best-effort: nunca lanza.
+    try:
+        npath = _nonad_users_path(base)
+        prev = [l.strip() for l in npath.read_text(encoding="utf-8", errors="replace").splitlines()
+                if l.strip()] if npath.is_file() else []
+        if non_ad:
+            cur = _dedup_ci(prev + list(users))
+        else:
+            _au = {u.lower() for u in users}
+            cur = [u for u in prev if u.lower() not in _au]
+        if cur != prev:
+            npath.write_text("\n".join(cur) + ("\n" if cur else ""), encoding="utf-8")
+    except OSError as _swallowed:
+        _dbg('lista de identidades no-AD ilegible/no escribible', _swallowed)
     return merged
 
 
@@ -11868,6 +11890,22 @@ def _parse_kerbrute_spray(out):
     return list(dict.fromkeys(users))
 
 
+def _read_ad_users_ad_only(base):
+    """Como _read_ad_users pero SIN las identidades de orígenes no-AD (SMTP/finger/SNMP/web, ver
+    _merge_extra_identities): solo cuentas que una enumeración de AD (kerbrute, SMB, LDAP) confirmó.
+    Es la que decide si kerbrute userenum sería redundante — 'root'/'postmaster' de un VRFY SMTP no
+    lo hacen redundante."""
+    users = _read_ad_users(base)
+    if not base or not users:
+        return users
+    try:
+        nonad = {l.strip().lower() for l in
+                 _nonad_users_path(base).read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()}
+    except OSError:
+        return users
+    return [u for u in users if u.lower() not in nonad]
+
+
 def _read_ad_users(base):
     """Usuarios AD descubiertos EN VIVO (<base>/ad_users.txt), uno por línea — lo pueblan el
     kerbrute userenum (fp_kerberos) y la enum SMB/LDAP (_surface_ad_enum). [] si no hay fichero
@@ -11990,7 +12028,7 @@ def fp_kerberos(ip, ports, services, host, deep, domain=None, base=None, has_cre
     _try_clock_sync(res, ip)
     asrep_ya_sugerido = False
     if domain:
-        _known_users = _read_ad_users(base) if base else []
+        _known_users = _read_ad_users_ad_only(base) if base else []
         if _known_users:
             res["findings"].append(("info",
                 f"Kerberos: ya hay {len(_known_users)} usuario(s) AD conocidos (SMB/LDAP con sesión "
@@ -12053,7 +12091,7 @@ def _run_deferred_kerbrute_fallback(footprints):
         pending = f.pop("_pending_kerbrute", None)
         if not pending:
             continue
-        if _read_ad_users(pending["base"]):
+        if _read_ad_users_ad_only(pending["base"]):
             f["findings"].append(("info",
                 "Kerberos: la Fase 5d ya sacó usuarios del dominio con la credencial aportada → "
                 "no hizo falta kerbrute userenum."))
