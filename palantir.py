@@ -13727,6 +13727,23 @@ def _probe_lockout_policy(ip):
     return False, None, "sin sesión SMB (null/guest/Administrator) para leer la política"
 
 
+def _numeric_args_error(args):
+    """Mensaje de error si --min-rate/--source-port traen un valor imposible (antes se pasaba tal cual
+    a nmap y el síntoma era un críptico «Fase 1 falló»); None si son válidos."""
+    mr = getattr(args, "min_rate", None)
+    if mr is not None and mr < 1:
+        return f"--min-rate debe ser un entero >= 1 (recibido {mr})"
+    sp = getattr(args, "source_port", None)
+    if sp is not None and not (1 <= sp <= 65535):
+        return f"--source-port debe estar entre 1 y 65535 (recibido {sp})"
+    return None
+
+
+def _yes_answer(ans):
+    """'s…'/'y…' (si/yes) = sí; igual que los demás prompts s/N."""
+    return (ans or "").strip().lower()[:1] in ("s", "y")
+
+
 def confirm_creds_spray(args, targets=None):
     """--user-list/-U y --pass-list/-P a la vez CRUZAN las dos listas (todas las
     combinaciones) — eso ya es password spraying de verdad, no el 1-intento-por-cuenta del
@@ -13808,8 +13825,12 @@ def confirm_creds_spray(args, targets=None):
          ".gnmap/.xml que ya está guardado para este objetivo (Fase 1/2, arriba)")
     if args.jobs > 1 or not sys.stdin.isatty():
         return   # --jobs o entrada no interactiva: ya se avisó, se sigue (el operador ya eligió los flags)
-    ans = input(f"{C_CYAN}[?]{C_RESET} ¿Seguir con las {n} combinaciones? [s/N] ").strip().lower()
-    if ans != "s":
+    try:
+        ans = input(f"{C_CYAN}[?]{C_RESET} ¿Seguir con las {n} combinaciones? [s/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):    # Ctrl-D/Ctrl-C: cancela el cruce, sin traceback
+        print()
+        ans = ""
+    if not _yes_answer(ans):
         warn("cancelado — la Fase 5d sigue con --user/--pass/--creds-file si los diste, sin cruzar listas.")
         args.user_list = None
         args.pass_list = None
@@ -23839,7 +23860,7 @@ def run_one(ip, name, args, folder=None):
                                cms_scan=CMS_SCAN or any(t.startswith("WPScan ") for t in _fnd_txt),
                                nuclei=NUCLEI or any(t.startswith("Nuclei ") for t in _fnd_txt),
                                fuzz=(not args.no_fuzz) or any(t.startswith("ffuf ") for t in _fnd_txt),
-                               udp=args.udp)
+                               udp=bool(want_udp and is_root()))   # lo que se HIZO, no el flag (sin root no hay UDP)
     if _cov_fp:
         footprints.append(_cov_fp)
     render_footprint(footprints)
@@ -24656,6 +24677,9 @@ def main():
     ap = _build_argparser()
     rc_args = _load_rc_args()
     args = ap.parse_args(rc_args + sys.argv[1:])   # ~/.palantirrc primero → la CLI gana
+    _bad = _numeric_args_error(args)
+    if _bad:
+        ap.error(_bad)
 
     if args.selftest:
         selftest(); return 0

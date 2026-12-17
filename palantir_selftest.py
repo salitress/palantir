@@ -8676,6 +8676,20 @@ def _selftest_impl():
     assert not _reuse_prev_phase({"footprint"}, "footprint", False, True)  # nikto/nuclei: repite
     assert _reuse_prev_phase({"footprint"}, "footprint", True, True)       # …salvo que la fase esté off
     assert not _reuse_prev_phase(set(), "creds_default", True)             # nada previo: nada que reutilizar
+    # E1 (UDP): el ledger se alimenta de si el barrido UDP se hizo de verdad (sin root → aviso).
+    _l1 = _coverage_ledger([], True, True, True, True, True, True, False)
+    assert _l1 and any("barrido UDP" in t for _s, t in _l1["findings"]), _l1
+    assert _coverage_ledger([], True, True, True, True, True, True, True) is None
+    # L16: el prompt del cruce -U/-P acepta 'si'/'y' como los demás prompts s/N; vacío/EOF = no.
+    assert _yes_answer("s") and _yes_answer("Si") and _yes_answer("y") and not _yes_answer("") and not _yes_answer("n")
+    # A11: --min-rate / --source-port fuera de rango se rechazan con un error claro.
+    _ns = argparse.Namespace
+    assert _numeric_args_error(_ns(min_rate=5000, source_port=None)) is None
+    assert _numeric_args_error(_ns(min_rate=5000, source_port=53)) is None
+    assert "--min-rate" in _numeric_args_error(_ns(min_rate=0, source_port=None))
+    assert "--min-rate" in _numeric_args_error(_ns(min_rate=-5, source_port=None))
+    assert "--source-port" in _numeric_args_error(_ns(min_rate=5000, source_port=70000))
+    assert "--source-port" in _numeric_args_error(_ns(min_rate=5000, source_port=0))
     # _fast_scan_timing: el modo túnel/pivot QUITA --min-rate (la causa de que se pierdan
     # puertos por un relay userland) y sube los reintentos; stealth tiene prioridad.
     assert _fast_scan_timing(False, False, 5000) == ["-T4", "--min-rate", "5000", "--max-retries", "2"]
