@@ -675,12 +675,27 @@ class _TaggedStdout:
         return getattr(self._real, n)
 
 
+def _tls_inherit(fn):
+    """Envuelve `fn` para que, ejecutada en un hilo AUXILIAR (pool de ffuf, dig…), use la ruta de
+    commands.log y la etiqueta «[ip]» del hilo que la creó: ambas son thread-local y un hilo hijo no
+    las hereda (sus comandos no quedaban en commands.log y sus líneas salían sin etiqueta)."""
+    _cl, _tg = _commands_log(), getattr(_TLS, "tag", "")
+
+    def _w(*a, **kw):
+        _TLS.commands_log, _TLS.tag = _cl, _tg
+        return fn(*a, **kw)
+    return _w
+
+
+_LOG_LOCK = threading.Lock()   # commands.log lo escriben varios hilos (pool de ffuf, dig…)
+
+
 # ───────────────────────── Utilidades ─────────────────────────
 def _log(line):
     path = _commands_log()
     if path:
         try:
-            with open(path, "a") as f:
+            with _LOG_LOCK, open(path, "a") as f:
                 f.write(line + "\n")
         except OSError:
             pass
@@ -1741,7 +1756,7 @@ def deep_scan(ip, ports, nmapdir, scripts, tag, script_timeout, host_timeout=Non
         # -f (fragmentación) exige socket crudo: con -sT (sin root) + -sV, nmap no lo
         # ignora como hace en un escaneo de puertos simple — aborta con "QUITTING!"
         # y la Fase 2 entera se pierde. Solo se añade si de verdad hay -sS (root).
-        cmd += ["-T2", "-f"] if is_root() else ["-T2"]
+        cmd += ["-T2", "-f"] if (is_root() and scan_type() == "-sS") else ["-T2"]
     elif tunnel:
         # Por túnel/pivot: -T3 y --max-retries 10 (el default de nmap, no menos) para que
         # -sV + scripts no pierdan puertos por probes caídos en la pila userland del relay
@@ -2397,7 +2412,11 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
             results = run_ffuf(url, wl, outfile, scheme, extra, stealth=stealth, proxy=proxy,
                                on_record=_on_rec if on_hit is not None else None,
                                maxtime=min(_lim_mt, int(round(_remaining))), info=_ri)
-            if _ri.get("rc") == 0:               # ffuf terminó SOLO (no Ctrl-C/kill/fallo): ¿completa o cortada?
+            if threading.current_thread() is not threading.main_thread():
+                # Hilo del pool: el KeyboardInterrupt solo llega al principal, que activa _FUZZ_STOP un
+                # instante después del SIGINT que ffuf ya recibió (y con el que sale rc=0). Margen corto.
+                _FUZZ_STOP.wait(0.5)
+            if _ri.get("rc") == 0 and not _FUZZ_STOP.is_set():   # ffuf terminó SOLO (no Ctrl-C/kill/fallo)
                 _cut = _ffuf_was_cut(_ri["elapsed"], _ri["maxtime"])
                 _ffuf_mark(outfile, _cut, _ri["elapsed"], _ri["maxtime"])
                 if _cut:
@@ -2769,7 +2788,7 @@ def fuzz_subdomains(domain, wordlist, server=None, max_workers=20):
 
     hits = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futs = {ex.submit(_resolve, f"{w}.{domain}"): w for w in words}
+        futs = {ex.submit(_tls_inherit(_resolve), f"{w}.{domain}"): w for w in words}
         for fut in concurrent.futures.as_completed(futs):
             rc, ips = fut.result()
             if rc == 0 and ips:
@@ -21845,6 +21864,24 @@ def _resume_reuse_ok(resume, prev, nmap_fresh_scan, services):
     return _ports_signature(services) == _ports_signature(prev.get("ports", []))
 
 
+def _reuse_prev_phase(prev_phases, phase, off_by_flag, need_fresh=False):
+    """¿Se reutiliza del run anterior la fase `phase` en un --resume (con puertos reutilizables)?
+    Si ya estaba hecha, SIEMPRE se conserva aunque este run la desactive con un flag más estrecho
+    (--no-footprint, --no-creds, --no-searchsploit…): findings.json se reescribe entero y, si no,
+    lo ya obtenido se perdía para siempre. Solo `need_fresh` (nikto/nuclei/… necesitan el whatweb
+    recién hecho) fuerza repetir, y únicamente si la fase corre de verdad (no está desactivada)."""
+    if phase not in prev_phases:
+        return False
+    return off_by_flag or not need_fresh
+
+
+def _early_prev_state(prev, reuse_ok):
+    """Lo que el informe TEMPRANO de run_one puede arrastrar del run anterior: `prev` solo si es
+    reutilizable (mismos puertos, sin re-escaneo); si no, None → footprints/phases_done vacíos,
+    para no dejar en disco puertos nuevos con fases viejas marcadas como hechas."""
+    return prev if (prev and reuse_ok) else None
+
+
 def _load_prev_findings(base):
     """El findings.json que dejó el run anterior de este objetivo (para --resume: reutilizar
     fases ya hechas en vez de repetirlas, ver run_one()). None si no hay, está corrupto o no
@@ -22879,6 +22916,17 @@ def _make_hostname_symlinks(outdir, folder, domains):
             warn(f"no pude crear el symlink {link} -> {folder}: {e}")
 
 
+def _map_cmds(fpr, fn):
+    """Aplica `fn` (str→str) a los next-steps de `fpr` Y a los comandos de '_cmd_for' (el enlace
+    hallazgo→comando de Quick Wins): sin esto Quick Wins mostraba el comando con el placeholder sin
+    rellenar y el mismo comando salía dos veces (rellenado y sin rellenar)."""
+    fpr["next"] = [fn(n) for n in fpr["next"]]
+    _cf = fpr.get("_cmd_for")
+    if _cf:
+        for _k in _cf:
+            _cf[_k] = [fn(c) for c in _cf[_k]]
+
+
 def _fill_domain_placeholder(footprints, domain):
     """Varios next-steps (GetNPUsers.py/GetUserSPNs.py de Kerberos, de momento) se generan
     con el placeholder literal "DOMINIO" en vez del dominio real, porque la función que los
@@ -22904,8 +22952,8 @@ def _fill_domain_placeholder(footprints, domain):
     # DOMINIO y no contiene 'DOMINIO', así que no interfiere con los reemplazos de abajo.
     base_dn = ",".join(f"DC={p}" for p in domain.split(".") if p)
     for fpr in footprints:
-        fpr["next"] = [n.replace("<BASEDN>", base_dn).replace("<DOMINIO>", domain).replace("DOMINIO", domain)
-                       for n in fpr["next"]]
+        _map_cmds(fpr, lambda n: n.replace("<BASEDN>", base_dn).replace("<DOMINIO>", domain)
+                  .replace("DOMINIO", domain))
 
 
 def _fill_netbios_placeholder(footprints, name):
@@ -22921,7 +22969,7 @@ def _fill_netbios_placeholder(footprints, name):
     if not name:
         return
     for fpr in footprints:
-        fpr["next"] = [n.replace("NETBIOS-DEL-DC", name) for n in fpr["next"]]
+        _map_cmds(fpr, lambda n: n.replace("NETBIOS-DEL-DC", name))
 
 
 def _fill_cred_placeholder(footprints):
@@ -22974,11 +23022,10 @@ def _fill_cred_placeholder(footprints):
         user, secret = best
         uq, pq = shlex.quote(user), (shlex.quote(secret) if secret else "''")
         for fpr in footprints:
-            fpr["next"] = [n.replace("-u USER -p PASS", f"-u {uq} -p {pq}")
-                             .replace("/u:USER /p:PASS", f"/u:{uq} /p:{pq}")
-                             .replace("USER:'PASS'", f"{uq}:{pq}")
-                             .replace("USER:PASS", f"{uq}:{pq}")
-                            for n in fpr["next"]]
+            _map_cmds(fpr, lambda n: n.replace("-u USER -p PASS", f"-u {uq} -p {pq}")
+                      .replace("/u:USER /p:PASS", f"/u:{uq} /p:{pq}")
+                      .replace("USER:'PASS'", f"{uq}:{pq}")
+                      .replace("USER:PASS", f"{uq}:{pq}"))
         # fp_ldap añade, en el footprint ANÓNIMO (antes de que exista ninguna credencial), dos
         # next-steps GENÉRICOS de roasting con este MISMO placeholder ('DOMINIO/USER:PASS -request
         # ... # AS-REP roast (con creds)'/'# Kerberoast (con creds)'). Con una credencial de VERDAD
@@ -23003,11 +23050,10 @@ def _fill_cred_placeholder(footprints):
         huser, hsecret = best_hash
         huq, hhq = shlex.quote(huser), (shlex.quote(hsecret) if hsecret else "''")
         for fpr in footprints:
-            fpr["next"] = [n.replace("-u USER -H HASH", f"-u {huq} -H {hhq}")
-                             .replace("/u:USER /pth:HASH", f"/u:{huq} /pth:{hhq}")
-                             .replace("-hashes :HASH", f"-hashes :{hhq}")
-                             .replace("USER@", f"{huq}@")
-                            for n in fpr["next"]]
+            _map_cmds(fpr, lambda n: n.replace("-u USER -H HASH", f"-u {huq} -H {hhq}")
+                      .replace("/u:USER /pth:HASH", f"/u:{huq} /pth:{hhq}")
+                      .replace("-hashes :HASH", f"-hashes :{hhq}")
+                      .replace("USER@", f"{huq}@"))
     # P3 (operator-asked, bug real Sauna): una línea de pass-the-hash (-H HASH / /pth:HASH /
     # -hashes :HASH) solo debe aparecer si palantir tiene un hash NTLM REAL — aportado (-H) o
     # recuperado de un dump. Si NO lo hay (ni anónimo ni con solo plaintext), se ELIMINA: con la
@@ -23525,10 +23571,14 @@ def run_one(ip, name, args, folder=None):
         _early_domains = discover_domains(services, host)
         if name and name not in _early_domains:
             _early_domains = sorted(set(_early_domains) | {name})
-        _early_footprints = [_norm_fp(f) for f in prev.get("footprints", [])] if prev else []
-        _early_phases_done = list(prev.get("phases_done", [])) if prev else []
-        _early_vulns = (prev.get("vulns") or []) if prev else []
-        _early_cves = (prev.get("cves") or []) if prev else []
+        # Solo se arrastra lo del run anterior si es REUTILIZABLE (_reuse_scan): con puertos nuevos o un
+        # re-escaneo real, footprints/phases_done viejos junto a los puertos nuevos harían que un
+        # --resume posterior diera por hechas fases que nunca se hicieron con estos puertos.
+        _early_prev = _early_prev_state(prev, _reuse_scan)
+        _early_footprints = [_norm_fp(f) for f in _early_prev.get("footprints", [])] if _early_prev else []
+        _early_phases_done = list(_early_prev.get("phases_done", [])) if _early_prev else []
+        _early_vulns = (_early_prev.get("vulns") or []) if _early_prev else []
+        _early_cves = (_early_prev.get("cves") or []) if _early_prev else []
         write_reports(base, ip, services, host, _early_footprints, _early_vulns, _early_domains, {}, [],
                       extra_dom, preliminary=True, quiet=True, phases_done=_early_phases_done, name=name,
                       no_fuzz=args.no_fuzz, cves=_early_cves)
@@ -23582,11 +23632,11 @@ def run_one(ip, name, args, folder=None):
     footprints, whatweb_cache = [], {}
     footprint_ok = searchsploit_ok = creds_default_ok = cve_ok = False
     will_need_fresh_whatweb = NIKTO or NUCLEI or CMS_SCAN or CRAWL   # necesitan el whatweb_cache recién hecho de footprint_services, no el de un run viejo
-    if ("footprint" in prev_phases and not will_need_fresh_whatweb
-            and not args.no_footprint and not args.default_creds):
+    _fp_off = args.no_footprint or args.default_creds
+    if _reuse_prev_phase(prev_phases, "footprint", _fp_off, will_need_fresh_whatweb):
         footprints = [_norm_fp(f) for f in prev.get("footprints", []) if f.get("phase") == "footprint"]
         footprint_ok = True
-    elif not args.no_footprint and not args.default_creds:
+    elif not _fp_off:
         try:
             footprints, whatweb_cache = footprint_services(ip, services, host, extra_dom, args.aggressive, webs_fp,
                                                             base=base, has_creds=bool(pcreds),
@@ -23603,7 +23653,7 @@ def run_one(ip, name, args, folder=None):
     # la Fase 5, para que el orden en pantalla coincida con el número (antes corría
     # al final, después de 5c/5d, aunque se llamaba "5b" — confuso de leer en vivo).
     vulns = None
-    if "searchsploit" in prev_phases and not args.no_searchsploit:
+    if _reuse_prev_phase(prev_phases, "searchsploit", args.no_searchsploit):
         vulns = prev.get("vulns") or []
         # Reutilizado del run anterior: NO re-vuelco la tabla entera de exploits (idéntica a la de
         # antes, estorba en --resume) — una línea y el detalle en el report.html.
@@ -23641,7 +23691,7 @@ def run_one(ip, name, args, folder=None):
             except Exception as e:
                 _phase_fail("CVEs (NVD)", e, base)
 
-    if "creds_default" in prev_phases and not args.no_creds:
+    if _reuse_prev_phase(prev_phases, "creds_default", args.no_creds):
         footprints += [_norm_fp(f) for f in prev.get("footprints", []) if f.get("phase") == "creds_default"]
         creds_default_ok = True
     elif not args.no_creds:
@@ -24065,7 +24115,7 @@ def run_one(ip, name, args, folder=None):
                         info(f"Fuzzeo {len(webs_fuzz)} puertos web en paralelo (--stealth los haría de uno en uno)")
                         with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(webs_fuzz), 4)) as _wex:
                             try:
-                                list(_wex.map(_fuzz_one_port, webs_fuzz))
+                                list(_wex.map(_tls_inherit(_fuzz_one_port), webs_fuzz))
                             except KeyboardInterrupt:
                                 _FUZZ_STOP.set()   # ANTES de que el 'with' espere a los hilos: que no abran listas nuevas
                                 raise

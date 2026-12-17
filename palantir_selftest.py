@@ -460,6 +460,24 @@ def _selftest_impl():
             globals()["run_ffuf"] = _real_run_ffuf
         assert _ffuf_state(_fp_out) == _want, (_rc, _el, _ffuf_state(_fp_out))
         assert bool(_pl) == (_want == "partial"), _pl
+    # (3b) L1: ffuf sale rc=0 tras un Ctrl-C (el hilo no ve la excepción) pero _FUZZ_STOP ya está
+    #      activo → NO se escribe marcador 'complete'.
+    for _x in (_fp_out, _ffuf_done_path(_fp_out)):
+        if _x.exists():
+            _x.unlink()
+
+    def _fake_ffuf_ctrlc(url, wl, outfile, scheme, extra, **kw):
+        Path(outfile).write_text(json.dumps({"results": _fp_hit}))
+        kw["info"].update(rc=0, elapsed=4.0, maxtime=600)
+        _FUZZ_STOP.set()
+        return _fp_hit
+    globals()["run_ffuf"] = _fake_ffuf_ctrlc
+    try:
+        fuzz_dirs("10.0.0.1", _fp_port, [str(_fd_wl)], None, _fd_dir)
+    finally:
+        globals()["run_ffuf"] = _real_run_ffuf
+        _FUZZ_STOP.clear()
+    assert _ffuf_state(_fp_out) is None, _ffuf_state(_fp_out)
     # (4) --resume: sin marcador (Ctrl-C / run antiguo) → RELANZA; 'complete' → reutiliza en silencio;
     #     'partial' → reutiliza PERO lo anota como cobertura parcial (relanzarla la volvería a cortar).
     for _state, _expect_calls, _expect_partial in ((None, 1, False), ("complete", 0, False), ("partial", 0, True)):
@@ -7756,6 +7774,21 @@ def _selftest_impl():
     assert _dom_fprs[0]["next"] == ["GetNPUsers.py nexura.htb/ -no-pass"]       # con dominio: lo rellena
     assert _dom_fprs[0]["steps"][0]["cmd"] == "echo DOMINIO"                    # steps (ejecutados) intactos
 
+    # L5/N1: los rellenos de placeholders también reescriben '_cmd_for' (Quick Wins): el mismo comando
+    #        no sale rellenado en 'next' y con <DOMINIO>/USER/PASS/NETBIOS-DEL-DC en Quick Wins.
+    _l5 = [{"proto": "kerberos", "title": "x", "ports": [88], "steps": [], "findings": [],
+            "next": ["GetNPUsers.py <DOMINIO>/ -dc NETBIOS-DEL-DC"], "missing": [],
+            "_cmd_for": {"hallazgo": ["GetNPUsers.py <DOMINIO>/ -dc NETBIOS-DEL-DC"]},
+            "_valid_cred": ("bob", "pw")}]
+    _l5[0]["next"].append("evil-winrm -i 10.0.0.1 -u USER -p PASS")
+    _l5[0]["_cmd_for"]["hallazgo"].append("evil-winrm -i 10.0.0.1 -u USER -p PASS")
+    _fill_domain_placeholder(_l5, "htb.local")
+    _fill_netbios_placeholder(_l5, "DC01")
+    _fill_cred_placeholder(_l5)
+    assert _l5[0]["_cmd_for"]["hallazgo"] == ["GetNPUsers.py htb.local/ -dc DC01",
+                                              "evil-winrm -i 10.0.0.1 -u bob -p pw"], _l5
+    assert _l5[0]["next"] == _l5[0]["_cmd_for"]["hallazgo"], _l5
+
     # "<DOMINIO>" con corchetes (convención "rellena a mano" de _ad_edge_rules, p. ej. el exploit
     # de Zerologon) — un str.replace ingenuo de "DOMINIO" no sabe quitar los corchetes y deja un
     # '<htb.local>' inválido en vez de 'htb.local' (bug real reportado en vivo contra HTB Forest).
@@ -8600,6 +8633,49 @@ def _selftest_impl():
     assert _nxc_has_data("") is False
     assert _nxc_has_data("SMB  1.1.1.1  445  H  [+] dom\\: ") is False   # solo login, sin datos
 
+    # L6: deep_scan con --stealth + connect scan (-sT) siendo root NO añade -f (nmap aborta con
+    #     "Fragscan only works with…"); con -sS sí.
+    _real_nr6, _real_pxml6, _real_root6, _real_conn6 = _nmap_run, parse_nmap_xml, is_root, CONNECT
+    _cmds6 = []
+    globals()["_nmap_run"] = lambda cmd, timeout, outfile: _cmds6.append(list(cmd))
+    globals()["parse_nmap_xml"] = lambda f: None
+    globals()["is_root"] = lambda: True
+    try:
+        for _conn6, _want_f in ((True, False), (False, True)):
+            globals()["CONNECT"] = _conn6
+            deep_scan("10.0.0.1", [80], Path(tempfile.gettempdir()), ["default"], "l6", "30s", stealth=True)
+            assert ("-f" in _cmds6[-1]) == _want_f, (_conn6, _cmds6[-1])
+    finally:
+        globals()["_nmap_run"], globals()["parse_nmap_xml"] = _real_nr6, _real_pxml6
+        globals()["is_root"], globals()["CONNECT"] = _real_root6, _real_conn6
+    # L9: un hilo auxiliar (pool de ffuf) hereda commands.log y la etiqueta del hilo que lo crea con
+    #     _tls_inherit; sin él, _log no escribía nada desde ese hilo.
+    import concurrent.futures as _cf9
+    _old_cl9, _old_tag9 = _commands_log(), getattr(_TLS, "tag", "")
+    _cl9 = Path(tempfile.mkdtemp()) / "commands.log"
+    _set_commands_log(_cl9)
+    _TLS.tag = "[T] "
+    try:
+        _seen9 = []
+        with _cf9.ThreadPoolExecutor(max_workers=1) as _ex9:
+            _ex9.submit(lambda: _log("sin-herencia")).result()
+            _ex9.submit(_tls_inherit(lambda: (_log("con-herencia"), _seen9.append(_TLS.tag)))).result()
+        _txt9 = _cl9.read_text() if _cl9.exists() else ""
+        assert "con-herencia" in _txt9 and "sin-herencia" not in _txt9, _txt9
+        assert _seen9 == ["[T] "], _seen9
+    finally:
+        _set_commands_log(_old_cl9)
+        _TLS.tag = _old_tag9
+    # L2: el informe temprano solo arrastra footprints/phases_done del run anterior si es reutilizable.
+    _prev2 = {"phases_done": ["footprint"], "footprints": [{"proto": "x"}]}
+    assert _early_prev_state(_prev2, True) is _prev2
+    assert _early_prev_state(_prev2, False) is None and _early_prev_state(None, True) is None
+    # L3: un --resume con flags más estrechos conserva las fases ya hechas (no las pierde).
+    assert _reuse_prev_phase({"footprint"}, "footprint", True)             # --no-footprint: se conserva
+    assert _reuse_prev_phase({"footprint"}, "footprint", False)            # caso normal
+    assert not _reuse_prev_phase({"footprint"}, "footprint", False, True)  # nikto/nuclei: repite
+    assert _reuse_prev_phase({"footprint"}, "footprint", True, True)       # …salvo que la fase esté off
+    assert not _reuse_prev_phase(set(), "creds_default", True)             # nada previo: nada que reutilizar
     # _fast_scan_timing: el modo túnel/pivot QUITA --min-rate (la causa de que se pierdan
     # puertos por un relay userland) y sube los reintentos; stealth tiene prioridad.
     assert _fast_scan_timing(False, False, 5000) == ["-T4", "--min-rate", "5000", "--max-retries", "2"]
