@@ -2037,6 +2037,7 @@ def _selftest_impl():
         _cr_f.write_text("$krb5tgs$23$*svc_sql$DOM$cifs~hash\n$krb5tgs$23$*svc_http$DOM$http~hash\n")
         assert _count_roast_file(str(_cr_f)) == 2
     assert _count_roast_file("/no/existe/kerb.txt") == 0   # el comando falló antes de escribir nada
+    assert _file_sig("/no/existe/kerb.txt") is None
     _spider_out = ("SMB 10.0.0.1 445 DC [*] Started spidering\n"
                    "//Finance/budget.xlsx [lastm:'2024-01-01 10:00' size:1024]\n"
                    "//Finance/creds.txt [lastm:'2024-02-02 11:00' size:64]\n"
@@ -6122,8 +6123,10 @@ def _selftest_impl():
         (lambda: "FAKE_NXC"), _fake_m8_skew_then_ok,
         lambda script: "FAKE_GETUSERSPNS_M8" if script == "GetUserSPNs" else "FAKE_GETNPUSERS_M8")
     try:
+        # base temporal: el fichero de '-outputfile' NUNCA debe caer en el directorio de quien lanza --selftest
         _m8_res = provided_creds_check("10.0.0.1", [{"port": 389, "name": "ldap"}, {"port": 88, "name": "kerberos-sec"}],
-                                       [("wwhite", "Secret123")], domain="inlanefreight.local")
+                                       [("wwhite", "Secret123")], domain="inlanefreight.local",
+                                       base=Path(_tf_g1.mkdtemp()))
     finally:
         globals()["have"] = _real_have_m8
         globals()["nxc_bin"], globals()["run_capture"], globals()["_impacket_suggest_bin"] = (
