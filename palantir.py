@@ -4554,8 +4554,12 @@ def _trust_scope_text(t):
         scope = "mismo bosque (trust intra-bosque: padre-hijo/árbol)"
     else:
         scope = "solo este dominio"
-    if t.get("sid_filtering") or t.get("treat_as_external"):
-        scope += ", SID filtering activo"
+    if t.get("sid_filtering"):
+        scope += ", SID filtering activo (cuarentena)"
+    if t.get("treat_as_external"):
+        # MS-ADTS 6.1.6.7.9: el trust de bosque se filtra como uno EXTERNO, que es MENOS estricto
+        # (pasan los SID con RID >= 1000) — relaja el filtrado, no lo activa.
+        scope += ", tratado como externo (filtrado de SID de bosque RELAJADO)"
     return scope
 
 
@@ -18069,7 +18073,11 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # AD#4: ESTA credencial no hace DCSync (lo normal), SOLO si secretsdump devolvió un
             # 'access_denied' de replicación. Sin línea de krbtgt por cualquier otra causa (timeout,
             # conexión, error de Kerberos, cuenta bloqueada…) es "no comprobado", no "no tiene" (E1).
-            _dcs_denied = bool(re.search(r"access_denied", out or "", re.I))
+            # El rechazo de replicación es 0x2105 (impacket: 'DRSR SessionError: code: 0x2105 -
+            # ERROR_DS_DRA_ACCESS_DENIED - Replication access was denied.'). Un 'rpc_s_access_denied'
+            # a secas NO vale: es el de RemoteOperations, que sale con casi cualquier cuenta sin admin.
+            _dcs_denied = bool(re.search(r"ERROR_DS_DRA_ACCESS_DENIED|Replication access was denied",
+                                         out or "", re.I))
             if not _dcs_denied:
                 _add_once(res, "info",
                           f"AD (cred {u}): NO se pudo comprobar si esta credencial tiene DCSync (secretsdump no "

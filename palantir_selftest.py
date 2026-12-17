@@ -10932,7 +10932,8 @@ def _selftest_impl():
     assert _t6["within_forest"] and not _t6["forest_transitive"] and "mismo bosque" in _trust_scope_text(_t6)
     assert "solo este dominio" in _trust_scope_text(_parse_ldap_trusts("trustPartner: a.b\ntrustAttributes: 1")[0])
     assert "SID filtering" in _trust_scope_text(_parse_ldap_trusts("trustPartner: a.b\ntrustAttributes: 4")[0])
-    assert "SID filtering" in _trust_scope_text(_parse_ldap_trusts("trustPartner: a.b\ntrustAttributes: 72")[0])
+    _t72 = _trust_scope_text(_parse_ldap_trusts("trustPartner: a.b\ntrustAttributes: 72")[0])
+    assert "RELAJADO" in _t72 and "SID filtering activo" not in _t72 and "TODO el bosque" in _t72, _t72
     # E3: fallo de bind de ldapsearch
     assert _ldapsearch_bind_error("ldap_bind: Invalid credentials (49)\n\tadditional info: x") == "Invalid credentials (49)"
     assert "Strong(er)" in _ldapsearch_bind_error("ldap_bind: Strong(er) authentication required (8)")
@@ -11006,12 +11007,19 @@ def _selftest_impl():
         _re1 = _t_enum(lambda cmd, timeout=None, quiet=False, **kw:
                        (0, "[-] Connection timed out") if cmd[0] == "FAKE_SD" else _h_base(cmd, timeout, quiet, **kw))
         _re1b = _t_enum(lambda cmd, timeout=None, quiet=False, **kw:
-                        (0, "[-] DRSR SessionError: rpc_s_access_denied") if cmd[0] == "FAKE_SD" else _h_base(cmd, timeout, quiet, **kw))
+                        (0, "[-] DRSR SessionError: code: 0x2105 - ERROR_DS_DRA_ACCESS_DENIED - Replication access was denied.")
+                        if cmd[0] == "FAKE_SD" else _h_base(cmd, timeout, quiet, **kw))
+        # el 'rpc_s_access_denied' de RemoteOperations (cualquier cuenta sin admin) NO prueba nada
+        _re1c = _t_enum(lambda cmd, timeout=None, quiet=False, **kw:
+                        (0, "[-] RemoteOperations failed: DCERPC Runtime Error: code: 0x5 - rpc_s_access_denied")
+                        if cmd[0] == "FAKE_SD" else _h_base(cmd, timeout, quiet, **kw))
     finally:
         globals()["_secretsdump_bin"] = _r_sd
     assert any("NO se pudo comprobar si esta credencial tiene DCSync" in t for _s, t in _re1["findings"])
     assert not any("NO tiene DCSync" in t for _s, t in _re1["findings"])
     assert any("NO tiene DCSync" in t for _s, t in _re1b["findings"])
+    assert any("NO se pudo comprobar si esta credencial tiene DCSync" in t for _s, t in _re1c["findings"])
+    assert not any("NO tiene DCSync" in t for _s, t in _re1c["findings"])
 
     # C11: sin dominio confirmado no sale 'None/' en los comandos sugeridos de MAQ
     def _h_maq(cmd, timeout=None, quiet=False, **kw):
