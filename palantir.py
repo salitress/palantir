@@ -5121,6 +5121,20 @@ _LOOT_MAX_FILES = 800          # tope de ficheros descargados por share (anti-ru
 _LOOT_HITS_PER_FILE = 8        # líneas-muestra por fichero en el hallazgo (destilar, no volcar)
 
 
+_LOOT_ASSIGN_LABELS = frozenset({"asignación de secreto", "clave compuesta de secreto"})
+_LOOT_TRIVIAL_VALUES = frozenset({"true", "false", "yes", "no", "on", "off", "none", "null", "nil",
+                                  "enabled", "disabled", "required", "optional"})
+
+
+def _loot_trivial_value(match_text):
+    """¿El VALOR de una asignación 'clave = valor' es un número o un literal booleano/nulo? Entonces
+    no es un secreto: es una directiva ('MinimumPasswordAge = 1', 'ClearTextPassword = 0' del
+    GptTmpl.inf que hay en el SYSVOL de TODO DC) o un ajuste ('secret: true', 'api_key: null'). Puro."""
+    val = re.split(r"=>|[:=,]", match_text)[-1].strip().strip("\"'").rstrip(";)")
+    # número corto = directiva; uno largo ('password: 12345678') sí puede ser una contraseña
+    return (not val) or (val.isdigit() and len(val) <= 5) or val.lower() in _LOOT_TRIVIAL_VALUES
+
+
 def _loot_grep(text):
     """Coincidencias de _LOOT_PATTERNS en `text`, como lista de (etiqueta, línea_recortada),
     deduplicadas, hasta _LOOT_HITS_PER_FILE. Exige un VALOR (no la palabra suelta) → pocos FP.
@@ -5144,7 +5158,10 @@ def _loot_grep(text):
                 break
             continue
         for label, rx in _LOOT_PATTERNS:
-            if rx.search(s):
+            _lm = rx.search(s)
+            if _lm and label in _LOOT_ASSIGN_LABELS and _loot_trivial_value(_lm.group(0)):
+                continue                                # 'MinimumPasswordAge = 1', 'secret: true', 'api_key: null'
+            if _lm:
                 key = (label, s[:160])
                 if key not in seen:
                     seen.add(key)
@@ -5354,10 +5371,16 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
     _partial = " — OJO: el listado se cortó por timeout, puede estar incompleto" if rc is None and files else ""
     # Ficheros de alto valor por encima del tope (ntds.dit, hives, .vhdx, .zip, .dmp…): no se bajan, pero
     # se LISTAN para que no desaparezcan tras un simple contador (auditoría SMB, hueco de cobertura).
-    for rel, sz in _loot_big_hivalue(files, cap):
-        res["findings"].append(("alta", (
-            f"Botín{tag} '{share}': {rel} — fichero de alto valor de {sz / 1048576:.1f} MB por encima del "
-            f"tope de {LOOT_MAX_MB} MB, NO descargado (sube el tope con --loot N o bájalo a mano)")[:400]))
+    # UN hallazgo por share (no uno por fichero: un share de instaladores trae decenas de .zip): 'alta'
+    # solo si alguno es de alto valor por NOMBRE (ntds.dit, hives, .kdbx…); archivos/volcados genéricos, 'info'.
+    _big = _loot_big_hivalue(files, cap)
+    if _big:
+        _big_hv = any(_LOOT_HIVALUE_NAME_RE.search(rel) for rel, _sz in _big)
+        res["findings"].append(("alta" if _big_hv else "info", (
+            f"Botín{tag} '{share}': {len(_big)} fichero(s) {'de alto valor ' if _big_hv else ''}por encima del tope de "
+            f"{LOOT_MAX_MB} MB, NO descargado(s) (sube el tope con --loot N o bájalos a mano): "
+            + ", ".join(f"{rel} ({sz / 1048576:.1f} MB)" for rel, sz in _big[:8])
+            + (" …" if len(_big) > 8 else ""))[:600]))
     if not eligible:
         if not files and (rc is None or rc != 0 or "NT_STATUS" in out):
             # El listado FALLÓ (logon failure, access denied, NOT_SUPPORTED con Kerberos, timeout):

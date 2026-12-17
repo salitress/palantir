@@ -2295,6 +2295,13 @@ def _selftest_impl():
     assert any("no respondió" in t and "NO se pudo comprobar" in t for t in _ad_f), _ad_f
     assert not any("RID cycling y shares denegados" in t for t in _ad_f), _ad_f
 
+    # valores triviales (directivas del GptTmpl.inf de todo SYSVOL, booleanos, nulos) NO son botín
+    for _tv in ("MinimumPasswordAge = 1", "MaximumPasswordAge = 42", "ClearTextPassword = 0",
+                "secret: true", "api_key: null", "user_pass = None", "pin=1234"):
+        assert _loot_grep(_tv) == [], _tv
+    for _tv in ("password=changeme", "AdminPassword=P@ssw0rd", "password: 12345678", '"password": "S3cr3t!"'):
+        assert _loot_grep(_tv), _tv
+    assert _loot_trivial_value("x = 0") and _loot_trivial_value("x: null") and not _loot_trivial_value("x=tiger")
     # _loot_hivalue_hint / _LOOT_HIVALUE_NAME_RE: ficheros de alto valor por NOMBRE (binarios que el
     # grep de texto no vería) + su receta de cracking.
     assert "KeePass" in _loot_hivalue_hint("Backups\\secrets.kdbx")
