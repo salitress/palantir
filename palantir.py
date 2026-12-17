@@ -4255,7 +4255,21 @@ def _format_pass_pol_finding(pol, prefix="AD"):
     return f"{prefix}: política de contraseñas — " + ", ".join(parts)
 
 
-_NXC_BAD_MODULE_RE = re.compile(r"argument -M/--module: invalid choice: '?([\w+-]+)")
+_NXC_BAD_MODULE_RE = re.compile(
+    r"argument -M/--module: invalid choice: '?([\w+-]+)"          # argparse (v1.5.x): el módulo no existe
+    r"|Module not found: ([\w+-]+)"                               # netexec.py: ídem, versiones antiguas
+    r"|Module ([\w+-]+) is not supported for protocol \w+")       # moduleloader.py: existe, pero es de OTRO protocolo
+
+
+def _nxc_bad_module(out, mods):
+    """Nombre (tal como está en `mods`) del módulo que nxc rechazó ANTES de conectar, o None.
+    Los tres mensajes abortan el comando entero (sys.exit), así que el lote completo sale vacío.
+    El de protocolo equivocado lo imprime en MAYÚSCULAS → se casa sin distinguirlas. Puro."""
+    m = _NXC_BAD_MODULE_RE.search(out or "")
+    if not m:
+        return None
+    name = next(g for g in m.groups() if g).lower()
+    return next((x for x in mods if x.lower() == name), None)
 
 
 def _run_nxc_mods(res, base_cmd, mods, timeout, runner=None):
@@ -4270,15 +4284,15 @@ def _run_nxc_mods(res, base_cmd, mods, timeout, runner=None):
     mods, missing = list(mods), []
     while True:
         rc, out = runner(base_cmd + [a for m in mods for a in ("-M", m)], timeout=timeout, quiet=True)
-        bad = _NXC_BAD_MODULE_RE.search(out or "")
-        if not bad or bad.group(1) not in mods or len(mods) == 1:
+        bad = _nxc_bad_module(out, mods)
+        if not bad or len(mods) == 1:
             break
-        mods.remove(bad.group(1))
-        missing.append(bad.group(1))
+        mods.remove(bad)
+        missing.append(bad)
     if missing and res is not None:
         _step(res, f"{base_cmd[0]} {base_cmd[1]} -M {' -M '.join(missing)}", False, "",
-              note="este NetExec no trae " + ", ".join(f"'{m}'" for m in missing)
-                   + " (solo en su versión de desarrollo) — ese chequeo NO se pudo hacer; el resto del lote sí")
+              note="este NetExec rechazó " + ", ".join(f"'{m}'" for m in missing)
+                   + " (no lo trae esta versión, o no es de este protocolo) — ese chequeo NO se pudo hacer; el resto del lote sí")
     return rc, out, missing
 
 
@@ -13936,7 +13950,9 @@ _NXC_PROTO_PREFIXES = ("SMB", "LDAP", "WINRM", "RDP", "MSSQL", "WMI", "SSH", "FT
 
 def _nxc_modname_trunc(n):
     """Versión truncada del nombre del módulo tal como nxc la imprime en la 1ª columna —
-    confirmado en nxc/logger.py: si len>11, se corta a los 8 primeros + '...'."""
+    confirmado en nxc/logger.py: si len>11, se corta a los 8 primeros + '...'. OJO: nxc lo
+    imprime además en MAYÚSCULAS ('module_name': module.name.upper() en connection.py y
+    moduleloader.py, igual de v1.2.0 a main) — quien compare debe ignorar mayúsculas."""
     return (n[:8] + "...") if len(n) > 11 else n
 
 
@@ -13944,7 +13960,10 @@ def _nxc_split_by_module(out, module_names):
     """Divide la salida de un batched 'nxc ... -M a -M b -M c' en sub-salidas por módulo.
     Devuelve dict {module_name_original: '\\n'.join(lines)} — las líneas de banner del
     protocolo (SMB/LDAP/…) se descartan. Puro → testeable sin red."""
-    trunc_to_orig = [(_nxc_modname_trunc(n), n) for n in module_names]
+    # Comparación SIN distinguir mayúsculas: nxc imprime 'GPP_AUTO...', 'ENUM_CA', 'MAQ' (ver
+    # _nxc_modname_trunc). Antes se comparaba el nombre en minúsculas tal cual y NINGUNA línea
+    # real casaba: los cinco lotes de módulos devolvían siempre "sin hallazgos".
+    trunc_to_orig = [(_nxc_modname_trunc(n).lower(), n) for n in module_names]
     per_mod = {n: [] for n in module_names}
     for line in (out or "").splitlines():
         if not line.strip():
@@ -13955,6 +13974,7 @@ def _nxc_split_by_module(out, module_names):
         first = m.group(1)
         if first in _NXC_PROTO_PREFIXES:
             continue   # banner del protocolo, no es un módulo
+        first = first.lower()
         for trunc, orig in trunc_to_orig:
             if first == trunc:
                 per_mod[orig].append(line)
