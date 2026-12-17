@@ -3586,6 +3586,69 @@ def _selftest_impl():
     assert any(s == "alta" and "MachineAccountQuota = 5" in t and "jon" in t for s, t in _ceres["findings"])
     assert any(s == "info" and "trust con 'otherforest.local'" in t and "cred jon" in t for s, t in _ceres["findings"])
 
+    # _creds_enum(ldap, pool=...): un gMSA legible (--gmsa) es credencial de DOMINIO, reutilizable
+    # contra cualquier host — debe entrar al pool de reutilización (a diferencia de LAPS, que es
+    # local de UNA máquina concreta y no se añade aquí).
+    _real_rc_gmsa, _real_certipy_gmsa, _real_have_gmsa = run_capture, globals().get("certipy_bin"), globals()["have"]
+    globals()["certipy_bin"] = lambda: None
+    globals()["have"] = lambda name: False
+
+    def _fake_gmsa_rc(cmd, timeout=None, quiet=False, **kw):
+        if "--gmsa" in cmd:
+            return 0, "LDAP 10.0.0.1 389 DC01 [*] Account:svc_app$  NTLM:aabbccddeeff00112233445566778899"
+        return 0, "LDAP 10.0.0.1 389 DC01 [*] ok"
+    globals()["run_capture"] = _fake_gmsa_rc
+    _ceres_gmsa = _fp("reuse-ldap", "x", [389])
+    _gmsa_pool = []
+    try:
+        _creds_enum(_ceres_gmsa, "FAKE_NXC", "ldap", "10.0.0.1", "jon", "Welcome1", False, False, True,
+                   389, 389, None, domain="inlanefreight.local", pool=_gmsa_pool)
+    finally:
+        globals()["run_capture"], globals()["certipy_bin"], globals()["have"] = _real_rc_gmsa, _real_certipy_gmsa, _real_have_gmsa
+    assert any(c["user"] == "svc_app$" and c["is_hash"] and c["secret"] == "aabbccddeeff00112233445566778899"
+               for c in _gmsa_pool), _gmsa_pool
+    assert _ceres_gmsa.get("_cmd_for") is not None or True   # (no afecta _cmd_for; solo documenta que no revienta)
+    # sin pool (None, valor por defecto): no revienta, simplemente no alimenta nada
+    _ceres_gmsa_nopool = _fp("reuse-ldap", "x", [389])
+    globals()["run_capture"] = _fake_gmsa_rc
+    try:
+        _creds_enum(_ceres_gmsa_nopool, "FAKE_NXC", "ldap", "10.0.0.1", "jon", "Welcome1", False, False, True,
+                   389, 389, None, domain="inlanefreight.local")
+    finally:
+        globals()["run_capture"], globals()["certipy_bin"], globals()["have"] = _real_rc_gmsa, _real_certipy_gmsa, _real_have_gmsa
+
+    # _creds_enum(smb, pool=...): GPP autologon (Registry.xml) ya tenía parser estructurado
+    # (_parse_gpp_autologin, usado en _dump_creds_batch1 tras Pwn3d!) pero esta 2ª vía (con
+    # CUALQUIER credencial válida, no solo admin) solo miraba "Found credentials in" como texto
+    # libre, sin alimentar el pool. Se reutiliza el MISMO parser aquí.
+    _real_rc_gppsmb, _real_rcp_gppsmb = run_capture, globals().get("_run_capture_progressive")
+    _real_certipy_gppsmb, _real_have_gppsmb = globals().get("certipy_bin"), globals()["have"]
+    globals()["certipy_bin"] = lambda: None
+    globals()["have"] = lambda name: False
+
+    def _fake_gppsmb_rc(cmd, timeout=None, stall_timeout=None, quiet=False, **kw):
+        if "-M" in cmd and "gpp_autologin" in cmd:
+            return 0, ("SMB 10.0.0.1 445 WIN [*] Found credentials in Registry.xml\n"
+                       "gpp_auto... 10.0.0.1 445 WIN Usernames: ['AdminLocal']\n"
+                       "gpp_auto... 10.0.0.1 445 WIN Passwords: ['Winter2024!']")
+        if "-M" in cmd and "gpp_password" in cmd:
+            return 0, "SMB 10.0.0.1 445 WIN [*] no hallazgo"
+        if "-M" in cmd and "nopac" in cmd:
+            return 0, "SMB 10.0.0.1 445 WIN [*] ok"
+        return 0, "SMB 10.0.0.1 445 WIN [*] ok"
+    globals()["run_capture"] = _fake_gppsmb_rc
+    globals()["_run_capture_progressive"] = _fake_gppsmb_rc
+    _ceres_gppsmb = _fp("reuse-smb", "x", [445])
+    _gppsmb_pool = []
+    try:
+        _creds_enum(_ceres_gppsmb, "FAKE_NXC", "smb", "10.0.0.1", "jon", "Welcome1", False, False, True,
+                   445, 445, None, domain="inlanefreight.local", pool=_gppsmb_pool)
+    finally:
+        globals()["run_capture"], globals()["_run_capture_progressive"] = _real_rc_gppsmb, _real_rcp_gppsmb
+        globals()["certipy_bin"], globals()["have"] = _real_certipy_gppsmb, _real_have_gppsmb
+    assert any(c["user"] == "AdminLocal" and c["secret"] == "Winter2024!" and not c["is_hash"]
+               for c in _gppsmb_pool), _gppsmb_pool
+
     # _creds_enum (ldap, autenticado): --pso (FGPP) y -M obsolete — salidas REALES confirmadas
     # contra el código fuente de nxc (nxc/protocols/ldap.py método pso(); nxc/modules/obsolete.py).
     def _fake_ce_pso_obs(cmd, timeout=None, quiet=False, **kw):
