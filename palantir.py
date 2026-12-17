@@ -4858,42 +4858,63 @@ def nxc_auth(nxc, proto, ip, res):
     hacia LDAP/LDAPS (p.ej. AD CS ESC8). Solo UN hallazgo por llamada (no uno por cada
     identidad null/guest/Administrator probada)."""
     ldap_signing_done = False
-    for user, lbl in NXC_ANON_IDS:
-        rc, out = run_capture([nxc, proto, ip, "-u", user, "-p", ""], timeout=40)
-        ok = _nxc_ok(out)
-        _step(res, f"{nxc} {proto} {ip} -u '{user}' -p ''", ok, out,
-              note=f"probar si {lbl} abre sesión por {proto.upper()} sin contraseña (credencial por defecto, 1 intento)")
-        if proto == "ldap" and not ldap_signing_done:
-            signing = _parse_nxc_ldap_signing(out)
-            if signing is not None:
-                ldap_signing_done = True
-                if signing is False:
-                    cbt = _parse_nxc_ldap_cbt(out)
-                    res["findings"].append(("media",
-                        "LDAP: signing NO requerido — superficie de NTLM relay hacia LDAP/LDAPS "
-                        "(p.ej. AD CS ESC8 con 'ntlmrelayx.py --adcs'/'certipy relay' si hay CA con "
-                        "web enrollment)" + (f"; LDAPS channel binding: {cbt}" if cbt else "")))
-                    res["_ldap_signing_disabled"] = True
-        if re.search(r"\(Pwn3d!\)", out):
-            res["findings"].append(("critica", f"{proto.upper()}: acceso de administrador vía {lbl} (Pwn3d!)"))
-            return user, lbl
-        if ok and "(Guest)" in out and user not in ("", "guest"):
-            # guest-mapping: el servidor desvía a guest una identidad REAL (p. ej. 'Administrator'
-            # sin contraseña) y nxc la marca (Guest). NO es un login válido de esa cuenta — no lo
-            # reportes como 'sesión válida vía Administrator'. (Para '' y 'guest', (Guest) es el
-            # resultado esperado y SÍ se reporta abajo.)
-            continue
-        if ok:
-            # null/guest por WMI o LDAP es anónimo de BAJO valor (WMI no consulta nada sin
-            # privilegios; el bind LDAP anónimo sin lectura ya se reporta aparte) → media, no
-            # alta (pedido en vivo: "WMI null es más media que alta"). En SMB/WinRM/RDP/MSSQL sí
-            # es alta (shares/shell/acceso directo). 'Administrator sin contraseña' (admin con
-            # clave vacía) se queda en alta sea cual sea el protocolo: eso nunca es de bajo valor.
-            _anon_lowval = user in ("", "guest") and proto in ("wmi", "ldap")
-            res["findings"].append(("media" if _anon_lowval else "alta",
-                                    f"{proto.upper()}: sesión válida vía {lbl} (contraseña vacía)"))
-            return user, lbl
-    return None
+    ldap_tried = False
+    def _ldap_signing_wrapup():
+        # Se ejecuta en CUALQUIER salida de la función (incluida una temprana por Pwn3d!/sesión
+        # válida): si se probó LDAP y nunca se logró leer signing NI channel binding del banner
+        # en ningún intento, se distingue de "está forzado, sin problema" (antes, silencio total).
+        if proto == "ldap" and ldap_tried and not ldap_signing_done:
+            res["findings"].append(("info",
+                "LDAP: signing/channel binding NO comprobado (no se pudo leer del banner de nxc) "
+                "— no asumas que está forzado"))
+    try:
+        for user, lbl in NXC_ANON_IDS:
+            rc, out = run_capture([nxc, proto, ip, "-u", user, "-p", ""], timeout=40)
+            ok = _nxc_ok(out)
+            _step(res, f"{nxc} {proto} {ip} -u '{user}' -p ''", ok, out,
+                  note=f"probar si {lbl} abre sesión por {proto.upper()} sin contraseña (credencial por defecto, 1 intento)")
+            if proto == "ldap":
+                ldap_tried = True
+            if proto == "ldap" and not ldap_signing_done:
+                signing = _parse_nxc_ldap_signing(out)
+                cbt = _parse_nxc_ldap_cbt(out)
+                if signing is not None or cbt is not None:
+                    ldap_signing_done = True
+                    if signing is False:
+                        res["findings"].append(("media",
+                            "LDAP: signing NO requerido — superficie de NTLM relay hacia LDAP/LDAPS "
+                            "(p.ej. AD CS ESC8 con 'ntlmrelayx.py --adcs'/'certipy relay' si hay CA con "
+                            "web enrollment)" + (f"; LDAPS channel binding: {cbt}" if cbt else "")))
+                        res["_ldap_signing_disabled"] = True
+                    elif cbt == "Never":
+                        # LDAP signing forzado no protege LDAPS si el channel binding está en "Never":
+                        # un relay contra LDAPS (en vez de LDAP en claro) sigue siendo viable — riesgo
+                        # aparte, antes solo se informaba si TAMBIÉN fallaba el signing de LDAP.
+                        res["findings"].append(("media",
+                            "LDAPS: channel binding en 'Never' (aunque LDAP signing esté forzado) — "
+                            "relay NTLM contra LDAPS sigue siendo viable (p.ej. AD CS ESC8)"))
+            if re.search(r"\(Pwn3d!\)", out):
+                res["findings"].append(("critica", f"{proto.upper()}: acceso de administrador vía {lbl} (Pwn3d!)"))
+                return user, lbl
+            if ok and "(Guest)" in out and user not in ("", "guest"):
+                # guest-mapping: el servidor desvía a guest una identidad REAL (p. ej. 'Administrator'
+                # sin contraseña) y nxc la marca (Guest). NO es un login válido de esa cuenta — no lo
+                # reportes como 'sesión válida vía Administrator'. (Para '' y 'guest', (Guest) es el
+                # resultado esperado y SÍ se reporta abajo.)
+                continue
+            if ok:
+                # null/guest por WMI o LDAP es anónimo de BAJO valor (WMI no consulta nada sin
+                # privilegios; el bind LDAP anónimo sin lectura ya se reporta aparte) → media, no
+                # alta (pedido en vivo: "WMI null es más media que alta"). En SMB/WinRM/RDP/MSSQL sí
+                # es alta (shares/shell/acceso directo). 'Administrator sin contraseña' (admin con
+                # clave vacía) se queda en alta sea cual sea el protocolo: eso nunca es de bajo valor.
+                _anon_lowval = user in ("", "guest") and proto in ("wmi", "ldap")
+                res["findings"].append(("media" if _anon_lowval else "alta",
+                                        f"{proto.upper()}: sesión válida vía {lbl} (contraseña vacía)"))
+                return user, lbl
+        return None
+    finally:
+        _ldap_signing_wrapup()
 
 
 def is_domain_controller(services):

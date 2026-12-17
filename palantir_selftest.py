@@ -3306,6 +3306,33 @@ def _selftest_impl():
     assert not any("signing NO requerido" in t for _s, t in _lares2["findings"])
     assert "_ldap_signing_disabled" not in _lares2
 
+    # signing:Enforced pero channel binding:Never — el relay sigue siendo viable contra LDAPS
+    # aunque LDAP (en claro) esté protegido; antes este caso no se informaba (solo se miraba
+    # 'signing is False').
+    def _fake_la_rc_cbt_never(cmd, timeout=None, **kw):
+        return 0, ("LDAP 10.0.0.1 389 DC01 [*] Windows Server 2022 (name:DC01) (domain:X) "
+                   "(signing:Enforced) (channel binding:Never)")
+    globals()["run_capture"] = _fake_la_rc_cbt_never
+    try:
+        _lares3 = _fp("ldap", "LDAP", [389])
+        nxc_auth("FAKE_NXC", "ldap", "10.0.0.1", _lares3)
+    finally:
+        globals()["run_capture"] = _real_la_rc
+    assert any(s == "media" and "channel binding en 'Never'" in t for s, t in _lares3["findings"]), _lares3["findings"]
+    assert not any("signing NO requerido" in t for _s, t in _lares3["findings"])   # LDAP signing SÍ forzado
+
+    # Ni 'signing:' ni 'channel binding:' en el banner (versión de nxc que no los imprime, o
+    # parseo fallido) → "NO comprobado", nunca silencio total (que se lee como "sin problema").
+    def _fake_la_rc_unknown(cmd, timeout=None, **kw):
+        return 0, "LDAP 10.0.0.1 389 DC01 [*] Windows Server 2022 (name:DC01) (domain:X)"
+    globals()["run_capture"] = _fake_la_rc_unknown
+    try:
+        _lares4 = _fp("ldap", "LDAP", [389])
+        nxc_auth("FAKE_NXC", "ldap", "10.0.0.1", _lares4)
+    finally:
+        globals()["run_capture"] = _real_la_rc
+    assert any(s == "info" and "NO comprobado" in t for s, t in _lares4["findings"]), _lares4["findings"]
+
     # nxc_auth: una sesión válida anónima (null/guest) por WMI o LDAP es 'media' (bajo valor),
     # no 'alta' — pedido en vivo ("WMI null es más media que alta"). Por SMB sí es 'alta'.
     def _fake_anon_ok(cmd, timeout=None, **kw):
