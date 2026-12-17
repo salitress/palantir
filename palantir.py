@@ -1093,8 +1093,7 @@ def scan_type():
     # nmap da "host up" con 0 puertos (falso negativo total). -sT usa la pila del SO.
     if CONNECT:
         return "-sT"
-    root = os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0
-    return "-sS" if root else "-sT"
+    return "-sS" if is_root() else "-sT"
 
 
 def is_root():
