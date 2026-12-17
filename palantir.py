@@ -4533,8 +4533,42 @@ def _parse_ldap_trusts(out):
             "direction": _LDAP_TRUST_DIRECTION.get(m_dir.group(1) if m_dir else None, "?"),
             "type": _LDAP_TRUST_TYPE.get(m_type.group(1) if m_type else None, "?"),
             "forest_transitive": bool(attrs & 0x8),
+            # Bits de trustAttributes (MS-ADTS 6.1.6.7.9; confirmado contra la tabla de nxc
+            # protocols/ldap.py y ldapdomaindump): 0x20 WITHIN_FOREST (trust padre-hijo/árbol
+            # DENTRO del bosque: NO lleva 0x8), 0x4 QUARANTINED_DOMAIN (SID filtering activo),
+            # 0x40 TREAT_AS_EXTERNAL (trust de bosque tratado como externo → SID filtering).
+            "within_forest": bool(attrs & 0x20),
+            "sid_filtering": bool(attrs & 0x4),
+            "treat_as_external": bool(attrs & 0x40),
         })
     return trusts
+
+
+def _trust_scope_text(t):
+    """Texto de alcance de un trust de _parse_ldap_trusts. Un trust intra-bosque (0x20) NO lleva
+    el bit 0x8, así que antes salía como 'solo este dominio' justo donde aplica la escalada al
+    bosque. Puro → testeable sin red."""
+    if t.get("forest_transitive"):
+        scope = "TODO el bosque"
+    elif t.get("within_forest"):
+        scope = "mismo bosque (trust intra-bosque: padre-hijo/árbol)"
+    else:
+        scope = "solo este dominio"
+    if t.get("sid_filtering") or t.get("treat_as_external"):
+        scope += ", SID filtering activo"
+    return scope
+
+
+_LDAPSEARCH_BIND_ERR_RE = re.compile(r"ldap_(?:sasl_)?bind(?:\([A-Za-z0-9_-]+\))?:\s*([^\n]+)")
+
+
+def _ldapsearch_bind_error(out):
+    """Mensaje de fallo de bind de la salida de `ldapsearch` ('ldap_bind: Invalid credentials (49)',
+    'ldap_bind: Strong(er) authentication required (8)', 'ldap_sasl_bind(SIMPLE): Can't contact LDAP
+    server (-1)'…) o None si no hay. Sin esto un bind fallido se leía como 'sin resultados' (auditoría
+    LDAP E3). Puro → testeable sin red."""
+    m = _LDAPSEARCH_BIND_ERR_RE.search(out or "")
+    return m.group(1).strip() if m else None
 
 
 def _parse_ldap_pre2k(out):
@@ -7056,7 +7090,7 @@ def fp_ldap(ip, ports, services, host, deep, base=None):
             _step(res, f"ldapsearch -x -H ldap://{ip} -b {shlex.quote(base_dn)} '(objectClass=trustedDomain)'",
                   bool(trusts), tout, note="trusts de dominio/bosque, sin autenticar (casi siempre denegado, gratis intentarlo)")
             for t in trusts:
-                scope = "TODO el bosque" if t["forest_transitive"] else "solo este dominio"
+                scope = _trust_scope_text(t)
                 res["findings"].append(("info", f"LDAP: trust con '{t['partner']}' — {t['direction']}, {t['type']}, alcance: {scope}"))
     else:
         res["missing"].append("ldapsearch (ldap-utils)")
@@ -16378,6 +16412,23 @@ def _parse_gmsa_hits(out):
     return _GMSA_HIT_RE.findall(out or "")
 
 
+# gMSA que existe pero cuyo managed password NO puede leer esta credencial: nxc imprime
+# 'Account: X  NTLM: <no read permissions>  PrincipalsAllowedToReadPassword: [...]' (nxc v1.5.1,
+# protocols/ldap.py gmsa()). Se perdía entera porque _GMSA_HIT_RE exige 32 hex (auditoría C7).
+_GMSA_UNREADABLE_RE = re.compile(
+    r"Account:\s*(\S+)\s+NTLM:\s*<no read permissions>\s+PrincipalsAllowedToReadPassword:[ \t]*([^\n]*)", re.I)
+
+
+def _parse_gmsa_unreadable(out):
+    """[(cuenta, [principals que SÍ pueden leerla])] de las gMSA no legibles con esta credencial
+    en la salida de `nxc ldap --gmsa`. Puro → testeable sin red."""
+    rows = []
+    for acct, princ in _GMSA_UNREADABLE_RE.findall(out or ""):
+        names = [x for x in re.findall(r"[A-Za-z0-9._$-]+", princ.strip()) if x]
+        rows.append((acct, names))
+    return rows
+
+
 _LM_HASH_EMPTY = "aad3b435b51404eeaad3b435b51404ee"   # LM de la contraseña vacía (sin LM real)
 
 
@@ -16582,7 +16633,8 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             continue
         rc, out = _run_capture_progressive([nxc, "ldap", ip] + A() + [mod],
                                            timeout=1800, stall_timeout=300, quiet=True)
-        _step(res, f"{nxc} ldap {ip} {shown_auth} {mod}", rc == 0, mask(out), note=note)
+        # nxc sale con 0 aunque el login falle → exige además un '[+]' real (auditoría E5).
+        _step(res, f"{nxc} ldap {ip} {shown_auth} {mod}", rc == 0 and _nxc_login_ok(out), mask(out), note=note)
         _surface_ad_enum(res, u, mod, out, base, seen, is_dc=is_dc, ip=ip)
     # Membresía de los grupos que dan el dominio: '--groups "Domain Admins"' imprime SUS
     # MIEMBROS (el '--groups' de arriba, sin argumento, solo lista grupos con su recuento).
@@ -16738,8 +16790,8 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                 # -hashes *** (NO solo el ':' vacío del ident) cuando is_hash: sin esto, el
                 # comando sugerido autenticaría con contraseña VACÍA en vez de con el hash —
                 # mismo patrón que shown_hs/k_auth más abajo para GetUserSPNs/secretsdump.
-                ident = f"{domain}/{shlex.quote(u)}:{_url_sec(secret, is_hash)}"
-                hs = "-hashes *** " if is_hash else ""
+                ident = f"{domain or 'DOMINIO'}/{shlex.quote(u)}:{_url_sec(secret, is_hash)}"
+                hs = ("-hashes *** " if is_hash else "") + ("-k " if use_krb else "")
                 res["next"].append(
                     f"{_impacket_suggest_bin('addcomputer')} -computer-name 'EVIL$' -computer-pass 'Passw0rd123!' "
                     f"-dc-ip {ip} {hs}{ident}   # MachineAccountQuota>0 confirmado arriba: crea una "
@@ -16819,8 +16871,26 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # Solo con SECRETO EN CLARO (ldapsearch no soporta pass-the-hash) — con -H (hash)
         # se salta. La contraseña va por -y FICHERO (0600, el mismo sec_file de nxc -p),
         # nunca en el argv/ps.
+        _ld_state = {"err": None}
+
+        def _ldq(cmd, **kw):
+            """ldapsearch del bloque: si un bind falla (credencial rechazada, firma LDAP obligatoria…)
+            se avisa UNA vez en el informe y se dejan de lanzar el resto de consultas (cada una sería
+            otro bind fallido contra la cuenta; auditoría LDAP E3)."""
+            if _ld_state["err"]:
+                return 1, ""
+            _rc, _o = _run_capture_retry(cmd, **kw)
+            _err = _ldapsearch_bind_error(_o)
+            if _err:
+                _ld_state["err"] = _err
+                res["findings"].append(("info",
+                    f"LDAP (cred {u}): las consultas ldapsearch (trusts, pre2k, delegación, RODC, RBCD, GPO, "
+                    f"LAPS…) NO se pudieron comprobar: el bind falló — «{_err}». Se omiten el resto para no "
+                    "encadenar binds fallidos; NO significa que no haya nada"))
+            return _rc, _o
+
         if domain and ldap_pw and have("ldapsearch"):
-            rc, tout = _run_capture_retry(
+            rc, tout = _ldq(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(objectClass=trustedDomain)", "trustPartner", "trustDirection",
                  "trustType", "trustAttributes"], timeout=20, quiet=True)
@@ -16830,7 +16900,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             _step(res, tshown, bool(trusts), mask(tout),
                   note="trusts de dominio/bosque con esta credencial (topología para movimiento lateral entre dominios)")
             for t in trusts:
-                scope = "TODO el bosque" if t["forest_transitive"] else "solo este dominio"
+                scope = _trust_scope_text(t)
                 _add_once(res, "info",
                           f"AD (cred {u}): trust con '{t['partner']}' — {t['direction']}, {t['type']}, alcance: {scope}",
                           f"trust {t['partner']}", seen)
@@ -16855,7 +16925,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # bind que los trusts de arriba) — probar esa contraseña en cada una ES una
             # escalada activa (adivinar una credencial, aunque sea 1 intento/cuenta), así que
             # queda como sugerencia MANUAL ('-M pre2k' de nxc SÍ la prueba; palantir no).
-            rc, p2out = _run_capture_retry(
+            rc, p2out = _ldq(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(&(objectClass=computer)(userAccountControl=4128))", "sAMAccountName"],
                 timeout=30, quiet=True)
@@ -16882,7 +16952,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # 1.2.840.113556.1.4.803 = AND bit a bit) ya excluye los DC vía primaryGroupID=516:
             # ahí es el diseño normal de AD, el hallazgo real es un servidor MIEMBRO con el flag.
             # Mismo bind ya autenticado que trusts/pre2k — SOLO LECTURA, ninguna coerción aquí.
-            rc, udout = _run_capture_retry(
+            rc, udout = _ldq(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(&(objectCategory=computer)(userAccountControl:1.2.840.113556.1.4.803:=524288)(!(primaryGroupID=516)))",
                  "sAMAccountName"], timeout=30, quiet=True)
@@ -16918,7 +16988,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # de credenciales privilegiadas). Mismo bind cleartext que trusts/pre2k
             # (is_hash nunca llega aquí). Solo LECTURA — manipular la PRP o volcar el RODC es
             # escalada activa, queda como sugerencia MANUAL.
-            rc, roout = _run_capture_retry(
+            rc, roout = _ldq(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn,
                  "(&(objectClass=computer)(userAccountControl:1.2.840.113556.1.4.803:=67108864))",
@@ -16949,7 +17019,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                     "está cacheado (su hash NT sería extraíble volcando el RODC)")
                 # Si YA hay cuentas cacheadas → crítico: sus hashes son extraíbles del RODC ahora.
                 if ro["revealed"]:
-                    _revn = [_rdn_cn(x) for x in ro["revealed"]]
+                    _revn = list(dict.fromkeys(_rdn_cn(x) for x in ro["revealed"]))
                     _rev_f = (f"AD (cred {u}): el RODC {_roname} YA tiene credenciales CACHEADAS "
                               "(msDS-RevealedUsers): " + ", ".join(_revn[:10])
                               + (" …" if len(_revn) > 10 else "")
@@ -16993,7 +17063,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # CONFIRMA que hay un RODC aunque la consulta de arriba fallara por permisos y (2)
             # marca que, si comprometes ese RODC, su hash forja tickets RODC-scoped (un Golden
             # Ticket LIMITADO al alcance de replicación del RODC, no al dominio entero). Lectura.
-            rc, rkout = _run_capture_retry(
+            rc, rkout = _ldq(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(&(objectClass=user)(sAMAccountName=krbtgt_*))", "sAMAccountName"],
                 timeout=30, quiet=True)
@@ -17040,7 +17110,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # TRUSTED_TO_AUTH_FOR_DELEGATION (transición de protocolo) no hace falta que la
             # víctima se autentique. palantir ya detecta la UNconstrained; esta es la hermana
             # restringida, igual de explotable. Solo lectura (pedir el ticket es activo).
-            rc, cdout = _run_capture_retry(
+            rc, cdout = _ldq(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(msDS-AllowedToDelegateTo=*)",
                  "sAMAccountName", "msDS-AllowedToDelegateTo", "userAccountControl"], timeout=30, quiet=True)
@@ -17069,7 +17139,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # persistencia. El atributo es un descriptor de seguridad binario (no se resuelve
             # QUIÉN desde ldapsearch): se detecta que está puesto y se recomienda resolverlo con
             # bloodyAD. Solo lectura.
-            rc, rbout = _run_capture_retry(
+            rc, rbout = _ldq(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(msDS-AllowedToActOnBehalfOfOtherIdentity=*)", "sAMAccountName"],
                 timeout=30, quiet=True)
@@ -17094,7 +17164,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # Credentials (una clave añadida para autenticarse como esa cuenta vía PKINIT). Se
             # acota a cuentas de PERSONA (los equipos lo llevan legítimamente) para bajar el
             # ruido. Solo lectura — listar/abusar la clave es activo.
-            rc, scout = _run_capture_retry(
+            rc, scout = _ldq(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(&(objectCategory=person)(objectClass=user)(msDS-KeyCredentialLink=*))", "sAMAccountName"],
                 timeout=30, quiet=True)
@@ -17122,7 +17192,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # si sale en un volcado viejo, es pre2k, o se adivina, sigue siendo válida. Filtro:
             # equipos HABILITADOS (bit ACCOUNTDISABLE=2 fuera), excluyendo el propio DC
             # (primaryGroupID=516) para no listar algo esperado. Solo lectura.
-            rc, plsout = _run_capture_retry(
+            rc, plsout = _ldq(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn,
                  "(&(objectClass=computer)(!(userAccountControl:1.2.840.113556.1.4.803:=2))(!(primaryGroupID=516)))",
@@ -17154,7 +17224,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # BloodHound/daclread. Un GPO escribible = tarea programada/admin local en TODOS los
             # equipos donde aplica (SharpGPOAbuse/pygpoabuse). Se omiten los dos GPO por defecto
             # (Default Domain Policy / Default Domain Controllers Policy) del listado por ruido.
-            rc, gpoout = _run_capture_retry(
+            rc, gpoout = _ldq(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(objectClass=groupPolicyContainer)",
                  "displayName", "cn", "gPCFileSysPath"], timeout=30, quiet=True)
@@ -17192,7 +17262,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # leerlo? (extended right ReadLAPSPassword). Resolver los lectores exige ACLs
             # (BloodHound/daclread) → se delega. Solo lectura. Dedup: si '-M laps' ya sacó
             # contraseñas (marcador distinto) esto sigue siendo útil (dice que hay MÁS equipos).
-            rc, lapsexp = _run_capture_retry(
+            rc, lapsexp = _ldq(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
                  "-b", base_dn, "(|(ms-Mcs-AdmPwdExpirationTime=*)(msLAPS-PasswordExpirationTime=*))", "sAMAccountName"],
                 timeout=30, quiet=True)
@@ -17211,6 +17281,22 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                         f"nxc ldap {ip} {shown_auth} -M laps   # reintenta la lectura de LAPS con ESTA credencial; "
                         f"si no devuelve nada, en BloodHound marca {laps_comps[0]} y mira 'Inbound Object Control' "
                         "→ quién tiene ReadLAPSPassword/AllExtendedRights (ese principal lee la contraseña) — solo lectura")
+        if not (domain and ldap_pw and have("ldapsearch")):
+            # Antes el bloque entero se omitía sin dejar rastro (auditoría LDAP E2): ni paso, ni
+            # aviso, ni 'missing'. Con hash/contraseña vacía/sin dominio/sin ldapsearch no hay
+            # comprobación de delegación, trusts, pre2k, RODC, RBCD, Shadow Credentials, GPO ni LAPS.
+            _why = []
+            if not domain:
+                _why.append("dominio no confirmado")
+            if not ldap_pw:
+                _why.append("sin contraseña en claro (hash o contraseña vacía: ldapsearch no hace pass-the-hash)")
+            if not have("ldapsearch"):
+                _why.append("ldapsearch no instalado")
+                res["missing"].append("ldapsearch (ldap-utils)")
+            _add_once(res, "info",
+                      f"LDAP (cred {u}): NO se comprobaron por ldapsearch trusts, pre2k, delegación, RODC, RBCD, "
+                      f"Shadow Credentials, GPO ni LAPS desplegado — {'; '.join(_why)}. NO significa que no haya nada",
+                      "ldapsearch-omitido", seen)
         # PSO/FGPP (Fine-Grained Password Policy): política de contraseñas POR GRUPO/USUARIO,
         # que puede ser MÁS LAXA que la del dominio entero (--pass-pol de arriba) — p. ej. una
         # cuenta de servicio con una FGPP sin complejidad aunque el dominio sí la exija. Ya no
@@ -17220,13 +17306,22 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # salida confirmado en nxc/protocols/ldap.py (método pso()).
         rc, psoout = _run_capture_retry([nxc, "ldap", ip] + A() + ["--pso"], timeout=90, quiet=True)
         pso_objs = re.search(r"(\d+) PSO Objects? found", psoout or "")
-        _step(res, f"{nxc} ldap {ip} {shown_auth} --pso", bool(pso_objs), mask(psoout),
+        # nxc pso() imprime además 'Object: … / Applied Policy: <PSO>' (msDS-PSOApplied) aunque no
+        # pueda leer el contenedor 'Password Settings Container' (nxc v1.5.1; auditoría C8).
+        pso_applied = bool(re.search(r"Applied Policy:", psoout or ""))
+        _step(res, f"{nxc} ldap {ip} {shown_auth} --pso", bool(pso_objs or pso_applied), mask(psoout),
               note="políticas de contraseña granulares (FGPP): pueden ser más laxas que la del dominio para ciertos usuarios/grupos")
         if pso_objs and int(pso_objs.group(1)) > 0:
             _add_once(res, "media",
                       f"AD (cred {u}): {pso_objs.group(1)} política(s) de contraseña granular (FGPP/PSO) — "
                       "revisa la salida cruda del paso '--pso': puede ser más laxa que la política del "
                       "dominio para la cuenta/grupo al que se aplica",
+                      "PSO", seen)
+        elif pso_applied:
+            _add_once(res, "media",
+                      f"AD (cred {u}): hay objetos con una política de contraseña granular (FGPP/PSO) APLICADA "
+                      "(msDS-PSOApplied; el contenedor de PSO no era legible) — revisa 'Applied Policy' en la "
+                      "salida cruda del paso '--pso': puede ser más laxa que la política del dominio",
                       "PSO", seen)
         # Hosts con un SO obsoleto (XP/Vista/7/8/8.1/Server 2003/2008/2012, sin parches desde
         # hace años) — objetivo de movimiento lateral directo si alguno sigue vivo en la red.
@@ -17261,7 +17356,12 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
     # regex genérico que el spider de contenido (_SPIDER_SECRET_REGEX) sobre el output
     # crudo, por la misma razón que en fp_ldap: no hay formato de salida documentado.
     rc, out = _run_capture_retry([nxc, "ldap", ip] + A() + ["-M", "get-desc-users"], timeout=90, quiet=True)
-    desc_hit = bool(re.search(_SPIDER_SECRET_REGEX, out or "", re.I))
+    # Fuera las líneas de estado de nxc ('[+] dom\\user:CONTRASEÑA', '[*] …'): el login imprime la
+    # contraseña en claro y el nombre del host/dominio/usuario puede contener 'cred'/'secret'/'pwd'
+    # → falso positivo (auditoría C4).
+    _desc_body = "\n".join(l for l in (out or "").splitlines()
+                           if not re.match(r"^(?:\S+\s+\S+\s+\d+\s+\S+\s+)?\[[-+*!]\]", l.strip()))
+    desc_hit = bool(re.search(_SPIDER_SECRET_REGEX, _desc_body, re.I))
     _step(res, f"{nxc} ldap {ip} {shown_auth} -M get-desc-users", desc_hit, mask(out),
           note="busca contraseñas en el campo 'description' de las cuentas de usuario (fallo de higiene clásico en AD)")
     if desc_hit:
@@ -17373,9 +17473,16 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
     # (nxc/protocols/ldap.py): "Account:<cuenta>  NTLM:<hash NT>" por cada gMSA legible.
     rc, out = _run_capture_retry([nxc, "ldap", ip] + A() + ["--gmsa"], timeout=90, quiet=True)
     gmsa_hits = _parse_gmsa_hits(out)
-    _step(res, f"{nxc} ldap {ip} {shown_auth} --gmsa", bool(gmsa_hits), mask(out),
+    gmsa_noread = _parse_gmsa_unreadable(out)
+    _step(res, f"{nxc} ldap {ip} {shown_auth} --gmsa", bool(gmsa_hits or gmsa_noread), mask(out),
           note="gMSA: ¿esta credencial puede leer el managed password (hash NT) de alguna gMSA? "
                "Debería poder muy poca gente — SOLO LECTURA (atributo LDAP); el hash se usa con pass-the-hash")
+    for _gacct, _gprinc in gmsa_noread:
+        _add_once(res, "info",
+                  f"LDAP (cred {u}): gMSA «{_gacct}» existe pero esta credencial NO puede leer su managed "
+                  "password — pueden leerla: " + (", ".join(_gprinc[:10]) if _gprinc else "(no resuelto)")
+                  + " (ruta de ataque: controla uno de esos principals)",
+                  f"gmsa-noread {_gacct}", seen)
     for _gacct, _gnt in gmsa_hits:
         _gmsa_f = (f"LDAP (cred {u}): gMSA legible — «{_gacct}» → hash NT {_gnt} "
                    f"(pass-the-hash directo, sin crackear)")
@@ -17959,14 +18066,22 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                 f"   # usa el ticket forjado: shell en el DC por Kerberos (necesita el FQDN del DC en "
                 f"/etc/hosts y el reloj sincronizado: sudo ntpdate {ip})")
         else:
-            # AD#4: ESTA credencial no hace DCSync (lo normal). Pero QUIÉN sí puede (derechos
-            # de replicación en la raíz del dominio) es una vía directa a DA: si controlas —o
-            # puedes controlar— uno de esos principals, es DCSync. Resolverlo exige leer el
-            # nTSecurityDescriptor de la raíz (SD binario → no en Python puro, igual que
-            # RBCD/ESC5): se delega la enumeración a BloodHound/daclread. Solo lectura; un
-            # único next-step para no inflar el informe.
+            # AD#4: ESTA credencial no hace DCSync (lo normal), SOLO si secretsdump devolvió un
+            # 'access_denied' de replicación. Sin línea de krbtgt por cualquier otra causa (timeout,
+            # conexión, error de Kerberos, cuenta bloqueada…) es "no comprobado", no "no tiene" (E1).
+            _dcs_denied = bool(re.search(r"access_denied", out or "", re.I))
+            if not _dcs_denied:
+                _add_once(res, "info",
+                          f"AD (cred {u}): NO se pudo comprobar si esta credencial tiene DCSync (secretsdump no "
+                          "devolvió la krbtgt ni un 'access_denied' de replicación: timeout, conexión, error de "
+                          "Kerberos o cuenta bloqueada) — revisa la salida cruda del paso de secretsdump",
+                          "dcsync-no-comprobado", seen)
+            # Quién SÍ puede (derechos de replicación en la raíz del dominio) es una vía directa a DA.
             if _add_once(res, "info",
-                         f"AD (cred {u}): esta credencial NO tiene DCSync (probado arriba). Enumera QUIÉN sí "
+                         (f"AD (cred {u}): esta credencial NO tiene DCSync (probado arriba). Enumera QUIÉN sí "
+                          if _dcs_denied else
+                          f"AD (cred {u}): DCSync de esta credencial sin confirmar. Enumera QUIÉN sí "
+                          ) +
                          "lo tiene (DS-Replication-Get-Changes[-All] en la raíz del dominio): si controlas o "
                          "puedes apropiarte de uno de esos principals, es DCSync → compromiso del dominio",
                          "dcsync-principals-enum", seen):
@@ -17996,7 +18111,13 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         dns_outfile = str(base / "adidnsdump_records.csv") if base else "adidnsdump_records.csv"
         adns_user = f"{domain}\\{u}"
         adns_pw = f"{_LM_HASH_EMPTY}:{secret}" if is_hash else (secret or "")
-        _run_capture_retry(
+        # Borra un CSV de una ejecución/--resume anterior: si adidnsdump falla ahora, no se deben
+        # informar como actuales registros viejos (auditoría E4).
+        try:
+            os.remove(dns_outfile)
+        except OSError:
+            pass
+        _adrc, _adout = _run_capture_retry(
             [adidnsdump, "-u", adns_user, "-p", adns_pw, "--outfile", dns_outfile, f"ldap://{ip}"],
             timeout=90, quiet=True)
         dns_recs = []
@@ -18006,7 +18127,8 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         except OSError as _swallowed:
             _dbg('no pude leer el volcado DNS', _swallowed)
         adns_shown = f"adidnsdump -u {shlex.quote(adns_user)} -p *** --outfile {dns_outfile} ldap://{ip}"
-        _step(res, adns_shown, bool(dns_recs), f"{len(dns_recs)} registro(s) en {dns_outfile}",
+        _step(res, adns_shown, bool(dns_recs), f"{len(dns_recs)} registro(s) en {dns_outfile}"
+              + (f"\n{mask(_adout)}" if not dns_recs and _adout else ""),
               note="DNS interno del dominio vía LDAP (no depende de AXFR) — equipos/servicios que ni "
                    "nmap ni el footprint pasivo habían visto")
         if dns_recs:

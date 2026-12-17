@@ -3254,9 +3254,11 @@ def _selftest_impl():
     _trusts = _parse_ldap_trusts(_trust_ldif)
     assert len(_trusts) == 2
     assert _trusts[0] == {"partner": "otherforest.local", "direction": "bidireccional",
-                          "type": "Active Directory", "forest_transitive": True}
+                          "type": "Active Directory", "forest_transitive": True, "within_forest": True,
+                          "sid_filtering": False, "treat_as_external": False}
     assert _trusts[1] == {"partner": "legacy.local", "direction": "entrante",
-                          "type": "Windows NT", "forest_transitive": False}
+                          "type": "Windows NT", "forest_transitive": False, "within_forest": False,
+                          "sid_filtering": False, "treat_as_external": False}
     assert _parse_ldap_trusts("") == []
     assert _parse_ldap_trusts("sin trustPartner aquí") == []
     # #28: trustType 4 = DCE (MS-ADTS), antes se etiquetaba 'desconocido'.
@@ -10923,5 +10925,132 @@ def _selftest_impl():
     # palabras aparezcan en la descripción del CVE — la mayoría describen rangos, no una versión exacta
     # como '7.2p2' o '2.4.49'; mandarla solo quemaría peticiones contra el rate-limit sin encontrar nada).
     assert all("7.2p2" not in u and "2.4.49" not in u for u in _cve_calls2)
+
+    # ── Auditoría LDAP/AD con credencial (C4/C6/C7/C8/C9/C11/E1/E2/E3/E4/E5) ──
+    # C6: alcance del trust — WITHIN_FOREST (0x20=32) no lleva 0x8; 0x4 = SID filtering; 0x40 = TREAT_AS_EXTERNAL.
+    _t6 = _parse_ldap_trusts("trustPartner: corp.local\ntrustDirection: 3\ntrustType: 2\ntrustAttributes: 32")[0]
+    assert _t6["within_forest"] and not _t6["forest_transitive"] and "mismo bosque" in _trust_scope_text(_t6)
+    assert "solo este dominio" in _trust_scope_text(_parse_ldap_trusts("trustPartner: a.b\ntrustAttributes: 1")[0])
+    assert "SID filtering" in _trust_scope_text(_parse_ldap_trusts("trustPartner: a.b\ntrustAttributes: 4")[0])
+    assert "SID filtering" in _trust_scope_text(_parse_ldap_trusts("trustPartner: a.b\ntrustAttributes: 72")[0])
+    # E3: fallo de bind de ldapsearch
+    assert _ldapsearch_bind_error("ldap_bind: Invalid credentials (49)\n\tadditional info: x") == "Invalid credentials (49)"
+    assert "Strong(er)" in _ldapsearch_bind_error("ldap_bind: Strong(er) authentication required (8)")
+    assert _ldapsearch_bind_error("dn: CN=x\nsAMAccountName: x") is None
+    # C7: gMSA no legible (formato nxc v1.5.1: 'NTLM: <no read permissions>  PrincipalsAllowedToReadPassword: [...]')
+    _g = _parse_gmsa_unreadable("LDAP 10.0.0.1 389 DC01 Account: svc_gmsa$          NTLM: <no read permissions>    "
+                                "PrincipalsAllowedToReadPassword: ['webadmins', 'jdoe']")
+    assert _g == [("svc_gmsa$", ["webadmins", "jdoe"])], _g
+    assert _parse_gmsa_hits("Account: svc_gmsa$ NTLM: <no read permissions> PrincipalsAllowedToReadPassword: x") == []
+
+    def _t_enum(handler, user="jon", secret="Welcome1", is_hash=False, ldapsearch=True, domain="corp.local"):
+        _r_rc, _r_have, _r_nxc = globals()["run_capture"], globals()["have"], globals()["nxc_bin"]
+        _r_cert = globals().get("certipy_bin")
+        globals()["run_capture"] = handler
+        globals()["have"] = lambda n: (n != "ldapsearch") or ldapsearch
+        globals()["nxc_bin"] = lambda: "FAKE_NXC"
+        globals()["certipy_bin"] = lambda: None
+        _r = _fp("reuse-ldap", "x", [389])
+        try:
+            _creds_enum(_r, "FAKE_NXC", "ldap", "10.0.0.1", user, secret, is_hash, False, True, 389, 389, None,
+                        domain=domain)
+        finally:
+            globals()["run_capture"], globals()["have"], globals()["nxc_bin"] = _r_rc, _r_have, _r_nxc
+            globals()["certipy_bin"] = _r_cert
+        return _r
+
+    def _h_base(cmd, timeout=None, quiet=False, **kw):
+        if cmd[0] == "ldapsearch":
+            return 0, ""
+        return 0, "LDAP 10.0.0.1 389 DC01 [+] corp.local\\jon:Welcome1"
+
+    # C7 + C8 + C4 + E5 en una sola pasada
+    def _h_c(cmd, timeout=None, quiet=False, **kw):
+        if "--gmsa" in cmd:
+            return 0, ("LDAP 10.0.0.1 389 DC01 [+] corp.local\\jon:Welcome1\n"
+                       "LDAP 10.0.0.1 389 DC01 Account: svc_gmsa$ NTLM: <no read permissions> "
+                       "PrincipalsAllowedToReadPassword: webadmins")
+        if "--pso" in cmd:
+            return 0, ("LDAP 10.0.0.1 389 DC01 Object: DC=corp,DC=local\n"
+                       "LDAP 10.0.0.1 389 DC01 Applied Policy: \nLDAP 10.0.0.1 389 DC01 \tCN=PSO1,CN=Password Settings Container")
+        if "get-desc-users" in cmd:   # solo la línea de login (contiene 'pass'/'cred' en la contraseña)
+            return 0, "LDAP 10.0.0.1 389 DC01 [+] corp.local\\jon:Password123!"
+        if "--users" in cmd or "--pass-pol" in cmd:
+            return 0, "LDAP 10.0.0.1 389 DC01 [-] corp.local\\jon:Welcome1 STATUS_LOGON_FAILURE"
+        return _h_base(cmd, timeout, quiet, **kw)
+    _rc_ = _t_enum(_h_c)
+    assert any("gMSA «svc_gmsa$» existe" in t and "webadmins" in t for _s, t in _rc_["findings"])
+    assert any("FGPP/PSO) APLICADA" in t for _s, t in _rc_["findings"])
+    assert not any("descripción de algún usuario" in t for _s, t in _rc_["findings"])      # C4
+    assert any(st["cmd"].endswith("--users") and not st["ok"] for st in _rc_["steps"])      # E5
+
+    # E2/E3: sin ldapsearch / con bind fallido el informe lo dice
+    _re2 = _t_enum(_h_base, ldapsearch=False)
+    assert any("NO se comprobaron por ldapsearch" in t and "ldapsearch no instalado" in t for _s, t in _re2["findings"])
+    assert "ldapsearch (ldap-utils)" in _re2["missing"]
+    _ld_calls = []
+
+    def _h_bind(cmd, timeout=None, quiet=False, **kw):
+        if cmd[0] == "ldapsearch":
+            _ld_calls.append(cmd)
+            return 0, "ldap_bind: Invalid credentials (49)"
+        return _h_base(cmd, timeout, quiet, **kw)
+    _re3 = _t_enum(_h_bind)
+    assert any("el bind falló" in t and "Invalid credentials (49)" in t for _s, t in _re3["findings"])
+    assert len(_ld_calls) <= 2, len(_ld_calls)   # no encadena binds fallidos (el reintento cuenta)
+
+    # E1: sin krbtgt y sin 'access_denied' → "no se pudo comprobar", NO "NO tiene DCSync"
+    _r_sd = globals()["_secretsdump_bin"]
+    globals()["_secretsdump_bin"] = lambda: "FAKE_SD"
+    try:
+        _re1 = _t_enum(lambda cmd, timeout=None, quiet=False, **kw:
+                       (0, "[-] Connection timed out") if cmd[0] == "FAKE_SD" else _h_base(cmd, timeout, quiet, **kw))
+        _re1b = _t_enum(lambda cmd, timeout=None, quiet=False, **kw:
+                        (0, "[-] DRSR SessionError: rpc_s_access_denied") if cmd[0] == "FAKE_SD" else _h_base(cmd, timeout, quiet, **kw))
+    finally:
+        globals()["_secretsdump_bin"] = _r_sd
+    assert any("NO se pudo comprobar si esta credencial tiene DCSync" in t for _s, t in _re1["findings"])
+    assert not any("NO tiene DCSync" in t for _s, t in _re1["findings"])
+    assert any("NO tiene DCSync" in t for _s, t in _re1b["findings"])
+
+    # C11: sin dominio confirmado no sale 'None/' en los comandos sugeridos de MAQ
+    def _h_maq(cmd, timeout=None, quiet=False, **kw):
+        if "-M" in cmd and "maq" in cmd:
+            return 0, "MachineAccountQuota: 10"
+        return _h_base(cmd, timeout, quiet, **kw)
+    _rm = _t_enum(_h_maq, domain=None)
+    assert not any("None/" in n for n in _rm["next"])
+
+    # E4: un CSV viejo de adidnsdump no se reutiliza si la ejecución actual falla
+    import tempfile as _tf_e4
+    _r_adns = globals()["_adidnsdump_bin"]
+    globals()["_adidnsdump_bin"] = lambda: "FAKE_ADNS"
+    with _tf_e4.TemporaryDirectory() as _e4d:
+        _e4p = Path(_e4d)
+        (_e4p / "adidnsdump_records.csv").write_text("type,name,value\nA,viejo,10.9.9.9\n", encoding="utf-8")
+        _r_rc4, _r_have4, _r_nxc4 = globals()["run_capture"], globals()["have"], globals()["nxc_bin"]
+        globals()["run_capture"] = lambda cmd, timeout=None, quiet=False, **kw: (
+            (1, "[-] LDAP bind failed") if cmd[0] == "FAKE_ADNS" else _h_base(cmd, timeout, quiet, **kw))
+        globals()["have"] = lambda n: True
+        globals()["nxc_bin"] = lambda: "FAKE_NXC"
+        _re4 = _fp("reuse-ldap", "x", [389])
+        try:
+            _creds_enum(_re4, "FAKE_NXC", "ldap", "10.0.0.1", "jon", "Welcome1", False, False, True, 389, 389,
+                        _e4p, domain="corp.local")
+        finally:
+            globals()["run_capture"], globals()["have"], globals()["nxc_bin"] = _r_rc4, _r_have4, _r_nxc4
+            globals()["_adidnsdump_bin"] = _r_adns
+        assert not any("adidnsdump —" in t for _s, t in _re4["findings"])
+        assert not (_e4p / "adidnsdump_records.csv").exists()
+
+    # C9: msDS-RevealedUsers repite la cuenta (un valor por atributo DN-Binary) → se deduplica
+    def _h_rodc(cmd, timeout=None, quiet=False, **kw):
+        if cmd[0] == "ldapsearch" and any("67108864" in c for c in cmd):
+            return 0, ("dn: CN=RODC01,OU=Domain Controllers,DC=corp,DC=local\nsAMAccountName: RODC01$\n"
+                       "dNSHostName: rodc01.corp.local\n" + "msDS-RevealedUsers: CN=svc_sql,CN=Users,DC=corp,DC=local\n" * 3
+                       + "msDS-RevealedUsers: CN=bob,CN=Users,DC=corp,DC=local\n")
+        return _h_base(cmd, timeout, quiet, **kw)
+    _rr = _t_enum(_h_rodc)
+    assert any("CACHEADAS" in t and "svc_sql, bob" in t and t.count("svc_sql") == 1 for _s, t in _rr["findings"]), _rr["findings"]
 
     print("selftest OK")
