@@ -311,6 +311,28 @@ def _selftest_impl():
     # http-proxy (nmap lo pone a un 8080 sin identificar): web SOLO si el sondeo HEAD / obtuvo HTTP/
     assert is_web(fake(name="http-proxy", port=8080, banner="HTTP/1.1 200 OK"))
     assert not is_web(fake(name="http-proxy", port=8080, banner=""))
+    assert not is_web(fake(name="http-proxy", port=8080, banner=None))
+    # ...y el sondeo de banner SÍ manda el HEAD a un http-proxy (si no, ese banner nunca llegaría)
+    _gb_seen = []
+    _gb_orig = globals()["grab_banner"]
+    globals()["grab_banner"] = lambda ip, port, timeout=3.0, web=False, source_port=None: (
+        _gb_seen.append((port, web)) or ("HTTP/1.1 200 OK" if web else ""))
+    try:
+        _gb_p = [dict(fake(name="http-proxy", port=8080, banner=""), ip="10.0.0.1"),
+                 dict(fake(name="ssh", port=22, banner=""), ip="10.0.0.1")]
+        import contextlib as _cl_gb
+        import io as _io_gb
+        with _cl_gb.redirect_stdout(_io_gb.StringIO()):
+            grab_all_banners(_gb_p)
+    finally:
+        globals()["grab_banner"] = _gb_orig
+    assert sorted(_gb_seen) == [(22, False), (8080, True)], _gb_seen
+    assert is_web(_gb_p[0]) and not is_web(_gb_p[1])
+    # catch-all que refleja la ruta (tamaños dispersos): con una masa enorme se colapsa igual
+    _ca_big = [{"path": f"p{i}", "status": 200, "length": 500 + i} for i in range(1200)]
+    _ca_out = _collapse_catchall_hits(_ca_big)
+    assert len(_ca_out) <= 7 and any(h.get("catchall") for h in _ca_out), len(_ca_out)
+    assert _detect_cms("http://x [200 OK] PoweredBy[WordPress]") == "wordpress"
     # #7: bajo TUNNEL, ffuf baja la concurrencia (-t 8, no -t 40) para no saturar el pivot ni
     # devolver resultados parciales como completos.
     _real_run_ff, _real_tunnel_ff, _ff_cmd = globals()["_run_ffuf_stream"], TUNNEL, {}

@@ -1842,7 +1842,9 @@ def grab_all_banners(ports, source_port=None):
     workers = 4 if TUNNEL else 16
     bto = 8.0 if TUNNEL else 3.0
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(grab_banner, ip, p["port"], timeout=bto, web=is_web(p), source_port=source_port): p
+        # 'http-proxy' también recibe el HEAD: is_web() decide con ese banner si detrás hay una web.
+        futs = {ex.submit(grab_banner, ip, p["port"], timeout=bto,
+                          web=is_web(p) or p.get("name") == "http-proxy", source_port=source_port): p
                 for ip, p in ip_ports}
         try:
             for f in concurrent.futures.as_completed(futs):
@@ -1896,7 +1898,7 @@ def is_web(p):
     if n == "http-proxy":
         # nmap pone 'http-proxy' a un 8080 que -sV no identifica (entrada de tabla): solo es web si
         # el sondeo de banner (HEAD /) obtuvo una respuesta HTTP; sin ella sigue siendo un proxy puro.
-        return p.get("banner", "").startswith("HTTP/")
+        return (p.get("banner") or "").startswith("HTTP/")
     if n.startswith("http") or n in ("https", "http-alt", "ssl/http"):
         return True
     if p["tunnel"] == "ssl" and (n in ("", "unknown") or "http" in n):
@@ -2247,6 +2249,9 @@ def run_ffuf(url, wordlist, outfile, scheme, extra, stealth=False, proxy=None, f
         return []
 
 
+_CATCHALL_HARD = 1000
+
+
 def _collapse_catchall_hits(hits, min_count=40, frac=0.9, keep_sample=5):
     """Un servidor mal configurado puede responder el MISMO código (500 el típico, a veces
     200/403) a casi CUALQUIER ruta inexistente: ffuf lo marca como 'hit' porque ese código está
@@ -2275,7 +2280,9 @@ def _collapse_catchall_hits(hits, min_count=40, frac=0.9, keep_sample=5):
     mode_len, mode_cnt = max(by_len.items(), key=lambda kv: kv[1])
     # Un catch-all devuelve la MISMA página: mismo status Y mismo tamaño. Con un status dominante
     # pero tamaños dispersos (45 páginas 200 distintas = un sitio real) no se colapsa nada.
-    if mode_cnt < min_count or mode_cnt < frac * len(hits):
+    # Excepción: una masa enorme (≥_CATCHALL_HARD) es ruido aunque el tamaño varíe (el comodín que
+    # refleja la ruta pedida cambia de longitud en cada respuesta) — si no, vuelve el informe de 15 MB.
+    if (mode_cnt < min_count or mode_cnt < frac * len(hits)) and len(mass) < _CATCHALL_HARD:
         return hits
     atypical = sorted((h for h in mass if h.get("length") != mode_len),
                       key=lambda h: (-(h.get("length") or 0), h.get("path") or ""))[:keep_sample]
@@ -7456,7 +7463,7 @@ def _detect_cms(whatweb_out):
     # (Title[Migrating from WordPress…], RedirectLocation[…], la URL con el hostname) no es evidencia.
     txt = re.sub(r"https?://\S+", " ", whatweb_out or "")
     txt = re.sub(r"([A-Za-z][\w-]*)\[([^\]]*)\]",
-                 lambda m: m.group(0) if m.group(1).lower() in ("metagenerator", "x-powered-by", "generator")
+                 lambda m: m.group(0) if m.group(1).lower() in ("metagenerator", "x-powered-by", "generator", "poweredby", "x-generator")
                  else f"{m.group(1)}[]", txt)
     for name, rx in _CMS_RE.items():
         if rx.search(txt):
