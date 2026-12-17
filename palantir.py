@@ -6774,7 +6774,10 @@ def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
         try:
             if port == 465:       # SMTPS: TLS implícito; el 'smtplib.SMTP' en claro siempre fallaba aquí
                 import ssl as _ssl
-                srv = smtplib.SMTP_SSL(timeout=8, context=_ssl._create_unverified_context())   # lab: certs autofirmados
+                _sctx = _ssl.create_default_context()      # lab: certificados autofirmados → sin verificar
+                _sctx.check_hostname = False
+                _sctx.verify_mode = _ssl.CERT_NONE
+                srv = smtplib.SMTP_SSL(timeout=8, context=_sctx)
             else:
                 srv = smtplib.SMTP(timeout=8)
             _gcode, _gmsg = srv.connect(ip, port)       # el saludo 220 lleva el producto y la versión
