@@ -244,6 +244,14 @@ def _selftest_impl():
     assert guess_extensions(fake(), "") == guess_extensions(fake())   # sin whatweb: igual que antes
     assert norm_ext("php,txt") == ".php,.txt" and norm_ext(".asp,aspx") == ".asp,.aspx"
     assert discover_domains(ports, host) == ["dc01.inlanefreight.htb"]
+    # discover_domains: sin truncar por TLD y con dominios AD de TLD no 'de laboratorio'
+    def _dd(sc="", ex=""):
+        return discover_domains([{"scripts": {"x": sc}, "banner": "", "extrainfo": ex}], {})
+    assert _dd("dc1.corp.com is up") == ["dc1.corp.com"]                       # antes: 'dc1.corp'
+    assert _dd("Domain name: oscp.exam\nFQDN: dc01.oscp.exam") == ["dc01.oscp.exam", "oscp.exam"]
+    assert _dd("DNS_Domain_Name: secura.yzx") == ["secura.yzx"]                # TLD fuera de la lista
+    assert _dd(ex="Domain: sequel.htb0., Site: Default") == ["sequel.htb"]     # extrainfo de LDAP con sufijo '0.'
+    assert _dd("Domain: WORKGROUP") == []                                      # un workgroup no es un dominio
     assert base_domain("dc01.inlanefreight.htb") == "inlanefreight.htb"
     assert base_domain("www.hostgator.com.br") == "hostgator.com.br"   # ccTLD de 2º nivel
     assert base_domain("hostgator.com.br") == "hostgator.com.br"       # idempotente

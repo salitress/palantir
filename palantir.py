@@ -624,7 +624,16 @@ VERBOSE = False
 UDP_PORTS = "53,69,111,123,137,161,500,623,1434,1900,5353"
 
 # TLDs de lab para descubrir el dominio de los servicios enumerados.
-_DOM_RE = re.compile(r"\b([a-z0-9][a-z0-9.\-]*\.(?:htb|local|lan|thm|box|vl|corp|internal))\b", re.I)
+# El lookahead final impide TRUNCAR: 'dc1.corp.com' ya no da 'dc1.corp' (el TLD debe terminar el nombre).
+# 'com|net|org|exam|offsec|yzx' cubren dominios de labs OSCP/PEN-200; el resto de TLD se recoge de los
+# campos estructurados de AD (_DOM_FIELD_RE).
+_DOM_RE = re.compile(r"\b([a-z0-9][a-z0-9.\-]*\.(?:htb|local|lan|thm|box|vl|corp|internal|com|net|org|exam|offsec|yzx))"
+                     r"\b(?![\-.]?[a-z0-9])", re.I)
+# Campos de nmap/AD que SIEMPRE llevan un dominio, con cualquier TLD: 'Domain: sequel.htb0.' (extrainfo
+# de LDAP; el '0.' es el sufijo del site), 'DNS_Domain_Name: x', 'Domain name: x', 'FQDN: x'…
+_DOM_FIELD_RE = re.compile(
+    r"(?:DNS_Domain_Name|DNS_Tree_Name|DNS_Computer_Name|Forest name|Domain name|FQDN|Domain):\s*"
+    r"([a-z0-9][a-z0-9.\-]*\.[a-z][a-z0-9\-]*?[a-z])\d*\.?(?=[\s,)\]]|$)", re.I)
 
 # commands.log: ruta POR HILO (thread-local). Con --jobs cada objetivo corre en su propio
 # hilo y escribe en SU commands.log, sin pisarse con los demás. Con --jobs 1 (por defecto)
@@ -2920,7 +2929,9 @@ def fp_vhost_web(ip, webs, vhosts):
 def discover_domains(ports, host):
     blob = "\n".join([s for p in ports for s in p["scripts"].values()] +
                      [p.get("banner", "") for p in ports] + list(host.values()))
-    return sorted({d.lower() for d in _DOM_RE.findall(blob)})
+    fields = blob + "\n" + "\n".join(p.get("extrainfo", "") for p in ports)
+    return sorted({d.lower() for d in _DOM_RE.findall(blob)} |
+                  {d.lower() for d in _DOM_FIELD_RE.findall(fields)})
 
 
 # Nombre NetBIOS del equipo (p. ej. 'ACADEMY-EA-DC01'), de los 3 NSE que ya lo capturan por
