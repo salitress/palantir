@@ -277,7 +277,7 @@ python3 tests/test_golden.py
 | `--fuzz-budget MIN` | Presupuesto TOTAL de ffuf por puerto web, en minutos (mín. 1). Por defecto 3 listas al tope de su `-maxtime`: 30 min normal · 60 min con `--tunnel` · 90 min con `--stealth`. Las wordlists por defecto van de PEQUEÑA a grande; cuando el presupuesto se agota las que quedan se omiten y el informe lo avisa (cobertura **PARCIAL**). Una lista cortada por `-maxtime` se marca como parcial: `--resume` ya no la da por completa. |
 | `--ext .php,.txt` | Fuerza extensiones (si no, se deducen del servidor). |
 | `--vhost DOMINIO` | Fuerza vhost fuzzing **y** AXFR DNS/WHOIS/crt.sh. |
-| `-D DOMINIO` / `--domain` | Alias de `--vhost` pensado para boxes de solo-DNS/AD: fija el dominio para el AXFR del apex + brute de subzonas, WHOIS y crt.sh (y el vhost fuzzing si hay web). Úsalo cuando el enunciado te da el dominio y no hay web/certificado que lo filtre. Con `--vhost` y `-D` a la vez deben coincidir (son el mismo campo). |
+| `-D DOMINIO` / `--domain` | Alias de `--vhost` pensado para boxes de solo-DNS/AD: fija el dominio para el AXFR del apex + brute de subzonas, WHOIS y crt.sh (y el vhost fuzzing si hay web). Úsalo cuando el enunciado te da el dominio y no hay web/certificado que lo filtre. Con `--vhost` y `-D` a la vez deben coincidir (son el mismo campo). Dado con `-D`, se usa además como dominio AD en las fases con credencial/Kerberos, por delante del que se descubra en el objetivo (un `--vhost` a secas ahí solo es el último recurso). |
 | `--vhost-names LISTA` | Vhosts YA CONOCIDOS, separados por coma. |
 | `--vhost-wordlist FICHERO` | Wordlist de subdominios para el vhost fuzzing. |
 | `--no-vhost-fuzz` | Salta SOLO la Fase 7 (adivinar subdominios); mantiene la Fase 6. |

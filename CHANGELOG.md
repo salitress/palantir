@@ -6,6 +6,67 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.36.0] - 2026-12-17
+
+Ronda de correcciones de la auditoría por áreas (SMB, LDAP, Kerberos, web, resto de servicios,
+módulos de NetExec, núcleo y retroalimentación entre fases). Sin flags nuevos.
+
+### Added
+
+- NFS: hallazgo cuando NetExec indica que el export permite salir de su raíz, y lectura de los
+  permisos `r/w/x` del export.
+- GPO: los privilegios asignados por GPO (`gpp_privileges`) se consultan por SMB y los que
+  importan salen como hallazgo.
+- Reutilización de credenciales: las cuentas gMSA legibles y el autologon de GPP alimentan el
+  pool de reutilización.
+- LDAP: aviso cuando el channel binding de LDAPS está en "Never" aunque el signing esté forzado.
+- Confianzas de dominio: se describen los bits de cuarentena y de "tratar como externa".
+- Validación de argumentos: `--min-rate` y `--source-port` fuera de rango dan un error claro.
+
+### Changed
+
+- Dominio AD: un único criterio para todas las fases — `-D/--domain` explícito, después el
+  dominio descubierto en el objetivo y, como último recurso, `--vhost` o el FQDN del objetivo.
+- Detección de dominios: el nombre ya no se trunca por el TLD (`dc1.corp.com` no da `dc1.corp`)
+  y los dominios de cualquier TLD se recogen de los campos estructurados de AD. En texto libre
+  solo se aceptan TLD de laboratorio, para no tomar nombres ajenos al objetivo.
+- Las identidades de orígenes que no son AD (SMTP, finger, SNMP, emails de la web) se anotan
+  aparte y ya no hacen que se omita `kerbrute userenum`.
+- Botín de shares SMB: los ficheros grandes de interés se agrupan en un hallazgo por share.
+
+### Fixed
+
+- "No comprobado" en vez de un resultado negativo cuando la comprobación no llegó a hacerse:
+  DCSync, signing/channel binding de LDAP (incluido el caso de NTLM desactivado en el DC, donde
+  el banner de NetExec enseña valores por defecto), `ms17-010`, `smbghost`, `webdav`, listados
+  de shares y enumeración de AD por SMB.
+- Módulos de NetExec: parsers ajustados al formato real de la v1.5.1 (`ntlmv1`, `veeam`,
+  `mremoteng`, `rdcman`, `putty`, `eventlog_creds`, `powershell_history`, `reg-winlogon`,
+  `ioxidresolver`, `dump-computers`, `enum_logins`, `enum_impersonate`, `enum_links`,
+  `get-desc-users`); comparación del nombre de módulo sin distinguir mayúsculas y
+  reconocimiento de los rechazos de módulo.
+- Kerberos: el recuento de Kerberoast/AS-REP sale del fichero de salida de esta ejecución (no de
+  uno anterior), `-dc-host` acompaña a `-k`, el comando sugerido de reintento por Kerberos es
+  shell válido y una herramienta ausente ya no se informa como "timeout".
+- Comandos sugeridos con una credencial confirmada: `xfreerdp` con hash usa `/pth:`, MSSQL por
+  Kerberos lleva dominio y host, y se añade `-k` cuando la sesión es por Kerberos.
+- LDAP con credencial: un bind fallido de `ldapsearch` no encadena más consultas, gMSA no
+  legible se distingue de "no hay", la PSO aplicada se lee de su línea y se elimina un CSV
+  obsoleto de `adidnsdump`.
+- SMB: atributos de `ls` de smbclient, shares con espacios, identidades anónimas, ficheros
+  UTF-16 en el botín, rutas del spider y `--hide-secrets` en la descarga. El grep del botín
+  descarta valores triviales (números cortos, booleanos, nulos).
+- Web: campo `host` en el fuzzing de vhosts, cuerpo de las respuestas 4xx, clave de caché de
+  `--resume`, colapso de catch-all de tamaño variable o masivo, resúmenes de `wpscan`,
+  `droopescan` y `joomscan`, banner en puertos `http-proxy`, filtro de emails y evidencia de CMS.
+- Resto de servicios: `--local-auth` para `sa` en MSSQL, credenciales de `odat`, errores de FTP,
+  `snmpwalk -On`, usuarios de `finger`, puertos TLS de IMAP/POP3, módulos de `rsync`, saludo y
+  puerto 465 de SMTP, versión de SSH y `tnscmd10g -p`.
+- Núcleo: el marcador de ffuf no se escribe tras Ctrl-C, `-f` de nmap solo con SYN scan,
+  `commands.log` coherente entre hilos, `--resume` reutiliza fases con menos flags, el ledger
+  de UDP refleja lo hecho y el cruce `-U/-P` no deja un traceback al cancelar.
+- Selftest: ya no deja ficheros en el directorio desde el que se lanza.
+
 ## [2.35.3] - 2026-12-17
 
 ### Fixed
