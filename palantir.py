@@ -22208,7 +22208,11 @@ pre{background:var(--bg2);border:1px solid var(--border);border-radius:8px;
 padding:12px 14px;overflow-x:auto;font-family:var(--mono);font-size:12px;line-height:1.5;margin:8px 0 0;
 white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;max-height:460px;overflow-y:auto}
 .next{color:var(--amber2);margin:6px 0 0;padding-left:20px}
-.next li{margin:4px 0;line-height:1.5}
+.next li{margin:7px 0;line-height:1.5}
+.next li.note{color:var(--muted);font-size:12.5px}
+.next code,.cmd{white-space:pre-wrap}
+/* la nota de un comando va FUERA de la caja: texto apagado, no se copia */
+.cnote{color:var(--muted);font-size:12px;line-height:1.5;margin:4px 0 0;max-width:100ch;overflow-wrap:anywhere}
 .why{color:var(--faint);font-size:12px;margin:4px 0 0;padding-left:14px;border-left:2px solid var(--border2)}
 /* ---------- tables ---------- */
 table{width:100%;border-collapse:collapse;font-size:13px}
@@ -22353,6 +22357,92 @@ def _copy_btn(cmd, ref=False):
     para no meter plantillas no ejecutables en medio del plan de ataque."""
     _ref = ' data-ref="1"' if ref else ''
     return f'<button class="copy"{_ref} type="button" data-cmd="{_h(cmd)}" title="copiar comando">⧉</button>'
+
+
+def _comment_start(line):
+    """Posición del '#' que abre un comentario de shell en `line` (fuera de comillas y precedido de
+    espacio o al principio), o -1. Con comillas sin cerrar (una frase con apóstrofo) cae al
+    separador '   #' de los next-steps. Puro → testeable sin red."""
+    quote, i = "", 0
+    while i < len(line):
+        c = line[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or line[i - 1] in " \t"):
+            return i
+        i += 1
+    if quote:
+        m = re.search(r"[ \t]{2,}#", line)
+        return m.end() - 1 if m else -1
+    return -1
+
+
+# Una frase, no un comando: 'Confirma …', 'Si entras: …', "rpcclient: 'queryuser <RID>' / …".
+_PROSE_STEP_RE = re.compile(r"^(?:[A-ZÁÉÍÓÚÑ¿¡][a-záéíóúñü]*[,:]?[ \t]|[\w\-]+:[ \t])")
+# 'cliente  ->  lo que se teclea DENTRO': lo de la derecha no forma parte del comando de shell.
+_STEP_ARROW_RE = re.compile(r"[ \t]{2,}(?:->|→)[ \t]{2,}")
+
+
+def _split_cmd(step):
+    """Separa un next-step ('cmd   # nota') en (comando, nota), para que la nota no viaje dentro
+    de la caja de comando ni al portapapeles. comando='' si el paso es solo un comentario o una
+    frase. Multi-línea (p. ej. el flujo getTGT → evil-winrm): cada línea se parte por su cuenta.
+    Puro → testeable sin red."""
+    lines = str(step).split("\n")
+    cmds, notes = [], []
+    for line in lines:
+        line = line.strip() if len(lines) == 1 else line.rstrip()
+        pos = _comment_start(line)
+        cmd, note = (line[:pos].rstrip(), line[pos:].lstrip("#").strip()) if pos >= 0 else (line, "")
+        if cmd and _PROSE_STEP_RE.match(cmd.lstrip()):
+            cmd, note = "", line.strip()
+        arrow = _STEP_ARROW_RE.search(cmd)
+        if arrow:
+            note = "luego: " + cmd[arrow.end():] + (f" — {note}" if note else "")
+            cmd = cmd[:arrow.start()]
+        if cmd:
+            cmds.append(cmd)
+        if note:
+            notes.append(note)
+    return "\n".join(cmds), " — ".join(notes)
+
+
+def _html_next_item(step, ref=False):
+    """<li> de un next-step: el comando en <code> (lo único que copia ⧉) y la nota aparte."""
+    cmd, note = _split_cmd(step)
+    if not cmd:
+        return f'<li class="note">{_h(note)}</li>'
+    note_html = f'<div class="cnote">{_h(note)}</div>' if note else ""
+    return f'<li><code>{_h(cmd)}</code>{_copy_btn(cmd, ref=ref)}{note_html}</li>'
+
+
+def _html_cmd_box(step):
+    """Caja de comando de un quick win, con la nota debajo (fuera de la caja)."""
+    cmd, note = _split_cmd(step)
+    note_html = f'<div class="cnote">{_h(note)}</div>' if note else ""
+    if not cmd:
+        return note_html
+    return f'<div class="cmd">$ {_h(cmd)}{_copy_btn(cmd)}</div>{note_html}'
+
+
+def _md_step(step, marker="- "):
+    """El mismo reparto comando/nota que _html_next_item, para report.md."""
+    cmd, note = _split_cmd(step)
+    note = _md_esc(note)
+    if not cmd:
+        return f"{marker}{note}"
+    pad = " " * len(marker)
+    if "\n" in cmd:                      # multi-línea: bloque de código, no un code-span
+        body = "\n".join(pad + ln for ln in cmd.replace("```", "~~~").split("\n"))
+        return f"{marker}{note}\n{pad}```bash\n{body}\n{pad}```"
+    code = f"`` {cmd} ``" if "`" in cmd else f"`{cmd}`"
+    return f"{marker}{code}" + (f" — {note}" if note else "")
 
 
 def _html_findings_block(findings, group=False):
@@ -22626,11 +22716,12 @@ def _html_footprint_sections(footprints):
                 # sección anterior del informe — evita ver el MISMO comando repetido por protocolo.
                 _nx_items = []
                 for x in fpr["next"]:
-                    _nxkey = x.split("   #", 1)[0].rstrip()
+                    _cmd, _note = _split_cmd(x)
+                    _nxkey = _cmd or _note
                     if _nxkey in _seen_next:
                         continue
                     _seen_next.add(_nxkey)
-                    _nx_items.append(f"<li><code>{_h(x)}</code>{_copy_btn(x)}</li>")
+                    _nx_items.append(_html_next_item(x))
                 if _nx_items:
                     inner += "<h3>Siguientes pasos</h3><ul class='next'>" + "".join(_nx_items) + "</ul>"
             if fpr["missing"]:
@@ -22829,7 +22920,7 @@ def _html_quick_wins(footprints, vulns):
         return ""
     items = []
     for w in wins[:12]:
-        cmds = "".join(f'<div class="cmd">$ {_h(c)}{_copy_btn(c)}</div>' for c in w["cmds"][:2])
+        cmds = "".join(_html_cmd_box(c) for c in w["cmds"][:2])
         tip_html = f'<div class="tip">💡 {_h(w["tip"])}</div>' if w.get("tip") else ""
         # #35: marca si el comando es DIRIGIDO (explota este hallazgo) o GENÉRICO (pasos del
         # protocolo — revisa que apliquen). Solo cuando hay comando que calificar.
@@ -22900,12 +22991,8 @@ def _html_appendices(all_findings):
     if _acl_ref:
         _acl_blocks = []
         for _ab in _acl_ref:
-            _steps_html = []
-            for _st in _ab["steps"]:
-                _cmd_part = _st.split("   #", 1)[0].rstrip()   # el comando real (sin el comentario inline)
-                # ref=True: son plantillas con placeholders (<DC>/<DOM>/ME/VICTIMA) → copyall las salta
-                _btn = _copy_btn(_cmd_part, ref=True) if (_cmd_part and not _cmd_part.startswith("#")) else ""
-                _steps_html.append(f'<li><code>{_h(_st)}</code>{_btn}</li>')
+            # ref=True: son plantillas con placeholders (<DC>/<DOM>/ME/VICTIMA) → copyall las salta
+            _steps_html = [_html_next_item(_st, ref=True) for _st in _ab["steps"]]
             _acl_blocks.append(
                 f'<h4 class="subhead">{_h(_ab["edge"])}</h4>'
                 f'<p class="miss">{_h(_ab["when"])}</p>'
@@ -23024,7 +23111,7 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
         for w in wins[:15]:
             L.append(f"- **[{w['sev']}]** {w['title']}")
             for c in w["cmds"][:2]:
-                L.append(f"  - `{c}`")
+                L.append(_md_step(c, marker="  - "))
             if w.get("tip"):
                 L.append(f"  - 💡 {w['tip']}")
         if len(wins) > 15:
@@ -23088,7 +23175,7 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
             if fpr["next"]:
                 L += ["", "**Siguientes pasos:**"]
                 for n in fpr["next"]:
-                    L.append(f"- `{n}`")
+                    L.append(_md_step(n))
             if fpr["missing"]:
                 L += ["", f"_Sin instalar: {', '.join(fpr['missing'])}_"]
             L.append("")
@@ -23179,7 +23266,7 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
               "aparece porque este run detectó AD/LDAP._", ""]
         for _ab in _acl_ref:
             L += [f"### {_ab['edge']}", "", f"_{_ab['when']}_", ""]
-            L += [f"{_i}. `{_st}`" for _i, _st in enumerate(_ab["steps"], 1)]
+            L += [_md_step(_st, marker=f"{_i}. ") for _i, _st in enumerate(_ab["steps"], 1)]
             L.append("")
 
     L += ["## Apéndice · Metodología de severidad", ""]

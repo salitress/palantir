@@ -8532,6 +8532,29 @@ def _selftest_impl():
     assert "Kerberoast desde SMB" in _ddoc and "Kerberoast desde LDAP" not in _ddoc
     assert _h("nxc smb 9.9.9.9 --shares") in _ddoc        # un comando distinto NO se descarta
 
+    # _split_cmd: la nota de un next-step no viaja dentro del comando (ni al portapapeles).
+    assert _split_cmd("nxc smb 1.1.1.1 --shares   # lista shares") == ("nxc smb 1.1.1.1 --shares", "lista shares")
+    assert _split_cmd("nxc smb x -p 'a  # b' -k  # nota") == ("nxc smb x -p 'a  # b' -k", "nota")   # '#' entre comillas
+    assert _split_cmd("curl http://x/#/admin") == ("curl http://x/#/admin", "")                     # '#' pegado
+    assert _split_cmd("# en BloodHound: mira 'DCSync'") == ("", "en BloodHound: mira 'DCSync'")
+    assert _split_cmd("Confirma estos subdominios como vhost real") == ("", "Confirma estos subdominios como vhost real")
+    assert _split_cmd("rpcclient: 'queryuser <RID>' / brute de RIDs")[0] == ""
+    assert _split_cmd("SOAPy d/u:p@h --users   # ADWS")[0] == "SOAPy d/u:p@h --users"   # herramienta con mayúsculas
+    assert _split_cmd("Get-ADUser -Filter *")[0] == "Get-ADUser -Filter *"
+    assert _split_cmd("impacket-mssqlclient u:p@h  ->  SELECT 1   # ver") == ("impacket-mssqlclient u:p@h", "luego: SELECT 1 — ver")
+    assert _split_cmd("a x   # uno\nb y   # dos") == ("a x\nb y", "uno — dos")
+    _sp_fp = [{"proto": "smb", "title": "SMB", "ports": [445], "steps": [], "missing": [],
+               "findings": [("alta", "SMB: share legible")],
+               "next": ["smbclient //h/s -N   # baja <todo>", "# ojo: solo lectura"],
+               "_cmd_for": {"SMB: share legible": ["smbclient //h/s -N   # baja <todo>"]}}]
+    _sp_h = build_html("10.0.0.6", [], {}, _sp_fp, [], [], {}, [], None, "2026-01-01 00:00")
+    assert 'data-cmd="smbclient //h/s -N"' in _sp_h and "# baja" not in _sp_h          # ni en la caja ni en ⧉
+    assert '<div class="cnote">baja &lt;todo&gt;</div>' in _sp_h                        # nota aparte y escapada
+    assert '<li class="note">ojo: solo lectura</li>' in _sp_h                           # solo comentario: sin ⧉
+    _sp_md = build_markdown("10.0.0.6", [], {}, _sp_fp, [], [], {}, [], None, "2026-01-01 00:00")
+    assert "- `smbclient //h/s -N` — baja &lt;todo&gt;" in _sp_md and "\n- ojo: solo lectura" in _sp_md, _sp_md
+    assert "  - `smbclient //h/s -N` — baja" in _sp_md                                  # quick win en MD
+
     # _html_steps: solo colapsa si TODOS los pasos fallaron; con al menos 1 éxito, se ve entero
     assert "attempts" not in _html_steps(
         [{"cmd": "a", "ok": True, "output": "", "note": ""}, {"cmd": "b", "ok": False, "output": "", "note": ""}],
