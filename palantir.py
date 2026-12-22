@@ -580,7 +580,7 @@ SCRIPTS_DEFAULT = [
     "mysql-info", "ms-sql-info", "oracle-tns-version",
     "redis-info", "mongodb-info",
     "rdp-ntlm-info", "rdp-enum-encryption",
-    "rpcinfo", "ldap-rootdse", "nfs-showmount", "rsync-list-modules",
+    "rpcinfo", "ldap-rootdse", "nfs-showmount", "nfs-ls", "rsync-list-modules",
     "finger",
 ]
 # Vuln/backdoor: solo con --aggressive, en un nmap APARTE. Sin dos/unsafe, sin
@@ -10450,6 +10450,19 @@ def _ipmi_vendor_src(ipmi_text, services):
     return "\n".join(parts)
 
 
+def _ipmi_cipher_zero_vulnerable(text):
+    """¿La salida de 'nmap --script ipmi-cipher-zero' dice que el BMC es vulnerable al bypass de
+    autenticación RAKP por cipher 0? Formato real confirmado contra la fuente del NSE instalado
+    (/usr/share/nmap/scripts/ipmi-cipher-zero.nse) y su librería (nmap/nselib/vulns.lua,
+    format_vuln_base): con el estado por defecto (sin --script-args vulns.showall) el bloque
+    'ipmi-cipher-zero' se OMITE ENTERO cuando NO es vulnerable — solo aparece algo cuando SÍ lo es,
+    con el título 'IPMI 2.0 RAKP Cipher Zero Authentication Bypass' y la línea '  State: VULNERABLE'
+    (STATE_MSG[STATE.VULN]). Por eso basta buscar 'cipher zero' + 'vulnerable' en el texto: si no es
+    vulnerable, ninguna de las dos palabras aparece. Puro → testeable sin red."""
+    low = (text or "").lower()
+    return "cipher zero" in low and "vulnerable" in low
+
+
 def _ipmi_vendor_tips(ip, vendor_key):
     """Devuelve lista de next-steps vendor-aware para un BMC identificado. Puro."""
     if not vendor_key or vendor_key not in _IPMI_VENDOR_MAP:
@@ -13242,8 +13255,9 @@ def fp_x11(ip, ports, services, host, deep):
         _attach_cmd(res, _x11_f, _x11_cmds)
     else:
         res["next"].append(f"xdpyinfo -display {ip}:{disp}   # info del display si el acceso estuviera abierto")
-    for lbl, txt in _nse_for(services, host, ("x11",)):
-        _step(res, f"nmap {lbl}", True, txt, note="lo que ya sacó nmap para X11")
+    # (sin consolidación _nse_for aquí: "x11-access" no está en SCRIPTS_DEFAULT/SCRIPTS_AGGRESSIVE
+    # — la Fase 2 nunca lo lanza, así que ese bucle nunca encontraba nada que mostrar. El propio
+    # fp_x11 YA ejecuta ese mismo script arriba, así que tampoco haría falta añadirlo a la lista.)
     return res
 
 
@@ -13415,18 +13429,33 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
                 out.append(fp_oracle(ip, ports, services, host, deep))
             elif proto == "ipmi":
                 r = fp_generic("ipmi", "IPMI", ip, ports, services, host, ("ipmi",), [
-                    f"sudo nmap -sU --script ipmi-version -p623 {ip}",
                     "msf > use auxiliary/scanner/ipmi/ipmi_dumphashes   # volcar hashes (RAKP)",
                 ])
-                _ipmi_text = ""
-                for _lbl, txt in _nse_for(services, host, ("ipmi",)):
-                    _ipmi_text += "\n" + (txt or "")
-                    if "cipher" in txt.lower() and "zero" in txt.lower():
-                        _c0_f = "IPMI: cipher 0 (login sin contraseña)"
-                        r["findings"].append(("alta", _c0_f))
-                        _attach_cmd(r, _c0_f, [
-                            f"ipmitool -I lanplus -C 0 -H {ip} -U Administrator -P '' user list"
-                            "   # cipher 0: autentica a CUALQUIER usuario sin contraseña → lista/crea un admin, o 'sol activate' para consola serie"])
+                # IPMI es UDP (623) y la Fase 2 NO lanza --script contra UDP (barrido genérico,
+                # rápido, para TODOS los puertos UDP a la vez — ver cabecera de este fichero y
+                # auditoría TEMA 8): el _nse_for(..., ("ipmi",)) de arriba (dentro de fp_generic)
+                # NUNCA tiene nada que consolidar, "ipmi-version"/"ipmi-cipher-zero" no están en
+                # SCRIPTS_DEFAULT/SCRIPTS_AGGRESSIVE. Además el check de cipher 0 buscaba
+                # 'cipher'+'zero' en la salida de ipmi-version — que, mirando su fuente real
+                # (ipmi-version.nse), NUNCA menciona ninguna de las dos: el cipher 0 lo detecta un
+                # script NSE DISTINTO, ipmi-cipher-zero (confirmado en su fuente: solo imprime algo
+                # si es vulnerable, con 'State: VULNERABLE'; si no, el bloque entero se omite —
+                # nmap/nselib/vulns.lua, format_vuln_base). Se lanzan los dos juntos, acotados y de
+                # solo lectura (igual que fp_tftp con tftp-enum, que tiene el mismo problema de UDP
+                # sin --script).
+                _ipmi_port = ports[0]["port"] if ports else 623
+                _ipmi_cmd = ["nmap", "-sU", "-Pn", "-n", "-p", str(_ipmi_port),
+                             "--script", "ipmi-version,ipmi-cipher-zero", ip]
+                _irc, _ipmi_text = run_capture(_ipmi_cmd, timeout=60, quiet=True)
+                _ipmi_text = _ipmi_text or ""
+                _step(r, shlex.join(_ipmi_cmd), bool(_ipmi_text.strip()), _ipmi_text,
+                      note="ipmi-version (fabricante/versión) + ipmi-cipher-zero (login sin contraseña) — IPMI es UDP, fuera del barrido de scripts TCP de la Fase 2")
+                if _ipmi_cipher_zero_vulnerable(_ipmi_text):
+                    _c0_f = "IPMI: cipher 0 (login sin contraseña)"
+                    r["findings"].append(("alta", _c0_f))
+                    _attach_cmd(r, _c0_f, [
+                        f"ipmitool -I lanplus -C 0 -H {ip} -U Administrator -P '' user list"
+                        "   # cipher 0: autentica a CUALQUIER usuario sin contraseña → lista/crea un admin, o 'sol activate' para consola serie"])
                 # A#26 IPMI vendor-aware default creds — intenta identificar el fabricante del
                 # BMC desde el ipmi-version NSE + banners/productos de los servicios (webs admin).
                 _vendor_src = _ipmi_vendor_src(_ipmi_text, services)

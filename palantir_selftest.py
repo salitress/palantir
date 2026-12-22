@@ -7908,6 +7908,29 @@ def _selftest_impl():
     assert _ipmi_vendor_from_text(_vsrc) == "supermicro"                 # y el vendor se identifica
     assert _ipmi_vendor_src("", []) == ""                                # sin servicios: vacío, no None
 
+    # TEMA 8 (código muerto por NSE que nunca se lanza): "cipher 0" miraba 'cipher'+'zero' en la
+    # salida de ipmi-version, que (confirmado contra la fuente real del NSE instalado,
+    # /usr/share/nmap/scripts/ipmi-version.nse) NUNCA menciona ninguna de las dos — el cipher 0 lo
+    # detecta un script DISTINTO, ipmi-cipher-zero. Además IPMI es UDP y la Fase 2 no lanza
+    # --script contra UDP, así que ninguno de los dos llegaba nunca a _nse_for. _ipmi_cipher_zero_
+    # vulnerable() mira el formato real de ipmi-cipher-zero.nse (nmap/nselib/vulns.lua,
+    # format_vuln_base: el bloque entero se omite si NO es vulnerable).
+    _ipmicz_vuln = (
+        "| ipmi-cipher-zero:\n"
+        "|   VULNERABLE:\n"
+        "|   IPMI 2.0 RAKP Cipher Zero Authentication Bypass\n"
+        "|     State: VULNERABLE\n"
+        "|     Risk factor: High\n")
+    assert _ipmi_cipher_zero_vulnerable(_ipmicz_vuln)
+    # no vulnerable: el bloque se omite por completo (sin 'cipher zero' ni 'vulnerable' en el texto)
+    _ipmiv_only = "| ipmi-version:\n|   Version: IPMI-2.0\n|   UserAuth: password, md5, md2\n|_  Level: 1.2,2.0\n"
+    assert not _ipmi_cipher_zero_vulnerable(_ipmiv_only)
+    assert not _ipmi_cipher_zero_vulnerable("")
+    assert not _ipmi_cipher_zero_vulnerable(None)
+    # "nfs-ls" (A#24: _parse_nfs_ls / _nfs_sensitive_files_from_ls) debe estar en la lista de
+    # scripts que la Fase 2 SÍ lanza — si no, el parser nunca recibe datos reales (código muerto).
+    assert "nfs-ls" in SCRIPTS_DEFAULT
+
     # BUG-fix (nit, regresión): _md_esc neutraliza datos de scan NO confiables en report.md
     # (banner/hostname/HTTP). Antes solo escapaba pipe+salto → un banner '<img onerror=...>' se
     # colaba como HTML inline que GitHub/pandoc renderizan.
