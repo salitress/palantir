@@ -22227,6 +22227,7 @@ h3{color:var(--amber2);font-size:13.5px;font-weight:700;margin:18px 0 8px;letter
 .subhead{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.7px;
 margin:20px 0 10px;padding-top:15px;border-top:1px dashed var(--border2)}
 .subhead:first-child{margin-top:4px;padding-top:0;border-top:none}
+details.group>.body{padding:12px 12px 2px}
 details.attempts{background:var(--panel2);margin:10px 0;border-radius:9px;box-shadow:none}
 details.attempts summary{padding:9px 14px;font-weight:500;font-size:12.5px;color:var(--muted)}
 details.attempts summary::before{color:var(--muted)}
@@ -22863,6 +22864,7 @@ def _step_key(st):
 
 def _html_footprint_sections(footprints):
     fp_html, fp_toc, used_ids = [], [], set()
+    empty = []   # (título, html) de los protocolos sin hallazgos: van juntos al final
     _seen_next = set()   # #37: colapsa next-steps casi-duplicados en TODO el cuerpo (1ª aparición gana)
     for g in _group_footprints_by_protocol(footprints):
         pstr = ",".join(map(str, g["ports"]))
@@ -22915,11 +22917,24 @@ def _html_footprint_sections(footprints):
             sec_id += "-bis"
         used_ids.add(sec_id)
         fp_toc.append((sec_id, g["title"], nf, min(sevs, key=lambda v: SEV_ORDER.get(v, 9)) if sevs else ""))
-        fp_html.append(
+        section = (
             f'<details class="proto" id="{sec_id}"{" open" if nf else ""}>'
             f'<summary>{_h(g["title"])} <span class="tag">{pstr}</span>'
             f'<span class="pill">{pill}</span></summary>'
             f'<div class="body">{"".join(sub_blocks)}</div></details>')
+        if nf:
+            fp_html.append(section)
+        else:
+            empty.append((g["title"], section))
+    if len(empty) > 1:
+        # Siete tarjetas «sin hallazgos» seguidas eran puro relleno: una sola, con todas dentro.
+        fp_html.append(
+            f'<details class="proto group" id="sec-empty"><summary>Sin hallazgos '
+            f'<span class="tag">{_h(", ".join(t for t, _s in empty))}</span>'
+            f'<span class="pill">{len(empty)}</span></summary>'
+            f'<div class="body">{"".join(sec for _t, sec in empty)}</div></details>')
+    else:
+        fp_html += [sec for _t, sec in empty]
     return "".join(fp_html), fp_toc
 
 

@@ -8651,6 +8651,15 @@ def _selftest_impl():
     for _href in re.findall(r'href="#([^"]+)"', _sb_side):
         assert f'id="{_href}"' in _sb_h, _href                                # ningún enlace roto
 
+    # Protocolos sin hallazgos: un solo bloque «Sin hallazgos (N)», cerrado, con las secciones dentro.
+    _em_fps = [{"proto": p, "title": p.upper(), "ports": [n], "steps": [], "next": [], "missing": [],
+                "findings": [("info", "algo")] if p == "ssh" else []}
+               for p, n in (("ftp", 21), ("ssh", 22), ("ntp", 123))]
+    _em_h = build_html("10.0.0.6", [], {}, _em_fps, [], [], {}, [], None, "2026-01-01 00:00")
+    _em_i = _em_h.index('id="sec-empty"')
+    assert _em_h.index('id="sec-fp-ssh"') < _em_i < _em_h.index('id="sec-fp-ftp"') < _em_h.index('id="sec-fp-ntp"')
+    assert '<span class="tag">FTP, NTP</span><span class="pill">2</span>' in _em_h
+
     # _html_steps: los fallidos se pliegan SIEMPRE (haya o no éxitos); los que funcionaron quedan fuera
     _st_mix = _html_steps(
         [{"cmd": "cmd-ko", "ok": False, "output": "", "note": ""}, {"cmd": "cmd-ok", "ok": True, "output": "", "note": ""}],
