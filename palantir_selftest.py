@@ -8675,6 +8675,17 @@ def _selftest_impl():
     assert f"**Exposición:** {_ex_l} · postura {_ex_sc}/100 (100 = menos expuesto)" in \
         build_markdown("10.0.0.6", [], {}, _ex_fp, [], [], {}, [], None, "x")
 
+    # Hallazgo largo: titular + «más detalle», cortando por una pausa natural y sin perder una letra.
+    _lf = ("AD: 2 cuentas de alto valor (protegidas por AdminSDHolder — miembros) <x>: a, b — son los "
+           "objetivos prioritarios: " + "kerberoast primero; " * 9)
+    _lh, _lr = _split_long_text(_lf)
+    assert _lh.endswith("<x>: a, b") and _lr.startswith(" — son") and _lh + _lr == _lf, (_lh, _lr)
+    assert _split_long_text("corto — y claro") == ("corto — y claro", "")
+    assert _split_long_text("x" * 400) == ("x" * 400, "")          # sin pausa: entero
+    _lc = _html_finding_card("alta", _lf)
+    assert '<details class="more"><summary></summary><div> — son' in _lc and "&lt;x&gt;" in _lc and "<x>" not in _lc
+    assert '<span class="ftext">' in _html_finding_card("alta", "corto")
+
     # JS del informe: el filtro lee textContent (innerText ignora los <details> cerrados), al imprimir
     # se despliega todo y el estado sobrevive a la recarga (sessionStorage, siempre en try).
     assert "innerText" not in HTML_JS.replace("textContent y no innerText: innerText", "") and "textContent" in HTML_JS

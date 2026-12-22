@@ -22237,6 +22237,14 @@ h3{color:var(--amber2);font-size:13.5px;font-weight:700;margin:18px 0 8px;letter
 margin:20px 0 10px;padding-top:15px;border-top:1px dashed var(--border2)}
 .subhead:first-child{margin-top:4px;padding-top:0;border-top:none}
 details.group>.body{padding:12px 12px 2px}
+/* resto de un hallazgo largo: el texto del botón es CSS para que textContent siga siendo el hallazgo */
+details.more,details.more[open]{background:none;border:none;box-shadow:none;border-radius:0;margin-top:2px}
+details.more>summary{display:inline-flex;gap:6px;padding:0;font-weight:500;font-size:12px;color:var(--faint)}
+details.more>summary:hover{background:none;color:var(--fg)}
+details.more>summary::before{color:var(--faint)}
+details.more>summary::after{content:"más detalle"}
+details.more[open]>summary::after{content:"menos"}
+details.more>div{color:var(--muted);margin-top:3px}
 details.attempts{background:var(--panel2);margin:10px 0;border-radius:9px;box-shadow:none}
 details.attempts summary{padding:9px 14px;font-weight:500;font-size:12.5px;color:var(--muted)}
 details.attempts summary::before{color:var(--muted)}
@@ -22356,6 +22364,8 @@ document.querySelectorAll('.f[data-sev]').forEach(f=>{const card=!f.closest('det
 const show=(!on||active.has(f.dataset.sev))&&(!card||has(f));
 f.style.display=show?'':'none';
 if(show&&(on||(v&&card)))openUp(f.parentElement);});
+if(v)document.querySelectorAll('details.more').forEach(m=>{
+if(m.textContent.toLowerCase().includes(v))m.open=true;});
 links.forEach(a=>{const t=target(a);a.style.display=(t&&t.style.display==='none')?'none':'';});}
 if(q)q.addEventListener('input',palFilter);
 chips.forEach(c=>c.addEventListener('click',()=>{const s=c.dataset.sev;
@@ -22605,14 +22615,39 @@ def _md_step(step, marker="- "):
     return f"{marker}{tags}{code}" + (f" — {note}" if note else "")
 
 
-def _html_finding_card(sev, txt, extra=""):
-    """Una fila de hallazgo. `extra` es HTML YA escapado (comandos, tip) para el bloque de arriba."""
+_LONG_FINDING = 220                                   # a partir de aquí un hallazgo es un párrafo
+_FINDING_BREAKS = (re.compile(r" — |; |\. (?=[A-ZÁÉÍÓÚÑ¿¡'\"«])"), re.compile(r": | (?=\()"))
+
+
+def _split_long_text(text, limit=_LONG_FINDING):
+    """(titular, resto) de un hallazgo largo, cortando por una pausa natural fuera de paréntesis y
+    comillas; titular + resto == texto. resto='' si es corto o no hay por dónde cortarlo.
+    Puro → testeable sin red."""
+    if len(text) <= limit:
+        return text, ""
+    for weak, rx in enumerate(_FINDING_BREAKS):
+        cuts = [m.start() for m in rx.finditer(text)
+                if 40 <= m.start() <= limit
+                and text.count("(", 0, m.start()) <= text.count(")", 0, m.start())
+                and text.count("«", 0, m.start()) <= text.count("»", 0, m.start())
+                and text.count("'", 0, m.start()) % 2 == 0]
+        if cuts:
+            cut = cuts[-1] if weak else cuts[0]     # la 1ª frase; con una pausa débil, lo más que quepa
+            return text[:cut], text[cut:]
+    return text, ""
+
+
+def _html_finding_card(sev, txt, extra="", label=""):
+    """Una fila de hallazgo. `label` y `extra` son HTML YA escapado (etiqueta dirigido/genérico;
+    comandos y tip) para el bloque de arriba. Un texto largo se parte en titular + «más detalle»."""
     conf = _confidence_for(sev, txt)   # confianza ORTOGONAL a la severidad (ver _confidence_for)
-    tag = "div" if extra else "span"
+    head, rest = _split_long_text(str(txt))
+    more = f'<details class="more"><summary></summary><div>{_h(rest)}</div></details>' if rest else ""
+    tag = "div" if extra or rest else "span"
     return (f'<div class="f sev-{sev}" data-sev="{sev}"><div class="tags">'
             f'<span class="badge {sev}">{sev.upper()}</span>'
             f'<span class="conf c-{conf}" title="confianza: {_CONF_DISP[conf]}">{_CONF_DISP[conf]}</span>'
-            f'</div><{tag} class="ftext">{_h(txt)}{extra}</{tag}></div>')
+            f'</div><{tag} class="ftext">{_h(head)}{label}{more}{extra}</{tag}></div>')
 
 
 def _html_findings_block(findings, group=False):
@@ -22831,7 +22866,7 @@ def _html_actionable_block(all_findings, wins):
             lbl = (' <span class="dirigido">·dirigido</span>' if card["targeted"]
                    else ' <span class="generico">·genérico</span>')
         tip = f'<div class="tip">💡 {_h(card["tip"])}</div>' if card["tip"] else ""
-        rows.append(_html_finding_card(card["sev"], txt, lbl + cmds + tip))
+        rows.append(_html_finding_card(card["sev"], txt, cmds + tip, label=lbl))
     more = ""
     if len(rows) > _QW_VISIBLE:
         more = (f'<details class="attempts" id="sec-qw-more"><summary>… y {len(rows) - _QW_VISIBLE} más</summary>'
