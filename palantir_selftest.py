@@ -12748,4 +12748,32 @@ def _selftest_impl():
             assert ("desde una credencial de dominio" in _adpath(_d)) is _want, (_argv7, _adpath(_d))
             assert not _want or "relay reflexivo" in _adpath(_d), _adpath(_d)
 
+    # E10: findings.json se escribe atómicamente; uno corrupto se avisa (no en silencio)
+    with tempfile.TemporaryDirectory() as _td:
+        _fa = Path(_td) / "findings.json"
+        _fa.write_text('{"viejo": 1}')
+        os.chmod(_fa, 0o640)
+        _real_replace = os.replace
+
+        def _kill_midway(*a, **k):
+            raise KeyboardInterrupt            # Ctrl-C justo antes de publicar el fichero nuevo
+        os.replace = _kill_midway
+        try:
+            try:
+                write_reports(Path(_td), "10.0.0.1", [], {}, [], [], [], {}, [], None, quiet=True)
+            except KeyboardInterrupt:
+                pass
+        finally:
+            os.replace = _real_replace
+        assert _fa.read_text() == '{"viejo": 1}', _fa.read_text()[:80]
+        assert not [x for x in Path(_td).iterdir() if x.name.endswith(".tmp")]
+        _atomic_write_text(_fa, '{"nuevo": 2}')
+        assert json.loads(_fa.read_text()) == {"nuevo": 2} and (_fa.stat().st_mode & 0o777) == 0o640
+        for _bad in ('{"a": ', '[1, 2]'):
+            _fa.write_text(_bad)
+            _out10 = _ion.StringIO()
+            with _ctxn.redirect_stdout(_out10), _ctxn.redirect_stderr(_out10):
+                assert _load_prev_findings(Path(_td)) is None
+            assert "corrupto" in _out10.getvalue(), _out10.getvalue()
+
     print("selftest OK")

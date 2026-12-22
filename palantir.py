@@ -23905,8 +23905,8 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
             "domains": domains_out, "web": {str(k): v for k, v in web_hits.items()}, "vhosts": vhosts,
             "phases_done": phases_done or [],
         }
-        (base / "findings.json").write_text(json.dumps(data, indent=2, ensure_ascii=False),
-                                            encoding="utf-8")
+        # atómico: es la fuente de --resume y se reescribe cada pocos segundos durante ffuf
+        _atomic_write_text(base / "findings.json", json.dumps(data, indent=2, ensure_ascii=False))
         if not quiet:
             good(f"JSON: {base / 'findings.json'}")
         # ATT&CK Navigator layer (v4.5): la etiqueta MITRE se construyó justo para "permitir una
@@ -23932,8 +23932,8 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
                     "gradient": {"colors": ["#ffe766", "#ff6666"], "minValue": 0, "maxValue": _nav_max},
                     "sorting": 0, "legendItems": [],
                 }
-                (base / "attack_navigator.json").write_text(
-                    json.dumps(_nav_layer, indent=2, ensure_ascii=False), encoding="utf-8")
+                _atomic_write_text(base / "attack_navigator.json",
+                                   json.dumps(_nav_layer, indent=2, ensure_ascii=False))
                 if not quiet:
                     good(f"JSON: {base / 'attack_navigator.json'} (capa ATT&CK Navigator, {len(_mt)} técnicas)")
         except Exception as _nav_e:
@@ -23979,6 +23979,30 @@ def _early_prev_state(prev, reuse_ok):
     return prev if (prev and reuse_ok) else None
 
 
+def _atomic_write_text(path, text):
+    """Escritura atómica: temporal en el MISMO directorio + os.replace, para que un Ctrl-C/kill a mitad
+    nunca deje `path` truncado. Si el destino ya existía conserva sus permisos y dueño."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o666)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        try:
+            old = os.lstat(path)
+            if (old.st_mode & 0o170000) == 0o100000:     # fichero regular
+                os.chmod(tmp, old.st_mode & 0o7777)
+                os.chown(tmp, old.st_uid, old.st_gid)
+        except OSError:
+            pass                                          # destino nuevo, o sin permiso para chown
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)                                # solo queda si algo falló a medias
+        except OSError:
+            pass
+
+
 def _load_prev_findings(base):
     """El findings.json que dejó el run anterior de este objetivo (para --resume: reutilizar
     fases ya hechas en vez de repetirlas, ver run_one()). None si no hay, está corrupto o no
@@ -23987,9 +24011,13 @@ def _load_prev_findings(base):
     if not fj.is_file():
         return None
     try:
-        return json.loads(fj.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(fj.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("no es un objeto JSON")
+    except (OSError, ValueError) as e:
+        warn(f"{fj} está corrupto o no se puede leer ({e}): no puedo reutilizar el run anterior.")
         return None
+    return data
 
 
 def _confirm_fresh_scan_overwrite(base, args):
