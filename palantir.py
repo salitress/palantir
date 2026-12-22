@@ -23972,6 +23972,18 @@ def _reuse_prev_phase(prev_phases, phase, off_by_flag, need_fresh=False):
     return off_by_flag or not need_fresh
 
 
+def _whatweb_from_footprints(footprints):
+    """{puerto: salida de whatweb} de los footprints web recargados con --resume: sin ella el fuzzing
+    adivinaba las extensiones a ciegas."""
+    out = {}
+    for f in footprints:
+        if f.get("proto") == "web" and f.get("ports"):
+            for st in f.get("steps", []):
+                if str(st.get("cmd", "")).startswith("whatweb "):
+                    out[f["ports"][0]] = st.get("output", "")
+    return out
+
+
 def _early_prev_state(prev, reuse_ok):
     """Lo que el informe TEMPRANO de run_one puede arrastrar del run anterior: `prev` solo si es
     reutilizable (mismos puertos, sin re-escaneo); si no, None → footprints/phases_done vacíos,
@@ -25855,7 +25867,7 @@ def run_one(ip, name, args, folder=None):
              f"que el puerto esté cerrado de verdad. Compruébalo a mano "
              f"(nmap -sV -p {','.join(map(str, missing))} {ip}) o repite el run — --resume NO sirve "
              f"aquí, reutilizaría este mismo resultado sin volver a preguntarle al objetivo.")
-    want_udp = args.udp or (args.default_creds and is_root())   # creds necesita SNMP(161)/IPMI(623)
+    want_udp = args.udp   # --no-udp manda también con --default-creds
     udp_problem = None
     if want_udp and is_root():
         for u in udp_scan(ip, nmapdir, stealth=args.stealth, source_port=args.source_port, tunnel=args.tunnel):
@@ -25880,14 +25892,16 @@ def run_one(ip, name, args, folder=None):
              "añado al footprint/credenciales aunque el escaneo TCP no lo viera abierto (común por un túnel).")
 
     _reuse_scan = _resume_reuse_ok(args.resume, prev, _TLS.nmap_fresh_scan, services)
-    if not args.no_banner:
-        # En --resume con los mismos puertos (y sin re-escaneo de nmap), los banners ya están
-        # en el findings.json anterior: reutilízalos en vez de re-sondear sockets en vivo (la
-        # única fase que seguía haciendo red de verdad en un --resume — ver reuse_banners_from_prev).
-        if _reuse_scan:
-            reuse_banners_from_prev(services, prev)
-        else:
-            grab_all_banners(services, source_port=args.source_port)
+    # En --resume con los mismos puertos (y sin re-escaneo de nmap), los banners que se llegaron a
+    # recoger ya están en el findings.json anterior: se reutilizan (también con --no-banner, para no
+    # perderlos) en vez de re-sondear sockets. Si aquel run iba con --no-banner, se recogen ahora.
+    banners_done = bool(_reuse_scan and ("banner" in prev.get("phases_done", [])
+                                         or any(x.get("banner") for x in prev.get("ports", []))))
+    if banners_done:
+        reuse_banners_from_prev(services, prev)
+    elif not args.no_banner:
+        grab_all_banners(services, source_port=args.source_port)
+        banners_done = True
 
     # En --resume con el footprint reutilizado tal cual, la tabla de puertos completa (con todos
     # los scripts NSE) es un volcado idéntico al del run anterior y estorba en pantalla — los
@@ -25990,6 +26004,7 @@ def run_one(ip, name, args, folder=None):
     _fp_off = args.no_footprint or args.default_creds
     if _reuse_prev_phase(prev_phases, "footprint", _fp_off, will_need_fresh_whatweb):
         footprints = _prev_footprint_phase()
+        whatweb_cache = _whatweb_from_footprints(footprints)
         footprint_ok = "footprint" in prev_phases
         footprint_partial = not footprint_ok
     elif not _fp_off:
@@ -26199,7 +26214,7 @@ def run_one(ip, name, args, folder=None):
     # fases ya están hechas — "hecho" significa que el flag no las desactivó Y que de verdad
     # se completó (de cero o reutilizada de un run anterior), no que simplemente se intentó:
     # una fase que _phase_fail atrapó NO entra aquí, para que --resume la reintente.
-    phases_done = []
+    phases_done = ["banner"] if banners_done else []
     if footprint_ok:
         phases_done.append("footprint")
     elif footprint_partial:

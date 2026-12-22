@@ -12822,4 +12822,35 @@ def _selftest_impl():
         assert "fase footprint smb" in _el and "RuntimeError: peta" in _el, _el
         assert "RuntimeError" in json.loads((_b / "findings.json").read_text())["last_run_failed"]["reason"]
 
+    # L12: --resume tras --no-banner SÍ recoge banners; si ya se recogieron, no re-sondea
+    _calls12 = []
+    _grab = {"grab_all_banners": lambda svcs, **k: _calls12.append(1)}
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, argv=["--no-banner"], over=_grab)
+        assert not _calls12 and "banner" not in _d["phases_done"]
+        _r, _b, _d = _run_fake(_td, argv=["--resume"], over=_grab)
+        assert len(_calls12) == 1 and "banner" in _d["phases_done"], (_calls12, _d["phases_done"])
+        _r, _b, _d = _run_fake(_td, argv=["--resume", "--no-banner"], over=_grab)
+        assert len(_calls12) == 1 and "banner" in _d["phases_done"], (_calls12, _d["phases_done"])
+
+    # L13: con el footprint reutilizado, ffuf sigue deduciendo extensiones con el whatweb
+    def _web_ww(*a, **k):
+        fpr = _fp("web", "Web", [80])
+        _step(fpr, "whatweb -a 3 http://10.9.9.9:80/", True, "200 OK X-Powered-By[PHP/7.4]")
+        return [fpr], {80: "200 OK X-Powered-By[PHP/7.4]"}
+    _exts13 = []
+    _ov13 = {"footprint_services": _web_ww,
+             "fuzz_dirs": lambda ip_, p_, wls, e, *a, **k: _exts13.append(e) or []}
+    with tempfile.TemporaryDirectory() as _td:
+        _run_fake(_td, over=_ov13)
+        _run_fake(_td, argv=["--resume"], over=_ov13)
+        assert len(_exts13) == 2 and _exts13[0] == _exts13[1] and ".php" in _exts13[1], _exts13
+
+    # L14: --no-udp manda también con --default-creds siendo root
+    _calls14 = []
+    with tempfile.TemporaryDirectory() as _td:
+        _run_fake(_td, argv=["--default-creds", "--no-udp"],
+                  over={"udp_scan": lambda *a, **k: _calls14.append(1) or [], "is_root": lambda: True})
+        assert not _calls14, "UDP lanzado pese a --no-udp"
+
     print("selftest OK")
