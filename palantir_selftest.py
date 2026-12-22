@@ -1758,6 +1758,35 @@ def _selftest_impl():
     assert _cc_hit is None, _cc_hit
     assert any("guest-mapping" in t for _s, t in _cc_gm["findings"]), _cc_gm["findings"]
     assert not any("credencial por defecto válida" in t for _s, t in _cc_gm["findings"]), _cc_gm["findings"]
+    # TEMA 6/Priority 1 (retroalimentación): _cc_nxc(pool=…) suelda al pool de reutilización
+    # cualquier credencial por defecto REAL que entre (nunca una sesión anónima/null/guest-mapping).
+    globals()["run_capture"] = lambda *a, **kw: (0, "SMB 10.0.0.1 445 WIN [+] WIN\\administrator:Password123")
+    try:
+        _cc_pool = []
+        _cc_gm2 = _fp("smb", "SMB", [445])
+        _cc_hit2 = _cc_nxc(_cc_gm2, "FAKE_NXC", "smb", "10.0.0.1",
+                           [("administrator", "Password123", "administrator:Password123")], pool=_cc_pool)
+    finally:
+        globals()["run_capture"] = _real_rc_gm
+    assert _cc_hit2 == ("administrator", "Password123", "administrator:Password123"), _cc_hit2
+    assert _cc_pool == [{"user": "administrator", "secret": "Password123", "is_hash": False}], _cc_pool
+    # anónima (null/guest, contraseña vacía): NO se suelda al pool — no sirve para reutilizar.
+    globals()["run_capture"] = lambda *a, **kw: (0, "SMB 10.0.0.1 445 WIN [+] WIN\\: (Guest)")
+    try:
+        _cc_pool_anon = []
+        _cc_nxc(_fp("smb", "SMB", [445]), "FAKE_NXC", "smb", "10.0.0.1", [("", "", "null session")], pool=_cc_pool_anon)
+    finally:
+        globals()["run_capture"] = _real_rc_gm
+    assert _cc_pool_anon == [], _cc_pool_anon
+    # Pwn3d! (admin) también se suelda al pool.
+    globals()["run_capture"] = lambda *a, **kw: (0, "SMB 10.0.0.1 445 WIN [+] WIN\\Administrator:P@ssw0rd (Pwn3d!)")
+    try:
+        _cc_pool_pwn = []
+        _cc_nxc(_fp("smb", "SMB", [445]), "FAKE_NXC", "smb", "10.0.0.1",
+                [("Administrator", "P@ssw0rd", "Administrator:P@ssw0rd")], pool=_cc_pool_pwn)
+    finally:
+        globals()["run_capture"] = _real_rc_gm
+    assert _cc_pool_pwn == [{"user": "Administrator", "secret": "P@ssw0rd", "is_hash": False}], _cc_pool_pwn
     # #17: nxc_auth — 'Administrator' mapeado a guest no se reporta como 'sesión válida vía
     # Administrator' (null/guest fallan en este fixture para forzar llegar a Administrator).
     def _fake_na_gm(cmd, timeout=None, **kw):
@@ -3073,15 +3102,18 @@ def _selftest_impl():
     globals()["SPRAY_PASSWORDS"] = ["Welcome1"]
     try:
         _dc_services = [{"port": 88, "name": "kerberos-sec"}, {"port": 445, "name": "microsoft-ds"}, {"port": 389, "name": "ldap"}]
-        _sp = _spray_phase("10.0.0.1", "inlanefreight.local", _spray_dir, _dc_services)
-        _sp_nodc = _spray_phase("10.0.0.1", "inlanefreight.local", _spray_dir, [{"port": 80, "name": "http"}])
+        _sp, _sp_hits = _spray_phase("10.0.0.1", "inlanefreight.local", _spray_dir, _dc_services)
+        _sp_nodc, _sp_nodc_hits = _spray_phase("10.0.0.1", "inlanefreight.local", _spray_dir, [{"port": 80, "name": "http"}])
     finally:
         globals()["_kerbrute_bin"], globals()["run_capture"] = _real_kbbin_s, _real_rc_s
         globals()["SPRAY_PASSWORDS"] = _real_spray_pw
     assert _sp is not None
     assert any(s == "critica" and "VÁLIDA" in t and "jon" in t for s, t in _sp["findings"])
     assert "Welcome1" in _sp["steps"][0]["output"] and "Welcome1" in _sp["steps"][0]["cmd"]   # en claro por defecto
-    assert _sp_nodc is None   # spraying por Kerberos solo contra un DC
+    assert _sp_nodc is None and _sp_nodc_hits == []   # spraying por Kerberos solo contra un DC
+    # TEMA 6 (retroalimentación): _spray_phase devuelve también [(usuario, contraseña), …] con
+    # TODO lo que validó de verdad — run_one las suelda al pool de reutilización de la Fase 5d.
+    assert _sp_hits == [("jon", "Welcome1")], _sp_hits
     # #35: un ABORT por BLOQUEO ('USER LOCKED OUT') se reporta alta/BLOQUEO; un ABORT por red/realm
     # ('Can't talk to KDC. Aborting...') NO es bloqueo → media, sin decir 'cuentas bloqueadas'.
     def _fake_spray_lock(cmd, timeout=None, **kw):
@@ -3093,14 +3125,15 @@ def _selftest_impl():
     globals()["_kerbrute_bin"], globals()["SPRAY_PASSWORDS"] = (lambda: "FAKE_KB"), ["Welcome1"]
     try:
         globals()["run_capture"] = _fake_spray_lock
-        _sp_lock = _spray_phase("10.0.0.1", "corp.local", _spray_dir, _dc_services)
+        _sp_lock, _sp_lock_hits = _spray_phase("10.0.0.1", "corp.local", _spray_dir, _dc_services)
         globals()["run_capture"] = _fake_spray_neterr
-        _sp_net = _spray_phase("10.0.0.1", "corp.local", _spray_dir, _dc_services)
+        _sp_net, _sp_net_hits = _spray_phase("10.0.0.1", "corp.local", _spray_dir, _dc_services)
     finally:
         globals()["_kerbrute_bin"], globals()["run_capture"] = _real_kbbin_s, _real_rc_s
         globals()["SPRAY_PASSWORDS"] = _real_spray_pw
     assert any(s == "alta" and "BLOQUEO" in t for s, t in _sp_lock["findings"]), _sp_lock["findings"]
     assert any(s == "media" and "red/KDC" in t for s, t in _sp_net["findings"]), _sp_net["findings"]
+    assert _sp_lock_hits == [] and _sp_net_hits == []   # un abort no es un acierto
     assert not any("BLOQUEO" in t for _s, t in _sp_net["findings"]), _sp_net["findings"]
     # Spray cortado a mitad (Ctrl-C o timeout): --resume NO lo repite y el informe lo dice; un fallo de
     # red que kerbrute reporta sí se puede reintentar.
@@ -3148,6 +3181,12 @@ def _selftest_impl():
                "SMB  10.0.0.1  445  DC  [*]  x64 (name:DC) (domain:x.htb) (signing:True) (NTLM:False)\n"
                "SMB  10.0.0.1  445  DC  [-] x.htb\\: STATUS_NOT_SUPPORTED\n")
     assert not _nxc_has_data(_nontlm) and not _nxc_ok(_nontlm)
+
+    # Reutilizar lo del spray no duplica protocolo ni pisa lo ya confirmado
+    _fpa = [{"phase": "creds_provided", "proto": "reuse-smb", "steps": [], "next": [], "missing": [], "ports": [],
+             "findings": [("alta", "credencial aportada válida — «a:1»")]}]
+    _add_creds_footprint(_fpa, dict(_fpa[0], findings=[("alta", "credencial aportada válida — «b:2»")]))
+    assert len(_fpa) == 1 and len(_fpa[0]["findings"]) == 2, _fpa
 
     # _parse_nxc_signing: banner de nxc smb, formato real confirmado contra un run (ver
     # fixtures de arriba, línea con '(signing:False) (SMBv1:None)'). True/False/None.
@@ -12056,14 +12095,48 @@ def _selftest_impl():
 
     globals()["have"] = lambda t: t in ("tnscmd10g", "odat")
     globals()["run_capture"] = _t48_oracle_rc
+    _t48_ora_pool = []   # TEMA 6/Priority 1: credencial por defecto confirmada → pool de reutilización
     try:
-        _t48_ora_res = cc_oracle("10.0.0.7", [{"port": 1521}], False)
+        _t48_ora_res = cc_oracle("10.0.0.7", [{"port": 1521}], False, pool=_t48_ora_pool)
     finally:
         globals()["have"], globals()["run_capture"] = _t48_have0, _t48_rc0
     assert any(sev == "alta" and "SID(s) descubiertos: XE" in t for sev, t in _t48_ora_res["findings"])
     assert any(sev == "critica" and "scott/tiger" in t and "SID XE" in t for sev, t in _t48_ora_res["findings"])
     assert any("odat utlfile" in n and "--putFile" in n for n in _t48_ora_res["next"])
     assert any("scott/tiger" in k for k in _t48_ora_res.get("_cmd_for", {}))
+    assert _t48_ora_pool == [{"user": "scott", "secret": "tiger", "is_hash": False}], _t48_ora_pool
+
+    # cc_smb(pool=…): el cableado del parámetro hasta _cc_nxc (TEMA 6/Priority 1) — no solo
+    # _cc_nxc en aislado, sino el cc_* real que creds_check() despacha.
+    _t48_real_nxcbin = nxc_bin
+
+    def _t48_smb_rc(cmd, timeout=None, **kw):
+        u, p = cmd[cmd.index("-u") + 1], cmd[cmd.index("-p") + 1]
+        if u == "administrator" and p == "Password123":
+            return 0, "SMB 10.0.0.1 445 WIN [+] WIN\\administrator:Password123"
+        return 1, f"SMB 10.0.0.1 445 WIN [-] WIN\\{u}:{p} STATUS_LOGON_FAILURE"
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    globals()["run_capture"] = _t48_smb_rc
+    try:
+        _t48_smb_pool = []
+        cc_smb("10.0.0.1", [{"port": 445}], False, pool=_t48_smb_pool)
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _t48_real_nxcbin, _t48_rc0
+    assert _t48_smb_pool == [{"user": "administrator", "secret": "Password123", "is_hash": False}], _t48_smb_pool
+    # provided_creds_check(extra_pool=…): retroalimentación de OTRA fase (5c/spray/LAPS) SIN que
+    # el operador haya pasado -u/-p (creds=[], bulk=None) — la credencial del extra_pool entra
+    # igual al pool de reutilización y se reprueba por los servicios detectados.
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, "SMB 10.0.0.1 445 WIN [+] WIN\\jon:Welcome1")
+    try:
+        _ep_res = provided_creds_check("10.0.0.1", [{"port": 445, "name": "microsoft-ds"}], [],
+                                        extra_pool=[{"user": "jon", "secret": "Welcome1", "is_hash": False}])
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _t48_real_nxcbin, _t48_rc0
+    _ep_fp = next(r for r in _ep_res if r["proto"] == "reuse-smb")
+    assert any("credencial reutilizada VÁLIDA" in t and "jon" in t for _s, t in _ep_fp["findings"]), _ep_fp["findings"]
+    # sin creds/bulk/extra_pool: no hay nada que probar → [] inmediato, sin tocar nxc_bin/servicios.
+    assert provided_creds_check("10.0.0.1", [{"port": 445, "name": "microsoft-ds"}], []) == []
     # _parse_odat_creds: ambos formatos reales de odat (línea por cuenta y resumen final)
     assert _parse_odat_creds("[+] Valid credentials found: scott/tiger. Continue... \n") == [("scott", "tiger")]
     assert _parse_odat_creds("[+] Accounts found on 1.2.3.4:1521/sid:XE: \nscott/tiger\nsys/Pa.ss\n") == [("scott", "tiger"), ("sys", "Pa.ss")]
