@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Tests golden del corpus de salidas REALES (ROADMAP_10 · 3.1).
 
-Alimenta output crudo y real de herramientas (nxc/crackmapexec/certipy, extraído de
-writeups públicos de labs de HTB — ver fixtures/PROVENANCE.md) a los parsers REALES de
-palantir y comprueba el resultado estructurado. A diferencia de `--selftest` (fixtures
-sintéticos que yo mismo invento), esto valida que las regex casan con lo que las tools
-imprimen DE VERDAD.
+Alimenta output crudo de herramientas (nxc/crackmapexec/certipy/hydra/kerbrute) a los
+parsers REALES de palantir y comprueba el resultado estructurado. A diferencia de
+`--selftest` (fixtures sintéticos que yo mismo invento), esto valida que las regex casan
+con el FORMATO que las tools imprimen DE VERDAD. Dos niveles de fixture (ver
+fixtures/PROVENANCE.md para el origen de cada uno):
+  (A) captura de un writeup público de un lab de HTB — output real verbatim.
+  (B) FORMATO confirmado contra el código fuente de la tool, con valores SINTÉTICos, para
+      parsers de volcado de credenciales (nxc --sam/--lsa/-M lsassy/-M gpp_autologin/
+      -M daclread, hydra, kerbrute passwordspray) cuyo output crudo ningún writeup público
+      captura verbatim. Pinnean la regex contra el formato documentado; los valores son
+      inventados y están marcados como tales — nunca se presentan como captura real.
 
 Uso:  python3 tests/test_golden.py        # corre todo; sale 1 si algo falla
 Solo stdlib; importa palantir como módulo (no lanza nada de red)."""
@@ -78,6 +84,13 @@ ROBUST_INPUTS = [
 ROBUST_PARSERS = sorted(MUST_COVER | {
     "_parse_certipy_find", "_parse_nfs_ls", "_parse_ldap_trusts",
     "_parse_ldap_pre2k", "_parse_unconstrained_delegation",
+    # Parsers que ALIMENTAN hallazgos CRITICA de credenciales desde texto que controla el atacante
+    # (la tool): una sesión denegada / salida cortada / basura NUNCA debe FABRICAR una credencial.
+    # Es la clase exacta del bug del banner de lsassy. OJO: _parse_nxc_lsa NO va aquí — por diseño
+    # guarda las líneas desconocidas en res['raw'] (no vacío con basura), su guard de no-fabricación
+    # vive en el CASE golden (creds/mscache vacíos salvo lo real), no en la matriz de robustez.
+    "_parse_nxc_sam", "_parse_lsassy", "_parse_gpp_autologin", "_parse_hydra_hits",
+    "_parse_kerbrute_spray", "_parse_daclread_rights", "_parse_laps_hits",
 })
 
 
@@ -245,6 +258,62 @@ CASES = [
     # ── 4ª tanda (vectores de AD pendientes · v2.28.0) ──────────────────────────────
     ("nxc_ldap_gmsa_rebound.txt", "netexec ldap --gmsa → hash NT de gMSA (HTB Rebound)", [
         ("parse", lambda P, o: P._parse_gmsa_hits(o), [("delegator$", "e1630b0e18242439a50e9d8b5f5b7524")]),
+    ]),
+    # ── 5ª tanda (parsers de volcado de credenciales · FORMATO confirmado contra fuente,
+    #    valores sintéticos — ver PROVENANCE.md 'Formato confirmado, sin captura pública') ────────
+    ("nxc_sam_shared_hash.txt", "netexec smb --sam → SAM (blank+builtin, hash compartido)", [
+        # 5 cuentas; el flag 'blank' SOLO marca el hash NT de la contraseña vacía (MD4(''))
+        ("n_accounts", lambda P, o: len(P._parse_nxc_sam(o)), 5),
+        # Guest(501) y DefaultAccount(503): builtin deshabilitadas con hash vacío → el llamante
+        # las baja a info, NO critica (pero el parser las marca blank=True fielmente)
+        ("guest_blank", lambda P, o: next(a for a in P._parse_nxc_sam(o) if a["rid"] == "501")["blank"], True),
+        # svc_backup(1009): cuenta NO-builtin con contraseña vacía → el camino critica real
+        ("svc_blank_nonbuiltin", lambda P, o: any(a["user"] == "svc_backup" and a["blank"]
+                                                  and a["rid"] not in ("501", "503", "504")
+                                                  for a in P._parse_nxc_sam(o)), True),
+        # Administrator y mrb3n comparten el MISMO hash NT (no vacío) → alta de reuso detectable
+        ("shared_nt_hash", lambda P, o: len({a["user"] for a in P._parse_nxc_sam(o)
+                                             if a["nt_hash"] == "f6b7160bfc91823792e0ac3a162c9267"}) == 2, True),
+    ]),
+    ("nxc_lsa_multitype.txt", "netexec smb --lsa → 6 tipos de secreto discriminados (MS01)", [
+        # texto claro de usuario → EL premio (va al pool de reutilización)
+        ("creds_cleartext", lambda P, o: P._parse_nxc_lsa(o)["creds"],
+         [("INLANEFREIGHT.LOCAL/tpetty", "Inlanefreight01!")]),
+        # DCC2/MSCache: crackeable offline, NUNCA contraseña → fuera de creds
+        ("mscache_dcc2", lambda P, o: P._parse_nxc_lsa(o)["mscache"][0][1].startswith("$DCC2$"), True),
+        ("mscache_not_in_creds", lambda P, o: not any("svc_cache" in u for u, _ in P._parse_nxc_lsa(o)["creds"]), True),
+        # cuenta de máquina: clave aes256 + plain_password_hex → machine, no password
+        ("machine_two", lambda P, o: len(P._parse_nxc_lsa(o)["machine"]), 2),
+        ("dpapi_two", lambda P, o: len(P._parse_nxc_lsa(o)["dpapi"]), 2),
+        ("nlkm_one", lambda P, o: len(P._parse_nxc_lsa(o)["nlkm"]), 1),
+        # regresión: el banner de FALLO '[-] dom\\user:secret STATUS_LOGON_FAILURE' NO cuela como cred
+        ("banner_not_cred", lambda P, o: not any("baduser" in u for u, _ in P._parse_nxc_lsa(o)["creds"]), True),
+    ]),
+    ("nxc_lsassy_banner.txt", "netexec smb -M lsassy → sesiones activas (guard banner-contaminación)", [
+        # exactamente 2 creds: el banner '[+] ...(Pwn3d!)' y 'No credentials found' quedan fuera
+        ("n_creds", lambda P, o: len(P._parse_lsassy(o)[0]), 2),
+        ("cleartext_row", lambda P, o: P._parse_lsassy(o)[0][0], ("INLANEFREIGHT\\jdoe", "Summer2023!", False)),
+        ("hash_row_flag", lambda P, o: P._parse_lsassy(o)[0][1][2], True),   # es_hash solo en la fila LM:NT
+        ("no_pwn3d_banner", lambda P, o: not any("Administrator" in u for u, _s, _h in P._parse_lsassy(o)[0]), True),
+        ("tickets_none", lambda P, o: P._parse_lsassy(o)[1], None),
+    ]),
+    ("hydra_hits_misc_null.txt", "hydra → aciertos ssh + smb 'misc: (null)' (guard #regresión)", [
+        ("both_parsed", lambda P, o: len(P._parse_hydra_hits(o)), 2),
+        ("ssh_hit", lambda P, o: P._parse_hydra_hits(o)[0], {"user": "robin", "password": "s3cr3t", "pwn3d": False}),
+        ("smb_null_hit", lambda P, o: P._parse_hydra_hits(o)[1], {"user": "admin", "password": "Winter2024!", "pwn3d": False}),
+    ]),
+    ("kerbrute_spray_clockskew.txt", "kerbrute passwordspray → VALID LOGIN [WITH ERROR] + ANSI (#31)", [
+        # ambos usuarios validan: el plano y el 'WITH ERROR' (contraseña correcta, cuenta caducada/skew)
+        ("both_users", lambda P, o: P._parse_kerbrute_spray(o), ["jdoe", "bsmith"]),
+    ]),
+    ("nxc_gpp_autologin.txt", "netexec -M gpp_autologin → cpassword autologon (GPP)", [
+        ("usernames", lambda P, o: P._parse_gpp_autologin(o)["usernames"], ["Administrator"]),
+        ("passwords", lambda P, o: P._parse_gpp_autologin(o)["passwords"], ["Password123!"]),
+        ("domains", lambda P, o: P._parse_gpp_autologin(o)["domains"], ["domain.local"]),
+    ]),
+    ("nxc_daclread_genericall.txt", "netexec -M daclread → GenericAll (lectura benigna excluida)", [
+        # solo el derecho PELIGROSO (GenericAll); ReadProperties NO → sin falso critica
+        ("dangerous_only", lambda P, o: P._parse_daclread_rights(o), ["GenericAll"]),
     ]),
 ]
 

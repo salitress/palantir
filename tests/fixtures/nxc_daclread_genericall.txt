@@ -1,0 +1,6 @@
+LDAP  10.10.11.5  389  DC01  ACE[0] info
+LDAP  10.10.11.5  389  DC01      ACE Type     : ACCESS_ALLOWED_ACE
+LDAP  10.10.11.5  389  DC01      Access mask  : GenericAll (0x10000000)
+LDAP  10.10.11.5  389  DC01      Trustee (SID): jdoe (SID: S-1-5-21-123-456-789-1104)
+LDAP  10.10.11.5  389  DC01  ACE[1] info
+LDAP  10.10.11.5  389  DC01      Access mask  : ReadProperties

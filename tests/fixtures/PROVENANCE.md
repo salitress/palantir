@@ -31,6 +31,28 @@ tools imprimen de verdad, no solo con fixtures sintéticos.
 | `nmap_nfs_ls_canonical.txt` | nmap NSE `nfs-ls` (†) | — (muestra canónica de nmap) | https://raw.githubusercontent.com/nmap/nmap/master/scripts/nfs-ls.nse |
 | `nxc_ldap_gmsa_rebound.txt` | netexec ldap --gmsa | HTB Rebound | https://0xdf.gitlab.io/2024/03/30/htb-rebound.html |
 
+### Formato confirmado contra fuente, sin captura pública (valores SINTÉTICOS)
+
+Estos fixtures alimentan parsers de **volcado de credenciales** que producen hallazgos
+CRITICA. Ningún writeup público captura el output crudo de estos módulos verbatim (los
+autores suelen pegar solo la credencial ya extraída, no la salida completa de la tool), así
+que el **formato** está confirmado línea a línea contra el **código fuente** de la
+herramienta (NetExec `nxc/modules/*.py` y `nxc/protocols/ldap.py`, hydra, ropnop/kerbrute),
+pero los **valores son inventados** (hashes de relleno, `*.local`, IPs `10.10.x.x`). No son
+capturas reales y no se presentan como tales: su propósito es *pinnear la regex contra el
+formato documentado* y, sobre todo, blindar las regresiones de contaminación por banner
+(un `[+]/[-]` de nxc colándose como credencial) que estos parsers ya sufrieron en real.
+
+| Fixture | Herramienta | Formato confirmado en | Regresión que blinda |
+|---|---|---|---|
+| `nxc_sam_shared_hash.txt` | netexec smb --sam | secretsdump `user:RID:LM:NT:::` | blank vs builtin(501/503/504); hash NT compartido |
+| `nxc_lsa_multitype.txt` | netexec smb --lsa | `nxc/protocols/smb.py` (6 tipos de secreto) | hash tratado como contraseña; banner `[-]` como cred |
+| `nxc_lsassy_banner.txt` | netexec smb -M lsassy | `nxc/modules/lsassy.py` `print_credentials()` | banner `[+] …(Pwn3d!)` envenenando el pool de reuso |
+| `hydra_hits_misc_null.txt` | hydra (ssh/smb) | `hydra` `[PORT][svc] … login: … password:` | `misc: (null)` de ssh/smb que tiraba TODOS los aciertos |
+| `kerbrute_spray_clockskew.txt` | kerbrute passwordspray | ropnop `cmd/worker.go` (+ ANSI) | `VALID LOGIN WITH ERROR` (pass correcta, caducada) #31 |
+| `nxc_gpp_autologin.txt` | netexec -M gpp_autologin | `nxc/modules/gpp_autologin.py` | str-repr de lista Python `['user']` |
+| `nxc_daclread_genericall.txt` | netexec -M daclread | `nxc/modules/daclread.py` ACE `Access mask` | derecho de LECTURA benigno → falso critica directo-DA |
+
 > `crackmapexec` (cme) es la herramienta predecesora de `netexec` (nxc); el formato de
 > salida es idéntico, así que los mismos parsers sirven para ambos. Incluimos los dos a
 > propósito para cubrir los dos nombres.

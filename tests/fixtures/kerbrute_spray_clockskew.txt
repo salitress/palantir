@@ -1,0 +1,3 @@
+[1;32m[+][0m VALID LOGIN:	 jdoe@domain.local:Spring2024
+[1;32m[+][0m VALID LOGIN WITH ERROR:	 bsmith@domain.local:Spring2024	(Clock skew too great)
+2024/01/01 12:00:00 >  Done! Tested 100 logins

@@ -172,7 +172,7 @@ Además: tabla ANSI ordenada, bloque de **★ hallazgos destacados**, resumen de
 
 - **Núcleo:** `python3` y **nmap** (obligatorio). Todo lo demás es opcional y se detecta en tiempo de ejecución.
 - **Recomendado en Kali:** `ffuf` + `seclists` (web/vhost), `exploitdb` (`searchsploit`), `netexec` (`nxc`: SMB/LDAP/WinRM/RDP/VNC/WMI/MSSQL/NFS/SSH/FTP), `smbclient`/`rpcclient`/`smbmap`/`enum4linux-ng` (SMB), `impacket-scripts` (`impacket-rpcdump`, `GetNPUsers`/`GetUserSPNs`), `nfs-common` (`showmount`), `dnsutils` (`dig`), `whois`, `ldap-utils` (`ldapsearch`), `whatweb`, `wafw00f`, `snmp`/`onesixtyone` (SNMP), `tnscmd10g`, `redis-tools` (`redis-cli`). Para las **credenciales por defecto** (Fase 5c) además: `default-mysql-client`/`mariadb-client`, `postgresql-client`, `odat` (Oracle), `ipmitool` y, para MongoDB, `mongosh` (**no está en apt** — instalación manual).
-- **Herramientas web opt-in**: `nikto`, `wpscan`, `joomscan` (**no está en apt**: [github.com/OWASP/joomscan](https://github.com/OWASP/joomscan)), `katana`, `nuclei` (autodescarga sus plantillas la 1ª vez).
+- **Herramientas web opt-in**: `nikto`, `wpscan`, `joomscan` (apt: `joomscan`), `droopescan` (**no está en apt**: `pip/pipx install droopescan`), `katana`, `nuclei` (autodescarga sus plantillas la 1ª vez).
 - **`crt.sh`** (Certificate Transparency): **NO es paquete apt** — [az7rb/crt.sh](https://github.com/az7rb/crt.sh). `--install-missing` lo instala solo (binario precompilado).
 - **`certipy`** (AD CS): **NO es paquete apt** — `pipx install certipy-ad`. `--install-missing` lo instala solo.
 - **`adidnsdump`**: tampoco es paquete apt — `pip install adidnsdump`. `impacket-secretsdump`/`GetNPUsers`/`GetUserSPNs` **sí** vienen en apt, en `impacket-scripts`.

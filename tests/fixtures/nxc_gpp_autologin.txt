@@ -1,0 +1,4 @@
+GPP_AUTO... 10.10.10.100  445  GPP  [+] Found SYSVOL share
+GPP_AUTO... 10.10.10.100  445  GPP  Usernames: ['Administrator']
+GPP_AUTO... 10.10.10.100  445  GPP  Passwords: ['Password123!']
+GPP_AUTO... 10.10.10.100  445  GPP  Domains: ['domain.local']

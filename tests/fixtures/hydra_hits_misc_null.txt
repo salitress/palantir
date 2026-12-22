@@ -1,0 +1,4 @@
+[DATA] attacking ssh://10.10.10.1:22/
+[22][ssh] host: 10.10.10.1   login: robin   password: s3cr3t
+[445][smb] host: 10.10.10.1   misc: (null)   login: admin   password: Winter2024!
+1 of 1 target successfully completed, 2 valid passwords found

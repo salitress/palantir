@@ -1,0 +1,4 @@
+SMB     10.10.11.20  445  DC01  [+] INLANEFREIGHT\Administrator:aad3b435b51404eeaad3b435b51404ee:deadbeefdeadbeefdeadbeefdeadbeef (Pwn3d!)
+LSASSY  10.10.11.20  445  DC01  INLANEFREIGHT\jdoe Summer2023!
+LSASSY  10.10.11.20  445  DC01  INLANEFREIGHT\svc_sql aad3b435b51404eeaad3b435b51404ee:cafebabecafebabecafebabecafebabe
+LSASSY  10.10.11.20  445  DC01  [*] No credentials found

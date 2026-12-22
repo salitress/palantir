@@ -517,8 +517,9 @@ More copy-paste examples in [Usage](#usage).
   Windows/AD footprinting.
 - **Opt-in web tools** (only run if you pass their flag; skipped gracefully
   if absent): `nikto` (`--nikto`, apt: `nikto`), `wpscan` (`--cms-scan` on
-  WordPress, apt: `wpscan`), `joomscan` (`--cms-scan` on Joomla — **not in
-  apt**: [github.com/OWASP/joomscan](https://github.com/OWASP/joomscan)),
+  WordPress, apt: `wpscan`), `joomscan` (`--cms-scan` on Joomla, apt:
+  `joomscan`), `droopescan` (`--cms-scan` on Drupal — **not in apt**:
+  `pip/pipx install droopescan`),
   `katana` (`--crawl`, apt: `katana`) and `nuclei` (`--nuclei`, apt:
   `nuclei`). **`nuclei`** downloads its templates on the **first run**
   (needs internet once; or `nuclei -update-templates` by hand); once
@@ -698,7 +699,7 @@ python3 tests/test_golden.py
 | `--hide-secrets` / `--hide-passwords` | Masks with `***` the password/hash **you provided** in the command previews of the report (terminal + HTML/MD/JSON). Shown in clear by default, for direct copy-paste; use it when the report is going to be shared. Valid credentials palantir **discovers** are still shown in clear — they're loot, not your input. |
 | `--default-creds` (`--creds`) | **Only** verified default credentials across every service; skips footprinting, searchsploit, fuzzing and `--aggressive`'s vuln scripts. Incompatible with `--no-creds`. What you ask for explicitly still runs on top: credentials passed with `-u/-p/-H/-U/-P` (phase 5d), `--cve` and `--spray`. |
 | `--no-creds` | Don't try default credentials (skips phase 5c). |
-| `--install-missing` | Installs whatever's missing without asking: `apt` for what's in the repos, and automatically for what isn't (pip/pipx, or downloading a binary/file from GitHub — jsmith.txt, kerbrute, certipy, adidnsdump, crt.sh), always naming what's about to be downloaded and from where before doing it. `mongosh`/`joomscan` stay manual-install instructions (too environment-dependent to automate with confidence). **With no target**, it acts as an installer: checks everything, installs, and exits. |
+| `--install-missing` | Installs whatever's missing without asking: `apt` for what's in the repos, and automatically for what isn't (pip/pipx, or downloading a binary/file from GitHub — jsmith.txt, kerbrute, certipy, adidnsdump, crt.sh), always naming what's about to be downloaded and from where before doing it. `mongosh`/`droopescan` stay manual-install instructions (PyPI/environment-dependent, not in apt). **With no target**, it acts as an installer: checks everything, installs, and exits. |
 | `--check-tools` | Only lists what's missing and how to install it (apt / automatic download / manual) — doesn't install, doesn't scan — and exits. Takes priority over `--install-missing` if you pass both. |
 | `--no-preflight` | Skip the startup check for missing tools (continues straight away). |
 | `--nikto` | Actually runs `nikto` against every web service (phase 5e, after fuzzing), not just suggests it. OFF by default: slow (several minutes per service) and noisy. |
@@ -865,8 +866,8 @@ the traceback).
   a download fails (or even raises an exception), it warns with the reason
   and the rest of the check continues the same — it never crashes the scan.
   Whatever isn't automated with confidence stays manual instructions, same
-  as before: `joomscan` (Perl/cpan dependencies too different across
-  distros) and `mongosh` (installing via npm would need sudo without
+  as before: `droopescan` (a PyPI package, not in apt) and `mongosh`
+  (installing via npm would need sudo without
   privilege, but under sudo root's restricted PATH probably doesn't see an
   npm installed via nvm — and even if it installed fine, nothing in the
   file knows how to find it afterward: unlike certipy/kerbrute, `mongosh`

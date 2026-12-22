@@ -6,6 +6,77 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.37.0] - 2026-12-22
+
+Ronda amplia de mejoras sobre toda la superficie (correcciones, fuga de secretos, protocolos
+Unix/red, Active Directory, web, parsers, rendimiento, informe y cobertura de tests). Sin flags
+nuevos: todo lo nuevo se detecta y se sugiere solo. Lo más visible: exportación de capa ATT&CK
+Navigator y desglose auditable del score de exposición.
+
+### Added
+
+- **ATT&CK Navigator**: además del apéndice, se escribe `<base>/attack_navigator.json` (capa
+  oficial 4.5, cargable directa en el Navigator; heatmap por nº de hallazgos que tocan cada técnica).
+- **Exposición**: desglose auditable (conteos por severidad + presión) visible como tooltip en el
+  informe HTML y como línea en el Markdown — se ve POR QUÉ el score es el que es, sin abrir el JSON.
+- **SNMP**: fallback a v1 cuando v2c no contesta; lectura de `NET-SNMP-EXTEND` (comandos extend que
+  revelan ejecución en el host).
+- **ZooKeeper (2181)**: protocolo nuevo — enumeración por *four-letter words* (envi/srvr/conf/dump).
+- **CUPS/IPP**: detección de `cups-browsed` por UDP/631 (CVE-2024-47076/47176) con next-steps.
+- **Banners con CVE y CVSS**: regreSSHion (OpenSSH 8.5p1–9.7p1, CVE-2024-6387), Exim 4.87–4.91
+  (CVE-2019-10149), Redis Lua (CVE-2022-0543); se muestra el vector CVSS oficial junto a cada CVE conocido.
+- **AD CS — Certifried (CVE-2022-26923)**: next-step MANUAL condicional cuando hay MachineAccountQuota>0
+  y una CA presente (etiquetado OPCIONAL: solo escala en un DC sin el parche de mayo de 2022).
+- **AD — coacción y roasting**: timeroasting como vía autónoma (`timeroast.py`); servicio WebClient
+  (WebDAV) → relay a LDAPS (RBCD / Shadow Credentials); DFSCoerce/ShadowCoerce en el abanico de
+  coacción MSRPC; arista "delegación restringida + transición de protocolo → DA" en el grafo de
+  ataque cuando el SPN apunta a un servicio del propio DC.
+- **Kerberoast / AS-REP**: el modo de hashcat se ajusta al etype REAL del hash volcado (RC4
+  13100/18200, AES 19700/19600/32100) en vez de asumir RC4 — una cuenta AES-only ya no sale como
+  "incrackeable" por error.
+- **Web**: detección de `__VIEWSTATE` (badsecrets/ysoserial); introspección GraphQL más profunda +
+  `graphql-cop`; barrido de extensiones de backup; tips de bypass de 401/403 (normalización de ruta,
+  cabeceras `X-Original-URL`/`X-Forwarded-For`, `nomore403`); `nuclei -dast` para fuzzing de parámetros.
+- **RMI**: enumeración/serialización con remote-method-guesser (`rmg`).
+- **Validación de argumentos**: se comprueba que existan los ficheros de `-U/--user-list`,
+  `-P/--pass-list` y `--creds-file` antes de arrancar.
+- **CLI/ayuda**: `-h` incluye un epílogo con ejemplos; `--port` admite rangos (`A-B`).
+
+### Changed
+
+- **SSTI**: se sugiere `sstimap` en lugar de `tplmap` (descontinuado).
+- **wpscan**: enumera también `cb` (config backups) y `dbe` (db exports).
+- **RDP**: usa `xfreerdp3` si está instalado, con fallback a `xfreerdp`.
+- **CMS / preflight**: se añade `droopescan` (Drupal); `joomscan` pasa a instalarse por apt; READMEs
+  actualizados en consecuencia.
+- **Informe HTML**: "copiar todo" excluye las plantillas de referencia (con placeholders `<DC>`/`<DOM>`/
+  `VICTIMA`) para no mezclarlas con los next-steps reales listos para pegar.
+- **OSINT pasivo**: whois / Certificate Transparency / subdominios / wayback se consultan en paralelo.
+- **`_parse_enum_impersonate`**: se adapta al formato actual de nxc (`X can impersonate: Y`); antes el
+  hallazgo salía corrupto.
+- **SPF**: el modificador `redirect=` se trata como un `include:` más (antes se ignoraba por completo).
+
+### Fixed
+
+- Corrección P0 en el ping-sweep (ya no descarta hosts si el barrido quedó incompleto por timeout).
+- Canonicalización de hashes NTLM para impacket (`-hashes :NT`), autenticación Kerberos en
+  evil-winrm/MSSQL, detección de ESC9/ESC11/ESC16, y separación BlueKeep (módulo msf) / MS12-020 (NSE):
+  pasar un NSE inexistente ya no aborta el escaneo.
+- **Fuga de secretos**: enmascarado central (`_register_secret`/`_effective_mask`) en `run_capture` y
+  wrappers — contraseñas/hashes no se filtran al informe ni a `commands.log`.
+- **Metodología de Exposición** publicada: el apéndice describía el algoritmo antiguo; ahora coincide
+  con `_posture_score` (ventana por peor severidad + presión con rendimientos decrecientes).
+- `have()` memoizado con invalidación tras instalar herramientas; el XML de nmap se parsea una sola vez
+  (antes dos); dedup de la política de contraseñas en el spraying.
+
+### Internal / tests
+
+- Cobertura golden de parsers 15→22 y matriz de robustez 17→24: 7 fixtures nuevos de volcado de
+  credenciales (nxc `--sam`/`--lsa`/`-M lsassy`/`-M gpp_autologin`/`-M daclread`, hydra, kerbrute
+  passwordspray) con FORMATO confirmado contra el código fuente de cada tool (valores sintéticos,
+  documentado en `PROVENANCE.md`), y los 7 parsers que alimentan hallazgos CRITICA añadidos a
+  `ROBUST_PARSERS` (guard de "no fabricar una credencial con una sesión denegada / salida basura").
+
 ## [2.36.0] - 2026-12-17
 
 Ronda de correcciones de la auditoría por áreas (SMB, LDAP, Kerberos, web, resto de servicios,
