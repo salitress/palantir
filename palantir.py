@@ -27045,13 +27045,14 @@ def _save_partial(base, before, reason):
     """run_one no terminó: si ya había pasado el escaneo, escribe el informe parcial (ver
     _on_interrupt); si no llegó a escribir nada nuevo, marca como antiguo el que hubiera."""
     save, _TLS.on_interrupt = getattr(_TLS, "on_interrupt", None), None
-    try:
-        if save:
+    if save:
+        try:
             save()
-        elif before is not None and _file_stamp(base / "findings.json") == before:
-            _mark_stale_report(base, reason)
-    except Exception as e:
-        warn(f"no pude guardar el informe parcial: {e}")
+            return
+        except Exception as e:
+            warn(f"no pude guardar el informe parcial: {e}")
+    if before is not None and _file_stamp(base / "findings.json") == before:
+        _mark_stale_report(base, reason)
 
 
 def _run_one_guarded(ip, name, args, folder=None):

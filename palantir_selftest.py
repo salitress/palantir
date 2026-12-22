@@ -13142,4 +13142,13 @@ def _selftest_impl():
         globals()["nxc_bin"] = _real_nxc11
     assert len(_asked) == 1, _asked
 
+    # si hasta el guardado parcial revienta, el informe de antes no pasa por actual
+    with tempfile.TemporaryDirectory() as _td:
+        (Path(_td) / "findings.json").write_text("{}")
+        _TLS.on_interrupt = lambda: _boom()
+        with _ctxn.redirect_stdout(_ion.StringIO()), _ctxn.redirect_stderr(_ion.StringIO()):
+            _save_partial(Path(_td), _file_stamp(Path(_td) / "findings.json"), "motivo-x")
+        assert _TLS.on_interrupt is None
+        assert json.loads((Path(_td) / "findings.json").read_text())["last_run_failed"]["reason"] == "motivo-x"
+
     print("selftest OK")
