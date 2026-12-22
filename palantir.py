@@ -25829,6 +25829,10 @@ def _merge_creds_provided_footprint(old, new):
     return merged
 
 
+_INTERRUPTED_NOTE = ("El run se INTERRUMPIÓ (Ctrl-C o error) antes de terminar: informe PARCIAL, lo que "
+                     "falta NO se comprobó. Repite con --resume.")
+
+
 def run_one(ip, name, args, folder=None):
     """Escaneo + footprint + creds + exploits + fuzz + informes de UN objetivo.
     'name' es el hostname (si el objetivo se dio por nombre); se añade a los dominios.
@@ -26109,6 +26113,68 @@ def run_one(ip, name, args, folder=None):
     footprints, whatweb_cache = [], {}
     footprint_ok = searchsploit_ok = creds_default_ok = cve_ok = False
     footprint_partial = False   # algún protocolo falló → «footprint:parcial» (--resume lo reintenta)
+    vulns = cves = None
+    domains: list = []
+    port_live: dict = {}   # puerto → _FuzzLive: estado EN VIVO del fuzzing de ese puerto
+    web_hits, vhosts = _prev_web_state(prev) if resume_reuse_ok else ({}, [])
+
+    def _partial_state():
+        """(footprints, vulns, cves, phases_done) de lo obtenido HASTA AHORA, conservando del run
+        anterior (--resume) lo de las fases que aún no se han rehecho."""
+        _combine_relay_opportunity(footprints, ip)     # su metadata '_...' no sobrevive al JSON
+        fps = list(footprints)
+        done = ["banner"] if banners_done else []
+        # con kerbrute diferido pendiente, el footprint no está completo: --resume lo rehace
+        if footprint_ok and not any(f.get("_pending_kerbrute") for f in fps):
+            done.append("footprint")
+        elif footprint_ok or footprint_partial:
+            done.append("footprint:parcial")
+        done += [n for n, ok in (("searchsploit", searchsploit_ok), ("cve", cve_ok),
+                                 ("creds_default", creds_default_ok)) if ok]
+        v, c = vulns, cves
+        if resume_reuse_ok:
+            present = {(f.get("phase"), f.get("proto")) for f in fps}
+            fps += [_norm_fp(dict(f)) for f in prev.get("footprints", [])
+                    if f.get("phase") in ("footprint", "creds_default", "creds_provided", "spray")
+                    and (f.get("phase"), f.get("proto")) not in present]
+            done += [n for n in prev_phases if n in ("footprint", "searchsploit", "cve", "creds_default")
+                     and n not in done]
+            v, c = (v if v is not None else prev.get("vulns")), (c if c is not None else prev.get("cves"))
+        elif prev_spray and not any(f.get("phase") == "spray" for f in fps):
+            fps.append(dict(prev_spray, phase="spray"))
+        return fps, v or [], c or [], done
+
+    def _checkpoint():
+        """Guarda lo obtenido tras cada fase: ni un Ctrl-C, ni un cierre de terminal, ni un kill lo pierden."""
+        if args.no_html:
+            return
+        try:
+            fps, v, c, done = _partial_state()
+            write_reports(base, ip, services, host, fps, v, domains or discover_domains(services, host),
+                          web_hits, vhosts, extra_dom, preliminary=True, quiet=True, phases_done=done,
+                          name=name, no_fuzz=args.no_fuzz, cves=c)
+        except Exception as e:
+            _dbg("guardado intermedio", e)
+
+    def _on_interrupt():
+        """Ctrl-C (o un fallo interno) a media faena: informe DEFINITIVO marcado como parcial (no un preliminar «en curso»
+        que se auto-refresca para siempre)."""
+        fps, v, c, done = _partial_state()
+        meta = _scan_meta_footprint(ip, missing=missing, fase2_truncada=_fase2_truncada, port_args=port_args)
+        fps = [f for f in fps if f.get("phase") not in ("scanmeta", "coverage", "adpath")]
+        fps += [meta] if meta else []
+        cov = _coverage_from_run(args, services, fps, domains=domains, vulns=vulns,
+                                 udp_ok=bool(want_udp and is_root() and not udp_problem), ffuf_ran=bool(port_live),
+                                 creds_given=bool(pcreds_given), port_args=port_args,
+                                 gaps=scan_gaps + [("media", _INTERRUPTED_NOTE)])
+        if not args.no_html:
+            write_reports(base, ip, services, host, fps + ([cov] if cov else []), v,
+                          domains or discover_domains(services, host), web_hits, vhosts, extra_dom,
+                          phases_done=done, name=name, no_fuzz=args.no_fuzz, cves=c)
+            chown_results(base)
+            warn(f"En {base} queda un informe PARCIAL con lo obtenido (--resume lo continúa).")
+
+    _TLS.on_interrupt = _on_interrupt
 
     def _prev_footprint_phase():
         return [_norm_fp(f) for f in (prev.get("footprints", []) if prev else []) if f.get("phase") == "footprint"]
@@ -26145,7 +26211,8 @@ def run_one(ip, name, args, folder=None):
     # del footprint/credenciales (solo lee 'services'), así que va aquí, justo tras
     # la Fase 5, para que el orden en pantalla coincida con el número (antes corría
     # al final, después de 5c/5d, aunque se llamaba "5b" — confuso de leer en vivo).
-    vulns = None
+    _checkpoint()
+
     if _reuse_prev_phase(prev_phases, "searchsploit", args.no_searchsploit):
         vulns = prev.get("vulns") or []
         # Reutilizado del run anterior: NO re-vuelco la tabla entera de exploits (idéntica a la de
@@ -26168,7 +26235,6 @@ def run_one(ip, name, args, folder=None):
     # (ON por defecto, se salta con --no-searchsploit), esto solo corre/reusa si ESTE run
     # TAMBIÉN pide --cve explícitamente — un --resume sin --cve no debe mostrar datos de
     # NVD que el operador no pidió en ESTA invocación, aunque el run anterior sí los tuviera.
-    cves = None
     if args.cve:
         if "cve" in prev_phases:
             cves = prev.get("cves") or []
@@ -26196,6 +26262,7 @@ def run_one(ip, name, args, folder=None):
             creds_default_ok = True
         except Exception as e:
             _phase_fail("credenciales por defecto", e, base)
+    _checkpoint()
     # Credenciales aportadas (Fase 5d) de un --resume ANTERIOR: a diferencia de "footprint"/
     # "creds_default" de arriba, esto NUNCA se recargaba — se perdía en silencio en cuanto
     # write_reports sobreescribía el JSON, aunque este run no tocara el protocolo o probara una
@@ -26284,6 +26351,7 @@ def run_one(ip, name, args, folder=None):
     for proto, old in prev_creds_provided.items():
         if proto not in fresh_by_proto:
             footprints.append(old)
+    _checkpoint()
     # Fase 5d YA terminada: si fp_kerberos difirió kerbrute por tener credenciales aportadas
     # (has_creds=True), ahora se decide de verdad — ver _run_deferred_kerbrute_fallback. Va
     # envuelto en _phase_fail como el resto de fases: es lo ÚLTIMO antes de render/write_reports,
@@ -26433,7 +26501,7 @@ def run_one(ip, name, args, folder=None):
         _spray_all["phase"] = "spray"
         footprints.append(_spray_all)
 
-    web_hits, vhosts = _prev_web_state(prev) if resume_reuse_ok else ({}, [])
+    _checkpoint()
     new_vhost_hosts = set()   # vhosts vistos en ESTE run (si no hay, se conserva el fingerprint anterior)
 
     if vhost_names:
@@ -26474,7 +26542,7 @@ def run_one(ip, name, args, folder=None):
     # primero, pero solo veían '/': lo que vive en un directorio no enlazado (el /cgi-bin/ de Shocker)
     # quedaba fuera de nuclei/katana. Con el fuzzing EN VIVO en report.html ya no hay que esperar para
     # verlo, y un Ctrl-C durante ffuf corta SOLO el fuzzing (conserva lo hallado) y el run sigue.
-    port_live = {}   # puerto → _FuzzLive: estado EN VIVO del fuzzing de ese puerto
+    completed = False
     try:
         _fuzz_on = bool(not args.no_fuzz and webs and shutil.which("ffuf"))
         wls, ext = [], None
@@ -26797,10 +26865,14 @@ def run_one(ip, name, args, folder=None):
             footprints.append(vw)
 
         render_quick_wins(quick_wins(footprints, vulns))   # lo más accionable, al final y bien visible
+        completed = True
     finally:
         # Fase 8 — informe DEFINITIVO: se escribe SIEMPRE, aun si el fuzzing se
         # interrumpe (Ctrl-C) o un comando peta — nunca te quedas sin informe. La
         # excepción, si la hubo, se re-propaga sola a main() al salir del finally.
+        _TLS.on_interrupt = None      # de aquí en adelante el informe final lo escribe este bloque
+        if not completed:
+            scan_gaps.append(("media", _INTERRUPTED_NOTE))
         # Ledger de cobertura ('ausente ≠ limpio'): AL FINAL, con lo que de verdad corrió.
         try:
             footprints[:] = [f for f in footprints if f.get("phase") != "coverage"]
@@ -26825,6 +26897,19 @@ def run_one(ip, name, args, folder=None):
             warn(f"no pude imprimir el resumen final: {_e}")
 
 
+def _save_partial(base, before, reason):
+    """run_one no terminó: si ya había pasado el escaneo, escribe el informe parcial (ver
+    _on_interrupt); si no llegó a escribir nada nuevo, marca como antiguo el que hubiera."""
+    save, _TLS.on_interrupt = getattr(_TLS, "on_interrupt", None), None
+    try:
+        if save:
+            save()
+        elif before is not None and _file_stamp(base / "findings.json") == before:
+            _mark_stale_report(base, reason)
+    except Exception as e:
+        warn(f"no pude guardar el informe parcial: {e}")
+
+
 def _run_one_guarded(ip, name, args, folder=None):
     """run_one con captura de excepción: si un objetivo peta, NO tumba el resto — se avisa
     y se vuelca el traceback completo a <outdir>/<folder>/error.log (antes solo salía el
@@ -26832,9 +26917,11 @@ def _run_one_guarded(ip, name, args, folder=None):
     Devuelve True si fue bien, False si falló o no se pudo escanear (→ rc 1)."""
     base = Path(args.outdir) / (folder or ip)
     before = _file_stamp(base / "findings.json")
+    _TLS.on_interrupt = None
     try:
         return run_one(ip, name, args, folder=folder) is not False
     except KeyboardInterrupt:
+        _save_partial(base, before, "interrumpido con Ctrl-C")
         raise
     except Exception as e:
         err(f"objetivo {ip} falló: {e}")
@@ -26846,8 +26933,7 @@ def _run_one_guarded(ip, name, args, folder=None):
             err(f"traceback completo en {elog}")
         except OSError as _swallowed:
             _dbg('no pude escribir error.log', _swallowed)
-        if before is not None and _file_stamp(base / "findings.json") == before:
-            _mark_stale_report(base, f"fallo interno: {type(e).__name__}")
+        _save_partial(base, before, f"fallo interno: {type(e).__name__}")
         return False
 
 

@@ -12455,16 +12455,23 @@ def _selftest_impl():
                  "CMS_SCAN": args.cms_scan, "CONNECT": bool(args.connect or args.tunnel),
                  "TUNNEL": args.tunnel,
                  "SPRAY_PASSWORDS": [x for x in (args.spray or "").split(",") if x] or None}
-        saved = {k: globals()[k] for k in list(fakes) + list(flags) if k != "_sin_herramientas"}
+        saved = {k: globals()[k] for k in list(fakes) + list(flags) if not k.startswith("_sin_") and k != "_guarded"}
         real_which = shutil.which
         missing = fakes.pop("_sin_herramientas", ())
+        guarded = fakes.pop("_guarded", False)
         shutil.which = lambda n, *a, **k: None if n in missing else f"/usr/bin/{n}"
         old_log, old_tls = _commands_log(), getattr(_TLS, "nmap_fresh_scan", False)
         globals().update(fakes)
         globals().update(flags)
         try:
             with _ctxn.redirect_stdout(_ion.StringIO()), _ctxn.redirect_stderr(_ion.StringIO()):
-                ret = run_one(ip, "", args)
+                if not guarded:
+                    ret = run_one(ip, "", args)
+                else:
+                    try:
+                        ret = _run_one_guarded(ip, "", args)
+                    except KeyboardInterrupt:
+                        ret = "Ctrl-C"
         finally:
             globals().update(saved)
             shutil.which = real_which
@@ -12938,5 +12945,54 @@ def _selftest_impl():
             assert [f["proto"] for f in _d["footprints"]].count("vhost-web") == 1 and len(_vhw) == 1
         _r, _b, _d = _run_fake(_td, argv=["--resume"] + _vargs, over=_vov)     # re-fuzz: sin duplicar
         assert [len(h) for _dom, h in _d["vhosts"]] == [1], _d["vhosts"]
+
+    # L11: un Ctrl-C (o un fallo) entre la Fase 5 y el fuzzing no pierde lo hecho ni deja «en curso»
+    def _ctrl_c(*a, **k):
+        raise KeyboardInterrupt
+
+    def _fps_ok(*a, **k):
+        fpr = _fp("ssh", "SSH", [22])
+        fpr["findings"].append(("alta", "ssh: hallazgo-de-fase-5"))
+        _fps_calls.append(1)
+        return [fpr], {}
+    _fps_calls = []
+
+    def _partial_ok(data):
+        assert data["preliminary"] is False and "footprint" in data["phases_done"], data["phases_done"]
+        assert any("hallazgo-de-fase-5" in t for t in _texts(data)), _texts(data)
+        assert "INTERRUMPIÓ" in _cov(data), _cov(data)
+        assert "http-equiv" not in (_b / "report.html").read_text(encoding="utf-8")
+    for _where in ({"creds_check": _ctrl_c}, {"provided_creds_check": _ctrl_c}, {"vuln_search": _ctrl_c},
+                   {"fuzz_vhost": _ctrl_c}):
+        with tempfile.TemporaryDirectory() as _td:
+            _fps_calls.clear()
+            _wlv = Path(_td) / "subs.txt"
+            _wlv.write_text("dev\n")
+            _a11 = ["-u", "a", "-p", "b", "--vhost", "x.htb", "--vhost-wordlist", str(_wlv)]
+            _r, _b, _d = _run_fake(_td, argv=_a11, over=dict(_where, footprint_services=_fps_ok, _guarded=True))
+            assert _r == "Ctrl-C", (_where, _r)
+            _partial_ok(_d)
+            _r, _b, _d = _run_fake(_td, argv=["--resume"] + _a11, over={"footprint_services": _fps_ok})
+            assert len(_fps_calls) == 1, "repitió la Fase 5 que ya estaba hecha"
+
+    with tempfile.TemporaryDirectory() as _td:          # Ctrl-C en la propia Fase 5 de un --resume
+        _r, _b, _d = _run_fake(_td, over={"footprint_services": _fps_ok})
+        _r, _b, _d = _run_fake(_td, argv=["--resume", "--nikto"],
+                               over={"footprint_services": _ctrl_c, "_guarded": True})
+        _partial_ok(_d)
+    with tempfile.TemporaryDirectory() as _td:          # fallo interno fuera de las fases protegidas
+        _r, _b, _d = _run_fake(_td, over={"footprint_services": _fps_ok, "_fill_netbios_placeholder": _boom,
+                                          "discover_domains": lambda *a: ["x.htb"], "_guarded": True})
+        assert _r is False
+        _partial_ok(_d)
+    with tempfile.TemporaryDirectory() as _td:          # kerbrute aún pendiente: el footprint no está completo
+        _r, _b, _d = _run_fake(_td, over={"footprint_services": lambda *a, **k:
+                                          ([dict(_fp("kerberos", "Kerberos", [88]), _pending_kerbrute=("x",))], {}),
+                                          "creds_check": _ctrl_c, "_guarded": True})
+        assert _d["phases_done"] and "footprint:parcial" in _d["phases_done"] and "footprint" not in _d["phases_done"]
+    with tempfile.TemporaryDirectory() as _td:          # Ctrl-C durante nmap: el informe viejo se marca
+        _run_fake(_td)
+        _r, _b, _d = _run_fake(_td, over={"deep_scan": _ctrl_c, "_guarded": True})
+        assert _r == "Ctrl-C" and "Ctrl-C" in _d["last_run_failed"]["reason"], _d.get("last_run_failed")
 
     print("selftest OK")
