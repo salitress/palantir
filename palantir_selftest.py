@@ -8555,6 +8555,15 @@ def _selftest_impl():
     assert "- `smbclient //h/s -N` — baja &lt;todo&gt;" in _sp_md and "\n- ojo: solo lectura" in _sp_md, _sp_md
     assert "  - `smbclient //h/s -N` — baja" in _sp_md                                  # quick win en MD
 
+    # Quick wins y accionables son UN solo bloque: cada hallazgo crítico/alto sale una vez arriba
+    # (con su comando) y otra en su protocolo — no tres.
+    _m3 = build_html("10.0.0.6", [], {}, _sp_fp, [], [], {}, [], None, "2026-01-01 00:00")
+    assert _m3.count("SMB: share legible") == 2 and "Hallazgos accionables" not in _m3, _m3.count("SMB: share legible")
+    assert _m3.count('id="sec-qw"') == 1 and 'Quick wins <span class="ct">(1)</span>' in _m3
+    _m3_cards = _actionable_cards([("alta", "A"), ("info", "I"), ("critica", "C")],
+                                  [{"sev": "alta", "title": "A", "cmds": ["x"], "tip": "t", "targeted": True}])
+    assert [t for t, _c in _m3_cards] == ["C", "A"] and _m3_cards[1][1]["cmds"] == ["x"], _m3_cards
+
     # _html_steps: solo colapsa si TODOS los pasos fallaron; con al menos 1 éxito, se ve entero
     assert "attempts" not in _html_steps(
         [{"cmd": "a", "ok": True, "output": "", "note": ""}, {"cmd": "b", "ok": False, "output": "", "note": ""}],

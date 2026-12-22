@@ -22304,7 +22304,7 @@ document.querySelectorAll('button.copy:not([data-ref])').forEach(b=>{const c=(b.
 if(c&&!seen.has(c)){seen.add(c);cmds.push(c);}});
 palCopy(cmds.join('\\n'),()=>{const o=ca.textContent;ca.textContent='✓ '+cmds.length+' copiados';
 ca.classList.add('ok');setTimeout(()=>{ca.textContent=o;ca.classList.remove('ok');},1400);});};
-// Filtro por severidad: los chips bajo «Hallazgos accionables» muestran/ocultan filas .f por
+// Filtro por severidad: los chips de severidad muestran/ocultan filas .f por
 // data-sev (OR entre chips activos). Al activar un filtro se despliegan los <details> que
 // contienen filas que casan, para no esconder resultados tras secciones plegadas.
 const sevbar=document.getElementById('sevbar');
@@ -22445,6 +22445,16 @@ def _md_step(step, marker="- "):
     return f"{marker}{code}" + (f" — {note}" if note else "")
 
 
+def _html_finding_card(sev, txt, extra=""):
+    """Una fila de hallazgo. `extra` es HTML YA escapado (comandos, tip) para el bloque de arriba."""
+    conf = _confidence_for(sev, txt)   # confianza ORTOGONAL a la severidad (ver _confidence_for)
+    tag = "div" if extra else "span"
+    return (f'<div class="f sev-{sev}" data-sev="{sev}"><div class="tags">'
+            f'<span class="badge {sev}">{sev.upper()}</span>'
+            f'<span class="conf c-{conf}" title="confianza: {_CONF_DISP[conf]}">{_CONF_DISP[conf]}</span>'
+            f'</div><{tag} class="ftext">{_h(txt)}{extra}</{tag}></div>')
+
+
 def _html_findings_block(findings, group=False):
     if not findings:
         return ""
@@ -22452,14 +22462,7 @@ def _html_findings_block(findings, group=False):
     # POR PROTOCOLO donde dos credenciales (BR086/AB920) salían intercaladas. El resumen
     # "actionable" de arriba se queda por severidad pura (group=False por defecto).
     ordered = _findings_grouped(findings) if group else sorted(findings, key=lambda f: SEV_ORDER.get(f[0], 9))
-    rows = []
-    for sev, txt in ordered:
-        conf = _confidence_for(sev, txt)   # confianza ORTOGONAL a la severidad (ver _confidence_for)
-        rows.append(f'<div class="f sev-{sev}" data-sev="{sev}"><div class="tags">'
-                    f'<span class="badge {sev}">{sev.upper()}</span>'
-                    f'<span class="conf c-{conf}" title="confianza: {_CONF_DISP[conf]}">{_CONF_DISP[conf]}</span>'
-                    f'</div><span class="ftext">{_h(txt)}</span></div>')
-    return '<div class="findings">' + "".join(rows) + "</div>"
+    return '<div class="findings">' + "".join(_html_finding_card(s, t) for s, t in ordered) + "</div>"
 
 
 _STEP_OUT_FOLD_LINES = 12   # #24: salida de más de N líneas se pliega bajo <details> (no se borra)
@@ -22612,9 +22615,28 @@ HTML_LEGEND = (
     '</div>')
 
 
-def _html_actionable_block(all_findings):
-    # Desglose por severidad (tira de pastillas de color bajo el título de Hallazgos): de un
-    # vistazo cuántas críticas/altas/medias/info hay, sin tener que contar la lista a mano.
+_QW_VISIBLE = 12   # tarjetas accionables a la vista; el resto, plegadas (no se pierde ninguna)
+
+
+def _actionable_cards(all_findings, wins):
+    """Funde Quick wins y hallazgos crítica/alta en UNA lista [(texto, datos)] sin repetidos:
+    antes el mismo hallazgo salía como quick win y otra vez como accionable justo debajo.
+    Primero los que traen comando; dentro de cada severidad se conserva el orden. Puro."""
+    cards: dict = {}
+    for w in wins:
+        card = cards.setdefault(w["title"], {"sev": w["sev"], "cmds": [], "tip": None, "targeted": False})
+        card["cmds"] += [c for c in w["cmds"][:2] if c not in card["cmds"]]
+        card["tip"] = card["tip"] or w.get("tip")
+        card["targeted"] = card["targeted"] or bool(w.get("targeted"))
+    for sev, txt in all_findings:
+        if sev in ("critica", "alta"):
+            cards.setdefault(txt, {"sev": sev, "cmds": [], "tip": None, "targeted": False})
+    return sorted(cards.items(), key=lambda kv: SEV_ORDER.get(kv[1]["sev"], 9))
+
+
+def _html_actionable_block(all_findings, wins):
+    # Desglose por severidad (tira de pastillas de color): de un vistazo cuántas
+    # críticas/altas/medias/info hay, sin tener que contar la lista a mano.
     sev_counts = {}
     for s, _ in all_findings:
         sev_counts[s] = sev_counts.get(s, 0) + 1
@@ -22627,19 +22649,36 @@ def _html_actionable_block(all_findings):
     sev_bar_html = (f'<div class="sevbar" id="sevbar" title="clic para filtrar por severidad">'
                     f'{sev_bar_inner}</div>') if sev_bar_inner else ""
 
-    # Accionables (crítica/alta) arriba y SIEMPRE visibles; el resto (media/info/baja: resúmenes de
-    # exploits por versión, destacados NSE, notas) se pliega en «Contexto» para no ahogar lo que hay
-    # que mirar de verdad — justo lo que se pidió: claro y sin ruido.
-    actionable = [f for f in all_findings if f[0] in ("critica", "alta")]
+    rows = []
+    for txt, card in _actionable_cards(all_findings, wins):
+        cmds = "".join(_html_cmd_box(c) for c in card["cmds"])
+        # #35: marca si el comando es DIRIGIDO (explota este hallazgo) o GENÉRICO (pasos del
+        # protocolo — revisa que apliquen). Solo cuando hay comando que calificar.
+        lbl = ""
+        if card["cmds"]:
+            lbl = (' <span class="dirigido">·dirigido</span>' if card["targeted"]
+                   else ' <span class="generico">·genérico</span>')
+        tip = f'<div class="tip">💡 {_h(card["tip"])}</div>' if card["tip"] else ""
+        rows.append(_html_finding_card(card["sev"], txt, lbl + cmds + tip))
+    more = ""
+    if len(rows) > _QW_VISIBLE:
+        more = (f'<details class="attempts" id="sec-qw-more"><summary>… y {len(rows) - _QW_VISIBLE} más</summary>'
+                f'<div class="body"><div class="findings">{"".join(rows[_QW_VISIBLE:])}</div></div></details>')
+    head = (f'Quick wins <span class="ct">({len(rows)})</span>' if rows
+            else 'Hallazgos accionables <span class="ct">(0)</span>')
+    block = (f'<h2 class="sec" id="sec-qw"><span class="star">★</span>{head}</h2>'
+             + (f'<div class="findings">{"".join(rows[:_QW_VISIBLE])}</div>{more}' if rows else
+                '<p class="miss">Sin hallazgos críticos ni altos — mira «Contexto» más abajo.</p>'))
+
+    # El resto (media/info/baja: resúmenes de exploits por versión, destacados NSE, notas) se pliega
+    # en «Contexto» para no ahogar lo que hay que mirar de verdad — justo lo que se pidió.
     context = [f for f in all_findings if f[0] not in ("critica", "alta")]
     context_html = ""
     if context:
         context_html = ('<details class="attempts" id="sec-context"><summary>Contexto e informativo '
                         f'({len(context)}) — exploits por versión (ruido alto), destacados NSE, notas</summary>'
                         f'<div class="body">{_html_findings_block(context)}</div></details>')
-    actionable_html = (_html_findings_block(actionable)
-                       or '<p class="miss">Sin hallazgos críticos ni altos — mira «Contexto» más abajo.</p>')
-    return sev_bar_html, len(actionable), actionable_html, context_html
+    return sev_bar_html, len(rows), block, context_html
 
 
 def _html_cards(services, footprints, all_findings):
@@ -22914,30 +22953,6 @@ def _html_prelim_banner(preliminary, no_fuzz):
     return refresh_meta, prelim_banner, _prelim_txt
 
 
-def _html_quick_wins(footprints, vulns):
-    wins = quick_wins(footprints, vulns)
-    if not wins:
-        return ""
-    items = []
-    for w in wins[:12]:
-        cmds = "".join(_html_cmd_box(c) for c in w["cmds"][:2])
-        tip_html = f'<div class="tip">💡 {_h(w["tip"])}</div>' if w.get("tip") else ""
-        # #35: marca si el comando es DIRIGIDO (explota este hallazgo) o GENÉRICO (pasos del
-        # protocolo — revisa que apliquen). Solo cuando hay comando que calificar.
-        _lbl = ""
-        if w["cmds"]:
-            _lbl = (' <span class="dirigido">·dirigido</span>' if w.get("targeted")
-                    else ' <span class="generico">·genérico</span>')
-        items.append(f'<div class="f sev-{w["sev"]}" data-sev="{w["sev"]}">'
-                     f'<span class="badge {w["sev"]}">{w["sev"].upper()}</span>'
-                     f'<div class="ftext"><div>{_h(w["title"])}{_lbl}</div>{cmds}{tip_html}</div></div>')
-    _qw_more = (f'<div class="f" style="opacity:.7;grid-template-columns:1fr">… y {len(wins) - 12} más '
-                '(ver la sección de Hallazgos más abajo)</div>' if len(wins) > 12 else '')
-    return ('<h2 class="sec"><span class="star">★</span>Quick wins '
-           f'<span class="ct">({len(wins)})</span></h2>'
-           '<div class="findings">' + "".join(items) + _qw_more + '</div>')
-
-
 def _html_toc(n_ports, fp_toc, vuln_html, n_edb, cve_html, n_c, web_html, host_html, n_host):
     # Índice (#9): enlaces de salto a cada sección. Orden visual: puertos → protocolos
     # footprinted → exploits → fuzzing → scripts de host. El JS abre el <details> destino
@@ -23013,7 +23028,8 @@ def _html_appendices(all_findings):
 def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts, extra_domain, when,
                preliminary=False, no_fuzz=False, cves=None):
     all_findings = _all_findings(services, host, footprints, vulns)
-    sev_bar_html, n_actionable, actionable_html, context_html = _html_actionable_block(all_findings)
+    sev_bar_html, _n_cards, actionable_html, context_html = _html_actionable_block(
+        all_findings, quick_wins(footprints, vulns))
     cards_html, _bandcol, _pt = _html_cards(services, footprints, all_findings)
     ports_tbl = _html_ports_table(services)
     fp_html, fp_toc = _html_footprint_sections(footprints)
@@ -23023,7 +23039,6 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     cve_html, n_c = _html_cve_block(cves)
     hostbar, title_extra, sub_domain = _html_header_meta(ip, domains, extra_domain)
     refresh_meta, prelim_banner, _prelim_txt = _html_prelim_banner(preliminary, no_fuzz)
-    qw_html = _html_quick_wins(footprints, vulns)
     nav_html = _html_toc(len(services), fp_toc, vuln_html, n_edb, cve_html, n_c, web_html, host_html, len(host))
     mitre_html, method_html, adcs_html, aclref_html = _html_appendices(all_findings)
     return f"""<!DOCTYPE html>
@@ -23041,8 +23056,6 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
   {hostbar}
   {HTML_LEGEND}
   {prelim_banner}
-  {qw_html}
-  <h2 class="sec"><span class="star">★</span>Hallazgos accionables <span class="ct">({n_actionable})</span></h2>
   {sev_bar_html}
   {actionable_html}
   {context_html}
