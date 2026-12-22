@@ -12455,7 +12455,10 @@ def _selftest_impl():
                  "CMS_SCAN": args.cms_scan, "CONNECT": bool(args.connect or args.tunnel),
                  "TUNNEL": args.tunnel,
                  "SPRAY_PASSWORDS": [x for x in (args.spray or "").split(",") if x] or None}
-        saved = {k: globals()[k] for k in list(fakes) + list(flags)}
+        saved = {k: globals()[k] for k in list(fakes) + list(flags) if k != "_sin_herramientas"}
+        real_which = shutil.which
+        missing = fakes.pop("_sin_herramientas", ())
+        shutil.which = lambda n, *a, **k: None if n in missing else f"/usr/bin/{n}"
         old_log, old_tls = _commands_log(), getattr(_TLS, "nmap_fresh_scan", False)
         globals().update(fakes)
         globals().update(flags)
@@ -12464,6 +12467,7 @@ def _selftest_impl():
                 ret = run_one(ip, "", args)
         finally:
             globals().update(saved)
+            shutil.which = real_which
             _set_commands_log(old_log)
             _TLS.nmap_fresh_scan = old_tls
             _TLS.nmap_problems = {}
@@ -12561,5 +12565,73 @@ def _selftest_impl():
     with tempfile.TemporaryDirectory() as _td:
         _r, _b, _d = _run_fake(_td, over={"udp_scan": _udp_cut, "is_root": lambda: True})
         assert any("barrido UDP FALLÓ" in t for t in _texts(_d)), _texts(_d)
+
+    # E1: la cobertura sale de lo que de VERDAD corrió, no de los flags
+    def _cov(data):
+        return " | ".join(t for f in data["footprints"] if f["proto"] == "coverage" for _s, t in f["findings"])
+
+    def _boom(*a, **k):
+        raise RuntimeError("boom-de-prueba")
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, argv=["--nikto", "--nuclei", "--top"])
+        _c = _cov(_d)
+        assert "Se pidió --nikto pero NO llegó" in _c and "Se pidió --nuclei" in _c and "--top" in _c, _c
+        assert "No se hizo fuzzing" not in _c, _c
+        assert [f["proto"] for f in _d["footprints"]].count("coverage") == 1
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, over={"_sin_herramientas": ("ffuf",)})
+        assert "ffuf no está instalado" in _cov(_d), _cov(_d)
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, argv=["--no-footprint", "--no-searchsploit", "--no-creds", "--port", "80"])
+        _c = _cov(_d)
+        assert all(x in _c for x in ("footprint por protocolo", "conocidos con searchsploit", "por defecto",
+                                      "--port (80)")), _c
+
+    def _creds_fp(sev):
+        def _f(*a, **k):
+            return [{"proto": "smb", "title": "SMB (cred)", "ports": [445], "steps": [], "next": [],
+                     "missing": [], "findings": [(sev, "SMB: resultado de la credencial aportada")]}]
+        return _f
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, argv=["-u", "bob", "-p", "mala"], over={"provided_creds_check": _creds_fp("info")})
+        assert "NINGUNA quedó confirmada" in _cov(_d), _cov(_d)
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, argv=["-u", "bob", "-p", "buena"], over={"provided_creds_check": _creds_fp("alta")})
+        assert "AUTENTICADO" not in _cov(_d) and "NINGUNA" not in _cov(_d), _cov(_d)
+        _r, _b, _d = _run_fake(_td, argv=["--resume"])          # sin -u: la cred confirmada se recarga
+        assert "AUTENTICADO" not in _cov(_d), _cov(_d)
+
+    # E2: una fase o un protocolo que revienta queda en el informe y --resume lo reintenta
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, over={"vuln_search": _boom})
+        assert "«searchsploit» FALLÓ" in _cov(_d) and "searchsploit" not in _d["phases_done"], _cov(_d)
+
+    _real_fps = footprint_services
+
+    def _two_svcs(*a, **k):
+        return {"ports": [dict(_SVC80, port=21, name="ftp"), dict(_SVC80, port=22, name="ssh")], "host": {}}
+
+    def _ok_fp(proto):
+        def _f(ip_, ports_, *a, **k):
+            fpr = _fp(proto, proto.upper(), [x["port"] for x in ports_])
+            fpr["findings"].append(("info", f"{proto}: enumerado-bien"))
+            return fpr
+        return _f
+    _real_ftp, _real_ssh = fp_ftp, fp_ssh
+    _e2 = {"footprint_services": _real_fps, "deep_scan": _two_svcs, "fast_ports": lambda *a, **k: [21, 22]}
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, over=dict(_e2, fp_ssh=_ok_fp("ssh"), fp_ftp=_boom))
+        assert "footprint:parcial" in _d["phases_done"] and "footprint" not in _d["phases_done"], _d["phases_done"]
+        assert any("el footprint FALLÓ" in t and "boom-de-prueba" in t for t in _texts(_d)), _texts(_d)
+        assert "FTP — footprint FALLIDO: NO se comprobó" in _cov(_d), _cov(_d)
+        assert "fase footprint ftp" in (_b / "error.log").read_text()
+        # --resume --no-footprint no tira lo que sí se obtuvo, y sigue constando como parcial
+        _r, _b, _d = _run_fake(_td, argv=["--resume", "--no-footprint"], over=_e2)
+        assert "footprint:parcial" in _d["phases_done"] and any("ssh: enumerado-bien" in t for t in _texts(_d)), _d
+        # --resume lo reintenta; lo que falla AHORA pero salió bien antes se conserva
+        _r, _b, _d = _run_fake(_td, argv=["--resume"], over=dict(_e2, fp_ssh=_boom, fp_ftp=_ok_fp("ftp")))
+        assert "footprint" in _d["phases_done"] and "footprint:parcial" not in _d["phases_done"], _d["phases_done"]
+        assert {t for t in _texts(_d) if "enumerado-bien" in t} == {"ssh: enumerado-bien", "ftp: enumerado-bien"}
+    assert fp_ftp is _real_ftp and fp_ssh is _real_ssh
 
     print("selftest OK")

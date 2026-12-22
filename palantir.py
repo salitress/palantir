@@ -1250,7 +1250,7 @@ def _scan_meta_footprint(ip, missing=None, fase2_truncada=False):
 
 
 def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, udp, extra=None,
-                     udp_why=""):
+                     udp_why="", creds_given=False, requested=(), fuzz_why=""):
     """Ledger de cobertura 'ausente ≠ limpio': lista explícitamente qué NO se comprobó en este
     run y por qué (fase opt-in desactivada, barrido omitido, sin credencial), para que un
     informe con pocos hallazgos NO se lea como 'el objetivo está limpio'. Deriva de estado que
@@ -1260,25 +1260,34 @@ def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, 
     Devuelve None si no hay huecos que señalar (todo lo relevante se cubrió). Puro → testeable."""
     web = any(is_web(p) for p in (services or []))
     gaps = []
+
+    def _how(flag):
+        # `requested`: flags que SÍ se pasaron — decir «actívalo» sería falso
+        return (f"Se pidió {flag} pero NO llegó a ejecutarse (herramienta ausente, sin footprint web "
+                "o fallo)." if flag in requested else f"Actívalo con {flag}.")
     if web and not crawl:
         gaps.append("No se hizo crawling real con katana: APIs/JS/formularios dinámicos pueden "
-                    "quedar sin ver. Actívalo con --crawl.")
+                    "quedar sin ver. " + _how("--crawl"))
     if web and not fuzz:
         gaps.append("No se hizo fuzzing de directorios/vhosts con ffuf: rutas y vhosts ocultos sin "
-                    "cubrir. Quita --no-fuzz.")
+                    "cubrir. " + (fuzz_why or "Quita --no-fuzz."))
     if web and not nikto:
-        gaps.append("No se lanzó nikto (vulnerabilidades/configuración web conocidas). Actívalo con --nikto.")
+        gaps.append("No se lanzó nikto (vulnerabilidades/configuración web conocidas). " + _how("--nikto"))
     if web and not cms_scan:
         gaps.append("No se lanzó el escáner CMS dedicado (wpscan/joomscan/droopescan) por si hay "
-                    "WordPress/Joomla/Drupal. Actívalo con --cms-scan.")
+                    "WordPress/Joomla/Drupal. " + _how("--cms-scan"))
     if web and not nuclei:
-        gaps.append("No se lanzaron las plantillas de nuclei (CVEs/exposiciones/misconfig). Actívalo con --nuclei.")
+        gaps.append("No se lanzaron las plantillas de nuclei (CVEs/exposiciones/misconfig). " + _how("--nuclei"))
     if not udp:
         gaps.append("No se hizo barrido UDP (SNMP/IPMI/TFTP…): servicios UDP sin cubrir. "
                     + (f"Motivo: {udp_why}." if udp_why else "Quita --no-udp o corre como root."))
     if not has_creds:
-        gaps.append("No se probó el camino AUTENTICADO (enum de dominio credencializada y "
-                    "post-explotación tras un (Pwn3d!)): aporta -u/-p (o -H) para cubrirlo.")
+        if creds_given:
+            gaps.append("Se aportaron credenciales pero NINGUNA quedó confirmada: el camino AUTENTICADO "
+                        "sigue SIN comprobar (revisa usuario/contraseña/dominio).")
+        else:
+            gaps.append("No se probó el camino AUTENTICADO (enum de dominio credencializada y "
+                        "post-explotación tras un (Pwn3d!)): aporta -u/-p (o -H) para cubrirlo.")
     gaps += list(extra or [])
     if not gaps:
         return None
@@ -1289,6 +1298,89 @@ def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, 
     findings += [g if isinstance(g, tuple) else ("info", g) for g in gaps]
     return {"proto": "coverage", "title": "Cobertura — qué NO se comprobó", "ports": [], "steps": [],
             "findings": findings, "next": [], "missing": [], "phase": "coverage"}
+
+
+_CMS_TOOLS = ("wpscan", "joomscan", "droopescan")
+
+
+def _creds_confirmed(footprints):
+    """¿Alguna credencial APORTADA quedó confirmada (de este run o recargada de un --resume)? Los
+    footprints 'creds_provided' solo marcan «alta»/«critica» tras un login real."""
+    for f in footprints:
+        if f.get("_valid_cred") or f.get("_valid_cred_hash"):
+            return True
+        if f.get("phase") == "creds_provided" and any(s in ("alta", "critica") for s, _t in f.get("findings", [])):
+            return True
+    return False
+
+
+def _coverage_from_run(args, services, footprints, domains=(), vulns=None, udp_ok=False, udp_why="",
+                       ffuf_ran=False, creds_given=False, gaps=()):
+    """Ledger de cobertura a partir de lo que de VERDAD corrió (pasos ejecutados, credenciales
+    confirmadas, fases caídas), no de los flags. `gaps`: huecos concretos ya recogidos por run_one."""
+    ran, texts, web_fps = set(), [], []
+    for f in footprints:
+        for st in f.get("steps", []):
+            parts = str(st.get("cmd", "")).split(None, 1)
+            if parts:
+                ran.add(Path(parts[0]).name)
+        texts += [str(t) for _s, t in f.get("findings", [])]
+        if f.get("proto") == "web" and not f.get("failed"):
+            web_fps.append(f)
+
+    def _had(*prefixes):
+        return any(t.startswith(prefixes) for t in texts)
+    cms = any(t in ran for t in _CMS_TOOLS) or _had("WPScan ", "JoomScan ", "droopescan ")
+    if not cms and args.cms_scan:        # pedido y sin CMS detectado: no hay nada que lanzar
+        cms = bool(web_fps) and not any(m in _CMS_TOOLS for f in web_fps for m in f.get("missing", []))
+    requested = [flag for flag, on in (("--crawl", args.crawl), ("--nikto", args.nikto),
+                                       ("--cms-scan", args.cms_scan), ("--nuclei", args.nuclei)) if on]
+    if args.no_fuzz:
+        fuzz_why = "Quita --no-fuzz."
+    elif not shutil.which("ffuf"):
+        fuzz_why = "Motivo: ffuf no está instalado."
+    else:
+        fuzz_why = "Motivo: ffuf no llegó a ejecutarse (sin wordlist o interrumpido)."
+
+    extra = list(gaps)
+    for f in footprints:
+        if f.get("failed"):
+            extra.append(("media", f"{f['title']}: NO se comprobó (ver su sección)."))
+    for label in getattr(_TLS, "failed_phases", []):
+        extra.append(("media", f"La fase «{label}» FALLÓ: NO se comprobó (traza en error.log). "
+                               "Repite con --resume."))
+    if args.port:
+        extra.append(f"Solo se escanearon los puertos de --port ({args.port}): el resto sin mirar.")
+    elif args.top:
+        extra.append("Solo se escanearon los 1000 puertos TCP más comunes (--top): el resto sin mirar.")
+    if args.no_scripts:
+        extra.append("Sin scripts NSE (--no-scripts): enumeración y vulnerabilidades que detecta nmap "
+                     "sin comprobar.")
+    elif not args.aggressive:
+        extra.append("Sin scripts NSE de vulnerabilidades (Fase 2b desactivada).")
+    if args.no_banner:
+        extra.append("Sin banner grabbing (--no-banner).")
+    if (args.no_footprint or args.default_creds) and not any(f.get("phase") == "footprint" for f in footprints):
+        extra.append("No se hizo el footprint por protocolo (SMB/LDAP/web/…): quita --no-footprint"
+                     + ("/--default-creds." if args.default_creds else "."))
+    if args.no_creds and not any(f.get("phase") == "creds_default" for f in footprints):
+        extra.append("No se probaron credenciales por defecto (--no-creds).")
+    if args.no_searchsploit:
+        extra.append("No se buscaron exploits conocidos con searchsploit.")
+    elif vulns is None and not any(x.startswith("searchsploit") for x in getattr(_TLS, "failed_phases", [])):
+        extra.append("No se buscaron exploits conocidos: searchsploit no está instalado.")
+    if web_fps and args.no_vhost_fuzz and not args.no_fuzz and domains:
+        extra.append("Sin fuzzing de vhosts (--no-vhost-fuzz).")
+    if args.no_userenum and is_domain_controller(services):
+        extra.append("Sin enumeración de usuarios por Kerberos (--no-userenum).")
+    if args.no_loot and any(f.get("proto") == "smb" for f in footprints):
+        extra.append("No se revisó el contenido de los shares legibles (--no-loot).")
+
+    return _coverage_ledger(services, has_creds=_creds_confirmed(footprints), crawl="katana" in ran,
+                            nikto="nikto" in ran or _had("Nikto "), cms_scan=cms,
+                            nuclei="nuclei" in ran or _had("Nuclei "), fuzz=ffuf_ran or _had("ffuf "),
+                            udp=udp_ok, extra=extra, udp_why=udp_why, creds_given=creds_given,
+                            requested=requested, fuzz_why=fuzz_why)
 
 
 # ───────────────────── Reasoner de caminos AD (grafo de ataque, v2.12.0) ─────────────────────
@@ -12974,6 +13066,22 @@ def fp_gitdaemon(ip, ports, services, host, deep):
     return res
 
 
+def _footprint_failed(out, proto, ports, exc, base):
+    """Un footprint que revienta deja constancia EN EL INFORME, no solo en pantalla: sección propia
+    marcada `failed` → la fase queda «footprint:parcial» y --resume la reintenta."""
+    if base is None:
+        warn(f"footprint {proto} falló: {exc}")
+    else:
+        _phase_fail(f"footprint {proto}", exc, base, record=False)   # el ledger ya lee la marca `failed`
+    fpr = _fp(proto, f"{proto.upper()} — footprint FALLIDO", ports)
+    fpr["failed"] = True
+    fpr["findings"].append(("media",
+        f"{proto.upper()} (puerto {', '.join(map(str, sorted(ports)))}): el footprint FALLÓ "
+        f"({type(exc).__name__}: {sanitize(str(exc))[:200]}) — NO se comprobó; repite con --resume "
+        "(traza en error.log)."))
+    out.append(fpr)
+
+
 def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=None, has_creds=False,
                        no_vhost_fuzz=False, vhost_wordlist=None):
     """Agrupa los puertos abiertos por protocolo y lanza su footprint una sola vez.
@@ -13209,7 +13317,7 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
                     "en Asterisk/FreePBX, credenciales por defecto o secretos SIP débiles (toll fraud)"))
                 out.append(_s)
         except Exception as e:                     # un protocolo que peta no tumba el resto
-            warn(f"footprint {proto} falló: {e}")
+            _footprint_failed(out, proto, [p["port"] for p in ports], e, base)
     # Web: no entra en los buckets (classify lo deja para el fuzzing), se trata aparte.
     # Solo el pase RÁPIDO (fp_web_fast) — nikto/nuclei/cms-scan/crawl van en
     # footprint_web_slow(), llamada aparte desde run_one DESPUÉS del informe preliminar.
@@ -13220,11 +13328,12 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
             out.append(res)
             whatweb_cache[p["port"]] = whatweb_out
         except Exception as e:
-            warn(f"footprint web {p['port']} falló: {e}")
+            _footprint_failed(out, "web", [p["port"]], e, base)
     return out, whatweb_cache
 
 
-def footprint_web_slow(ip, webs_fp, footprints, whatweb_cache, host, deep, hostname=None, seeds_by_port=None):
+def footprint_web_slow(ip, webs_fp, footprints, whatweb_cache, host, deep, hostname=None, seeds_by_port=None,
+                       base=None):
     """Lanza los escáneres web LENTOS y opt-in (fp_web_slow: nikto/nuclei/cms-scan/
     crawl) sobre los footprints 'web' que ya dejó footprint_services() (pase rápido)
     — llamada DESPUÉS de que el informe HTML preliminar se haya escrito, para no
@@ -13242,7 +13351,10 @@ def footprint_web_slow(ip, webs_fp, footprints, whatweb_cache, host, deep, hostn
             fp_web_slow(ip, p, res, whatweb_cache.get(p["port"], ""), host, deep, hostname=hostname,
                         extra_urls=(seeds_by_port or {}).get(p["port"]))
         except Exception as e:
-            warn(f"footprint web (escáneres lentos) {p['port']} falló: {e}")
+            if base is None:
+                warn(f"footprint web (escáneres lentos) {p['port']} falló: {e}")
+            else:
+                _phase_fail(f"escáneres web :{p['port']}", e, base)
 
 
 # ═══════════════════════ Credenciales por defecto (Fase 5c) ═══════════════════════
@@ -23815,7 +23927,8 @@ def _reuse_prev_phase(prev_phases, phase, off_by_flag, need_fresh=False):
     lo ya obtenido se perdía para siempre. Solo `need_fresh` (nikto/nuclei/… necesitan el whatweb
     recién hecho) fuerza repetir, y únicamente si la fase corre de verdad (no está desactivada)."""
     if phase not in prev_phases:
-        return False
+        # Fase a medias («x:parcial»): se REINTENTA; solo si este run la desactiva se conserva lo que hay
+        return off_by_flag and f"{phase}:parcial" in prev_phases
     return off_by_flag or not need_fresh
 
 
@@ -25363,12 +25476,14 @@ def target_folders(targets):
     return folders
 
 
-def _phase_fail(label, exc, base):
+def _phase_fail(label, exc, base, record=True):
     """Una fase (footprint/creds/searchsploit/web-lento) petó: se avisa, se guarda la traza en
     error.log y el run SIGUE — así una tool que revienta en una fase no deja sin informe FINAL
     ni mata las fases siguientes (antes la excepción subía a _run_one_guarded y solo quedaba el
     preliminar). El informe saldrá con los datos parciales que haya."""
     err(f"fase «{label}» falló: {exc} — sigo con el resto; el informe saldrá con lo que haya")
+    if record:   # el ledger de cobertura la listará como NO comprobada
+        _TLS.__dict__.setdefault("failed_phases", []).append(label)
     try:
         with open(base / "error.log", "a", encoding="utf-8") as fh:
             fh.write(f"\n{datetime.now():%Y-%m-%d %H:%M:%S}  [fase {label}]\n{traceback.format_exc()}")
@@ -25498,6 +25613,7 @@ def run_one(ip, name, args, folder=None):
     _TLS.nmap_fresh_scan = False   # _nmap_run lo pone a True si --resume tuvo que re-escanear de verdad
     _TLS.nmap_problems = {}        # tag de escaneo → timeout/código de salida (ver _scan_problem)
     scan_gaps = []                 # lo que NO se llegó a comprobar (alimenta el ledger de cobertura)
+    _TLS.failed_phases = []        # fases que reventaron (ver _phase_fail)
     prev = _load_prev_findings(base) if args.resume else None
 
     forced_ports = _parse_ports(args.port) if args.port else None
@@ -25552,6 +25668,9 @@ def run_one(ip, name, args, folder=None):
              "— reintento solo con los puertos web habituales (80, 443, 8080, 8443).")
         ports = fast_ports(ip, nmapdir, args.min_rate, args.top, stealth=args.stealth,
                            source_port=args.source_port, ports=[80, 443, 8080, 8443], tunnel=args.tunnel, tag="fast_web")
+        if ports:
+            scan_gaps.append(("media", "El barrido de puertos no devolvió nada: SOLO se miraron 80/443/8080/8443. "
+                                       "El resto de puertos está SIN comprobar (revisa VPN/filtrado y repite)."))
     if not ports:
         warn("No hay puertos abiertos (o el host filtra todo).")
         return
@@ -25728,13 +25847,19 @@ def run_one(ip, name, args, folder=None):
     # este mismo run) saque la lista de usuarios primero — ver fp_kerberos(has_creds=...).
     _win = _target_is_windows(services, host)   # Windows: usuarios case-insensitive → no dupliques Fiona/fiona
     pcreds = parse_provided_creds(args, windows=_win)
+    pcreds_given = bool(pcreds)   # antes de que el camino 'bulk' vacíe la lista
     footprints, whatweb_cache = [], {}
     footprint_ok = searchsploit_ok = creds_default_ok = cve_ok = False
+    footprint_partial = False   # algún protocolo falló → «footprint:parcial» (--resume lo reintenta)
+
+    def _prev_footprint_phase():
+        return [_norm_fp(f) for f in (prev.get("footprints", []) if prev else []) if f.get("phase") == "footprint"]
     will_need_fresh_whatweb = NIKTO or NUCLEI or CMS_SCAN or CRAWL   # necesitan el whatweb_cache recién hecho de footprint_services, no el de un run viejo
     _fp_off = args.no_footprint or args.default_creds
     if _reuse_prev_phase(prev_phases, "footprint", _fp_off, will_need_fresh_whatweb):
-        footprints = [_norm_fp(f) for f in prev.get("footprints", []) if f.get("phase") == "footprint"]
-        footprint_ok = True
+        footprints = _prev_footprint_phase()
+        footprint_ok = "footprint" in prev_phases
+        footprint_partial = not footprint_ok
     elif not _fp_off:
         try:
             footprints, whatweb_cache = footprint_services(ip, services, host, extra_dom, args.aggressive, webs_fp,
@@ -25743,9 +25868,17 @@ def run_one(ip, name, args, folder=None):
                                                             vhost_wordlist=args.vhost_wordlist)
             for f in footprints:
                 f["phase"] = "footprint"
-            footprint_ok = True
+            if resume_reuse_ok:   # lo que falla ahora pero salió bien la otra vez se conserva
+                _ok_prev = {(f["proto"], tuple(f["ports"])): f for f in _prev_footprint_phase() if not f.get("failed")}
+                footprints = [_ok_prev.get((f["proto"], tuple(f["ports"])), f) if f.get("failed") else f
+                              for f in footprints]
+            footprint_partial = any(f.get("failed") for f in footprints)
+            footprint_ok = not footprint_partial
         except Exception as e:
             _phase_fail("footprinting", e, base)
+            if resume_reuse_ok:
+                footprints = _prev_footprint_phase()
+                footprint_partial = bool(footprints)
 
     # Fase 5b — búsqueda de exploits conocidos (searchsploit, offline). No depende
     # del footprint/credenciales (solo lee 'services'), así que va aquí, justo tras
@@ -25922,27 +26055,6 @@ def run_one(ip, name, args, folder=None):
             footprints.append(_adp_fp)
     except Exception as e:
         _phase_fail("reasoner de caminos AD", e, base)
-    # Ledger de cobertura ('ausente ≠ limpio'): qué NO se comprobó y por qué (fase opt-in off,
-    # barrido omitido, sin credencial) — para que un informe con pocos hallazgos no se lea como
-    # 'objetivo limpio'. Otro footprint meta; se añade antes de render_footprint para que viaje al
-    # informe/JSON como una sección propia.
-    # Si un escáner web ya dejó hallazgos (de este run o recargados de un --resume anterior), NO lo
-    # marques como "no lanzado": el flag del run ACTUAL puede estar en False tras un --resume aunque
-    # el escaneo se hiciera antes — así se evita la contradicción "Nikto 80: 19 ítems" + "No se lanzó
-    # nikto" en el MISMO informe (H4). Se deriva de prefijos estables de cada finding.
-    _fnd_txt = [str(t) for fp in footprints for _s, t in fp.get("findings", [])]
-    _cov_fp = _coverage_ledger(services,
-                               has_creds=bool(args.user or args.user_list or args.creds_file),
-                               crawl=CRAWL,
-                               nikto=NIKTO or any(t.startswith("Nikto ") for t in _fnd_txt),
-                               cms_scan=CMS_SCAN or any(t.startswith("WPScan ") for t in _fnd_txt),
-                               nuclei=NUCLEI or any(t.startswith("Nuclei ") for t in _fnd_txt),
-                               fuzz=(not args.no_fuzz) or any(t.startswith("ffuf ") for t in _fnd_txt),
-                               udp=bool(want_udp and is_root() and not udp_problem),   # lo que se HIZO, no el flag
-                               extra=scan_gaps,
-                               udp_why="el barrido UDP no terminó" if udp_problem else "")
-    if _cov_fp:
-        footprints.append(_cov_fp)
     render_footprint(footprints)
 
     # Se guarda en findings.json (ver write_reports) para que un futuro --resume sepa qué
@@ -25952,6 +26064,8 @@ def run_one(ip, name, args, folder=None):
     phases_done = []
     if footprint_ok:
         phases_done.append("footprint")
+    elif footprint_partial:
+        phases_done.append("footprint:parcial")
     if searchsploit_ok:
         phases_done.append("searchsploit")
     if cve_ok:
@@ -26084,6 +26198,7 @@ def run_one(ip, name, args, folder=None):
     # primero, pero solo veían '/': lo que vive en un directorio no enlazado (el /cgi-bin/ de Shocker)
     # quedaba fuera de nuclei/katana. Con el fuzzing EN VIVO en report.html ya no hay que esperar para
     # verlo, y un Ctrl-C durante ffuf corta SOLO el fuzzing (conserva lo hallado) y el run sigue.
+    port_live = {}   # puerto → _FuzzLive: estado EN VIVO del fuzzing de ese puerto
     try:
         _fuzz_on = bool(not args.no_fuzz and webs and shutil.which("ffuf"))
         wls, ext = [], None
@@ -26108,7 +26223,6 @@ def run_one(ip, name, args, folder=None):
                 # Hallazgos accionables igual que cualquier otro hallazgo — antes ffuf solo
                 # rellenaba la tabla pasiva de 'Fuzzing web/vhosts', invisible ahí.
                 by_port_web = {fpr["ports"][0]: fpr for fpr in footprints if fpr["proto"] == "web"}
-                port_live = {}               # puerto → _FuzzLive: estado EN VIVO del fuzzing de ese puerto
 
                 def _publish_port(p, live):
                     """(con fuzz_lock tomado) Vuelca el estado en vivo de un puerto a web_hits + los
@@ -26259,7 +26373,7 @@ def run_one(ip, name, args, folder=None):
                      ", ".join(f":{k} +{len(v)} URL(s)" for k, v in _seeds.items()))
             try:
                 footprint_web_slow(ip, webs_fp, footprints, whatweb_cache, host, args.aggressive,
-                                   hostname=extra_dom, seeds_by_port=_seeds)
+                                   hostname=extra_dom, seeds_by_port=_seeds, base=base)
                 render_footprint([f for f in footprints if f["proto"] == "web"])
             except Exception as e:
                 _phase_fail("escáneres web (nikto/nuclei/cms/crawl)", e, base)
@@ -26373,6 +26487,19 @@ def run_one(ip, name, args, folder=None):
         # Fase 8 — informe DEFINITIVO: se escribe SIEMPRE, aun si el fuzzing se
         # interrumpe (Ctrl-C) o un comando peta — nunca te quedas sin informe. La
         # excepción, si la hubo, se re-propaga sola a main() al salir del finally.
+        # Ledger de cobertura ('ausente ≠ limpio'): AL FINAL, con lo que de verdad corrió.
+        try:
+            footprints[:] = [f for f in footprints if f.get("phase") != "coverage"]
+            _cov_fp = _coverage_from_run(args, services, footprints, domains=domains, vulns=vulns,
+                                         udp_ok=bool(want_udp and is_root() and not udp_problem),
+                                         udp_why="el barrido UDP no terminó" if udp_problem else "",
+                                         ffuf_ran=bool(port_live), creds_given=bool(pcreds_given),
+                                         gaps=scan_gaps)
+            if _cov_fp:
+                footprints.append(_cov_fp)
+                render_footprint([_cov_fp])
+        except Exception as e:
+            _phase_fail("ledger de cobertura", e, base)
         _write_report(preliminary=False)
         chown_results(base)   # si se corrió con sudo, devuelve los ficheros al usuario real
         # Resumen final SIEMPRE (éxito, Ctrl-C o fallo): lo esencial de un vistazo y por dónde
