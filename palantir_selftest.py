@@ -1827,6 +1827,56 @@ def _selftest_impl():
     assert any(s == "media" and "anónimo" in t for s, t in _ftp_an["findings"]), _ftp_an["findings"]
     assert not any("credencial por defecto válida" in t for _s, t in _ftp_an["findings"]), _ftp_an["findings"]
 
+    # TEMA 7 (NetExec): _cc_nxc(local_auth=True) — 'sa' en MSSQL es SIEMPRE una cuenta SQL nativa,
+    # nunca de dominio (nxc/mssql.py: 'conn.login(..., not self.args.local_auth)', confirmado en el
+    # código fuente real) — sin '--local-auth' nxc la autentica como Windows auth y ninguna
+    # contraseña por defecto de 'sa' llegaba a probarse de verdad. Con local_auth=True debe salir
+    # '--local-auth' y NUNCA '-d' (aunque se pase domain: ambos expresan lo mismo, auth local).
+    _ccla_cmds = []
+    def _fake_ccla(cmd, timeout=None, **kw):
+        _ccla_cmds.append(cmd)
+        return 0, "MSSQL 10.0.0.9 1433 SQL01 [+] SQL01\\sa:sa"
+    globals()["run_capture"] = _fake_ccla
+    try:
+        _ccla_res = _fp("mssql", "MSSQL", [1433])
+        _ccla_hit = _cc_nxc(_ccla_res, "FAKE_NXC", "mssql", "10.0.0.9", [("sa", "sa", "sa/sa")],
+                           domain="INLANEFREIGHT", local_auth=True)
+    finally:
+        globals()["run_capture"] = _real_rc_gm
+    assert _ccla_hit == ("sa", "sa", "sa/sa"), _ccla_hit
+    assert "--local-auth" in _ccla_cmds[0], _ccla_cmds[0]
+    assert "-d" not in _ccla_cmds[0], _ccla_cmds[0]
+    # sin local_auth (comportamiento de siempre para el resto de protocolos): sigue sin '--local-auth'
+    # y SÍ lleva '-d' si se pasa domain.
+    _ccla_cmds2 = []
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (_ccla_cmds2.append(cmd), (0, "SMB 10.0.0.1 445 WIN [-] no"))[1]
+    try:
+        _cc_nxc(_fp("smb", "SMB", [445]), "FAKE_NXC", "smb", "10.0.0.1",
+               [("Administrator", "", "Administrator sin contraseña")], domain="WORKGROUP")
+    finally:
+        globals()["run_capture"] = _real_rc_gm
+    assert "--local-auth" not in _ccla_cmds2[0] and "-d" in _ccla_cmds2[0], _ccla_cmds2[0]
+
+    # cc_mssql (cableo completo): local_auth=True en el intento Y en el next-step sugerido, que
+    # además debe llevar '--port' cuando la instancia no está en el 1433 por defecto (antes ambos
+    # se ignoraban: ni el intento con 'sa' entraba nunca, ni el comando sugerido servía de verdad).
+    _real_nxcbin_ccmq = nxc_bin
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    _ccmq_cmds = []
+    def _fake_ccmssql(cmd, timeout=None, **kw):
+        _ccmq_cmds.append(cmd)
+        if cmd[1:3] == ["mssql", "10.0.0.9"] and "-u" in cmd and cmd[cmd.index("-u") + 1] == "sa" and cmd[cmd.index("-p") + 1] == "":
+            return 0, "MSSQL 10.0.0.9 14330 SQL01 [+] SQL01\\sa: (Pwn3d!)"
+        return 1, "MSSQL 10.0.0.9 14330 SQL01 [-] SQL01\\sa: STATUS_LOGON_FAILURE"
+    globals()["run_capture"] = _fake_ccmssql
+    try:
+        _ccmq_res = cc_mssql("10.0.0.9", [{"port": 14330}], False, domain="INLANEFREIGHT")
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _real_nxcbin_ccmq, _real_rc_gm
+    assert any("--local-auth" in c and "--port" in c and "14330" in c for c in _ccmq_cmds), _ccmq_cmds
+    assert any("--local-auth" in n and "--port 14330" in n for n in _ccmq_res["next"]), _ccmq_res["next"]
+    assert any(s == "critica" and "administrador" in t.lower() for s, t in _ccmq_res["findings"]), _ccmq_res["findings"]
+
     # ── SSH: enumeración post-auth de solo lectura (sudo -l/SUID/SGID/capabilities/cron) ──────
     # Linux era donde palantir tenía menos peso: SMB/LDAP ya encadenaban --shares/--users/roasting
     # tras una credencial válida, pero SSH se quedaba SOLO con el login — ver _ssh_post_enum.
@@ -4834,6 +4884,12 @@ def _selftest_impl():
     # _cred_use_cmd: USO de una credencial VÁLIDA según protocolo — forma correcta por servicio.
     assert _cred_use_cmd("winrm", "10.0.0.1", "admin", "P@ss").startswith("evil-winrm -i 10.0.0.1 -u admin -p P@ss")
     assert _cred_use_cmd("winrm", "10.0.0.1", "admin", "aabbcc", is_hash=True).startswith("evil-winrm -i 10.0.0.1 -u admin -H aabbcc")
+    # puerto no-estándar (TEMA 7, "puertos fijos en comandos sugeridos"): antes se ignoraba por
+    # completo aquí (el próximo-paso de una credencial YA CONFIRMADA), a diferencia de fp_winrm
+    # (el footprint SIN credencial), que ya lo hacía bien — mismo patrón '-S'/'-P' que ese.
+    assert _cred_use_cmd("winrm", "10.0.0.1", "admin", "P@ss", port=5986) == "evil-winrm -i 10.0.0.1 -S -u admin -p P@ss   # shell interactiva por WinRM con la credencial confirmada"
+    assert _cred_use_cmd("winrm", "10.0.0.1", "admin", "P@ss", port=15985) == "evil-winrm -i 10.0.0.1 -P 15985 -u admin -p P@ss   # shell interactiva por WinRM con la credencial confirmada"
+    assert _cred_use_cmd("winrm", "10.0.0.1", "admin", "P@ss", port=5985) == _cred_use_cmd("winrm", "10.0.0.1", "admin", "P@ss")   # puerto por defecto: igual que sin pasarlo
     # _cred_use_cmd(use_krb=True, winrm): nxc winrm NO sabe hablar Kerberos (ver
     # _winrm_ntlm_only_indeterminate) — sugerir 'nxc winrm … -k' sería un next-step roto (SIEMPRE
     # falla con 'only support NTLM'). evil-winrm SÍ, vía ticket (confirmado en vivo, HTB Voleur):
