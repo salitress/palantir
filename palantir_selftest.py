@@ -8622,6 +8622,20 @@ def _selftest_impl():
     _bd_md = build_markdown("10.0.0.6", [], {}, _bd_fp, [], [], {}, [], None, "2026-01-01 00:00")
     assert "- **[manual]** `python3 s.py h` — paso MANUAL" in _bd_md and "- **[plantilla]** `coercer -l TU_IP`" in _bd_md
 
+    # Credenciales por defecto: un comando que el bloque anónimo ya lanzó (con el mismo resultado) no
+    # se repite, aunque cambie el entrecomillado.
+    _rep_fps = [
+        {"proto": "smb", "title": "SMB", "ports": [445], "findings": [], "next": [], "missing": [],
+         "steps": [{"cmd": "nxc smb h -u 'guest' -p ''", "ok": False, "output": "", "note": ""}]},
+        {"proto": "creds-smb", "title": "Credenciales por defecto — SMB", "ports": [445], "findings": [],
+         "next": [], "missing": [],
+         "steps": [{"cmd": "nxc smb h -u guest -p ''", "ok": False, "output": "", "note": ""},
+                   {"cmd": "nxc smb h -u admin -p admin", "ok": False, "output": "", "note": ""}]}]
+    _rep_h = build_html("10.0.0.6", [], {}, _rep_fps, [], [], {}, [], None, "2026-01-01 00:00")
+    assert _rep_h.count("-u guest -p") == 0 and "-u admin -p admin" in _rep_h, _rep_h.count("guest")
+    assert "1 comando ya ejecutado arriba" in _rep_h
+    assert _step_key({"cmd": "a 'b c'", "ok": True}) == _step_key({"cmd": 'a "b c"', "ok": True})
+
     # _html_steps: solo colapsa si TODOS los pasos fallaron; con al menos 1 éxito, se ve entero
     assert "attempts" not in _html_steps(
         [{"cmd": "a", "ok": True, "output": "", "note": ""}, {"cmd": "b", "ok": False, "output": "", "note": ""}],

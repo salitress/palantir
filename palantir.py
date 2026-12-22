@@ -22788,6 +22788,15 @@ def _html_ports_table(services):
             + "".join(rows) + "</table>")
 
 
+def _step_key(st):
+    """Identidad de un paso ejecutado, sin depender del entrecomillado (-u 'guest' == -u guest)."""
+    try:
+        words = tuple(shlex.split(st["cmd"]))
+    except ValueError:
+        words = (st["cmd"],)
+    return words, bool(st["ok"])
+
+
 def _html_footprint_sections(footprints):
     fp_html, fp_toc = [], []
     _seen_next = set()   # #37: colapsa next-steps casi-duplicados en TODO el cuerpo (1ª aparición gana)
@@ -22800,11 +22809,22 @@ def _html_footprint_sections(footprints):
             if not fpr:
                 continue
             nf += len(fpr["findings"])
+            steps, repeated = fpr["steps"], 0
+            if kind == "default" and g["anon"]:
+                # La sesión nula/invitado de «credenciales por defecto» repite comandos que el
+                # bloque anónimo de arriba ya lanzó, con el mismo resultado: no se pintan dos veces.
+                done = {_step_key(st) for st in g["anon"]["steps"]}
+                steps = [st for st in steps if _step_key(st) not in done]
+                repeated = len(fpr["steps"]) - len(steps)
             # Lo que más ruido da cuando no encuentra nada (sesión nula/creds por defecto que
             # no abrieron ninguna puerta) se pliega — lo aportado SIEMPRE se muestra entero.
             # group=True: agrupa por credencial (generales, luego user por user).
             inner = _html_findings_block(fpr["findings"], group=True)
-            inner += _html_steps(fpr["steps"], collapsible=(kind != "provided"))
+            inner += _html_steps(steps, collapsible=(kind != "provided"))
+            if repeated:
+                inner += (f'<p class="miss">{repeated} comando{"s" if repeated != 1 else ""} ya '
+                          f'ejecutado{"s" if repeated != 1 else ""} arriba (mismo resultado): no se '
+                          f'repite{"n" if repeated != 1 else ""}.</p>')
             if fpr["next"]:
                 # #37: salta un next-step cuyo comando (sin el comentario inline) ya salió en una
                 # sección anterior del informe — evita ver el MISMO comando repetido por protocolo.
