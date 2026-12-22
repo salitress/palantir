@@ -3514,6 +3514,35 @@ def _selftest_impl():
         globals()["run_capture"] = _real_rc_bk
     assert _bk_hits == [] and any("INCOMPLETO" in t for _s, t in _bk["findings"]), _bk["findings"]
 
+    # TEMA 7 (NetExec): un spray en bloque rechazado por NTLM restringido/deshabilitado en el DC
+    # (STATUS_NOT_SUPPORTED, GPO 'Restrict NTLM') no debe leerse como "0 combinaciones válidas" —
+    # antes pasaba en SILENCIO, indistinguible de un spray limpio sin resultados. Se informa y se
+    # deja el comando MANUAL con '-k' (nunca se reintenta solo: doblaría los intentos sin que el
+    # operador lo decida).
+    _real_rc_bkntlm = run_capture
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, (
+        "SMB  1.2.3.4  445  DC  [-] voleur.htb\\u1:p1 STATUS_NOT_SUPPORTED (The request is not supported.)\n"
+        "SMB  1.2.3.4  445  DC  [-] voleur.htb\\u1:p2 STATUS_NOT_SUPPORTED (The request is not supported.)\n"))
+    try:
+        _bkn = _fp("smb", "SMB", [445])
+        _bkn_hits = _nxc_bulk(_bkn, "smb", "1.2.3.4", 445, 445, ["u1"], ["p1", "p2"], False, "FAKE_NXC", False, False,
+                              domain="voleur.htb")
+    finally:
+        globals()["run_capture"] = _real_rc_bkntlm
+    assert _bkn_hits == [], _bkn_hits
+    assert any(s == "media" and "STATUS_NOT_SUPPORTED" in t and "NTLM restringido" in t for s, t in _bkn["findings"]), _bkn["findings"]
+    assert any("-k" in n and "users.txt" in n for n in _bkn["next"]), _bkn["next"]
+    # con --local-auth (cuenta LOCAL, sin dominio/Kerberos de por medio): el mismo texto de salida
+    # NO debe generar este hallazgo (_ntlm_restricted_indeterminate lo filtra el llamante).
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, (
+        "SMB  1.2.3.4  445  DC  [-] u1:p1 STATUS_NOT_SUPPORTED (The request is not supported.)\n"))
+    try:
+        _bkn2 = _fp("smb", "SMB", [445])
+        _nxc_bulk(_bkn2, "smb", "1.2.3.4", 445, 445, ["u1"], ["p1"], False, "FAKE_NXC", False, True)
+    finally:
+        globals()["run_capture"] = _real_rc_bkntlm
+    assert not any("NTLM restringido" in t for _s, t in _bkn2["findings"]), _bkn2["findings"]
+
     # #33: kerbrute userenum cortado por timeout (rc=None, salida parcial) marca el hallazgo como
     # '(PARCIAL …)' en vez de presentar la lista como completa.
     _real_kb_b, _real_kb_wl, _real_kb_to = _kerbrute_bin, _userenum_wordlist, _kerbrute_timeout

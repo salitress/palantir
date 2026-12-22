@@ -20336,6 +20336,28 @@ def _nxc_bulk(res, np, ip, port, dp, bulk_users, bulk_passwords, no_bf, nxc, is_
         # sobre el túnel se leía como un barrido completo sin resultados.
         res["findings"].append(("media", f"{np.upper()}: el spray en bloque ({n} combinaciones) NO "
             f"terminó (timeout {timeout}s) — resultado INCOMPLETO; relánzalo a mano o reduce la lista"))
+    elif not hits and not local_auth and _ntlm_restricted_indeterminate(np, out or ""):
+        # NTLM restringido/deshabilitado en el DC (GPO 'Restrict NTLM', ver
+        # _ntlm_restricted_indeterminate): el DC rechaza el lote ENTERO con STATUS_NOT_SUPPORTED
+        # ANTES de comprobar ninguna contraseña — "0 aciertos" aquí NO significa "ninguna
+        # combinación es válida", significa que el lote nunca llegó a probarse por NTLM (antes
+        # pasaba en silencio, indistinguible de un spray limpio sin resultados). Palantir NO
+        # reintenta el lote entero por Kerberos solo (doblaría de golpe los intentos contra las
+        # MISMAS cuentas sin que el operador lo decida — mismo criterio de lockout-safety que el
+        # resto de _creds_enum/_kerberos_fallback, que solo auto-reintenta 1 credencial a la vez);
+        # se avisa y se deja el comando concreto para que el operador decida relanzarlo.
+        res["findings"].append(("media",
+            f"{np.upper()}: el spray en bloque ({n} combinaciones) fue rechazado con STATUS_NOT_SUPPORTED "
+            "— NTLM restringido/deshabilitado en el DC, NO \"ninguna combinación es válida\": el lote "
+            "ni llegó a comprobarse por NTLM. Repite por Kerberos si quieres seguir probando estas MISMAS "
+            "combinaciones (no son intentos nuevos, solo cambia de transporte)"))
+        _kcmd = f"{nxc} {np} {ip} -u <users.txt> {sec_flag} <pass.txt> --continue-on-success -k"
+        if no_bf:
+            _kcmd += " --no-bruteforce"
+        if port and dp and port != dp:
+            _kcmd += f" --port {port}"
+        res["next"].append(_kcmd + "   # reintento MANUAL por Kerberos de las MISMAS combinaciones (NTLM "
+                            "restringido en el DC); krb5.conf propio primero (ver maybe_setup_krb5)")
     return hits
 
 
