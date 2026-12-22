@@ -12776,4 +12776,50 @@ def _selftest_impl():
                 assert _load_prev_findings(Path(_td)) is None
             assert "corrupto" in _out10.getvalue(), _out10.getvalue()
 
+    # E8 + N8: si no se escanea → False (rc 1) y el informe viejo queda marcado; error.log es del run actual
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td)
+        assert _r is not False and "last_run_failed" not in _d
+        (_b / "error.log").write_text("fallo de un run antiguo\n")
+        for _fp8 in (lambda *a, **k: [], lambda *a, **k: None):
+            _r, _b, _d = _run_fake(_td, argv=["--port", "81"], over={"fast_ports": _fp8})
+            assert _r is False and _d["ports"] and _d["last_run_failed"]["reason"], (_r, _d.get("last_run_failed"))
+            for _doc8 in ("report.html", "report.md"):
+                _t8 = (_b / _doc8).read_text(encoding="utf-8")
+                assert _t8.count(_STALE_MARK) == 2 and "NO completó el escaneo" in _t8, _doc8
+        assert not (_b / "error.log").exists()
+        assert "run antiguo" in (_b / "error.log.anterior").read_text()
+        with _ctxn.redirect_stdout(_ion.StringIO()):
+            write_index(_td)
+        assert "NO completó" in (Path(_td) / "index.html").read_text(encoding="utf-8")
+        _r, _b, _d = _run_fake(_td)          # un run completo lo reescribe entero, sin marca
+        assert "last_run_failed" not in _d and _STALE_MARK not in (_b / "report.html").read_text(encoding="utf-8")
+
+    with tempfile.TemporaryDirectory() as _td:     # sin informe previo: queda en error.log (y en el índice)
+        _r, _b, _d = _run_fake(_td, over={"fast_ports": lambda *a, **k: []})
+        assert _r is False and _d is None and "NO escaneado" in (_b / "error.log").read_text()
+
+    # _run_one_guarded: False si run_one dice que no escaneó o si peta (y entonces marca lo viejo)
+    _real_r1 = run_one
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td)
+        _a8 = _build_argparser().parse_args(["10.9.9.9", "-o", _td])
+
+        def _crash8(*a, **k):
+            raise RuntimeError("peta")
+        try:
+            globals()["run_one"] = lambda *a, **k: False
+            assert _run_one_guarded("10.9.9.9", "", _a8) is False
+            globals()["run_one"] = lambda *a, **k: None
+            assert _run_one_guarded("10.9.9.9", "", _a8) is True
+            (_b / "error.log").write_text("fase footprint smb\n")
+            globals()["run_one"] = _crash8
+            with _ctxn.redirect_stdout(_ion.StringIO()), _ctxn.redirect_stderr(_ion.StringIO()):
+                assert _run_one_guarded("10.9.9.9", "", _a8) is False
+        finally:
+            globals()["run_one"] = _real_r1
+        _el = (_b / "error.log").read_text()
+        assert "fase footprint smb" in _el and "RuntimeError: peta" in _el, _el
+        assert "RuntimeError" in json.loads((_b / "findings.json").read_text())["last_run_failed"]["reason"]
+
     print("selftest OK")

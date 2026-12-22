@@ -24003,6 +24003,58 @@ def _atomic_write_text(path, text):
             pass
 
 
+_STALE_MARK = "<!--palantir-stale-->"
+
+
+def _mark_stale_report(base, reason):
+    """El intento actual NO completó el escaneo: marca el informe que quede de un run anterior
+    (findings.json, report.html, report.md) para que no se lea como resultado de ahora. El siguiente
+    run completo lo reescribe entero. Si no había informe, lo deja anotado en error.log."""
+    when = f"{datetime.now():%Y-%m-%d %H:%M}"
+    note = (f"Informe ANTERIOR: el último intento ({when}) NO completó el escaneo ({reason}). "
+            "Nada de esto se ha vuelto a comprobar.")
+    marked = False
+    try:
+        data = _load_prev_findings(base)
+        if data is not None:
+            data["last_run_failed"] = {"when": when, "reason": reason}
+            _atomic_write_text(base / "findings.json", json.dumps(data, indent=2, ensure_ascii=False))
+            marked = True
+        banner = ('<div style="background:#7a1f1f;color:#fff;padding:12px 16px;font-weight:600">'
+                  f"⚠ {html.escape(note)}</div>")
+        for name, block, anchor in (("report.html", banner, "<body>"), ("report.md", f"> ⚠ **{note}**\n\n", "")):
+            doc = base / name
+            if not doc.is_file():
+                continue
+            text = re.sub(f"{_STALE_MARK}.*?{_STALE_MARK}", "", doc.read_text(encoding="utf-8"), flags=re.S)
+            block = _STALE_MARK + block + _STALE_MARK
+            _atomic_write_text(doc, text.replace(anchor, anchor + block, 1) if anchor else block + text)
+            marked = True
+        if marked:
+            warn(f"En {base} queda el informe de un run ANTERIOR: lo marco como NO actualizado.")
+        else:
+            with open(base / "error.log", "a", encoding="utf-8") as fh:
+                fh.write(f"{when}  objetivo NO escaneado: {reason}\n")
+    except (OSError, ValueError) as e:
+        warn(f"no pude marcar como antiguo el informe de {base}: {e}")
+
+
+def _rotate_error_log(base):
+    """error.log es el de ESTE run: el anterior pasa a error.log.anterior (si no, un fallo viejo seguía
+    marcando la carpeta para siempre)."""
+    try:
+        os.replace(base / "error.log", base / "error.log.anterior")
+    except OSError:
+        pass
+
+
+def _file_stamp(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
 def _load_prev_findings(base):
     """El findings.json que dejó el run anterior de este objetivo (para --resume: reutilizar
     fases ya hechas en vez de repetirlas, ver run_one()). None si no hay, está corrupto o no
@@ -24298,7 +24350,12 @@ def write_index(outdir):
         tot_ports += n_ports
         for k, v in sevs.items():
             tot_sev[k] = tot_sev.get(k, 0) + v
-        rows.append((label, folder, n_ports, sevs, data.get("generated", ""), False))
+        stamp = data.get("generated", "")
+        stale = data.get("last_run_failed") or {}
+        if stale:
+            stamp = (f"⚠ {stamp} — el intento de {stale.get('when', '?')} NO completó: "
+                     f"{stale.get('reason', '')}")
+        rows.append((label, folder, n_ports, sevs, stamp, False))
 
     n_alta_total = tot_sev.get("critica", 0) + tot_sev.get("alta", 0)
     cards = [("Objetivos", len(rows)), ("Puertos (total)", tot_ports),
@@ -25662,7 +25719,7 @@ def run_one(ip, name, args, folder=None):
     varios objetivos del mismo run comparten IP (ver target_folders)."""
     base = Path(args.outdir) / (folder or ip)
     if not _confirm_fresh_scan_overwrite(base, args):
-        return
+        return False
     # time.monotonic(), NO datetime.now(): _try_clock_sync (fp_kerberos / el reintento
     # de _kerberos_fallback tras KRB_AP_ERR_SKEW) llama a 'ntpdate' DURANTE el run, que
     # puede adelantar/atrasar el reloj del SISTEMA varias horas de golpe (visto en vivo:
@@ -25675,6 +25732,7 @@ def run_one(ip, name, args, folder=None):
     webdir.mkdir(parents=True, exist_ok=True)
     chown_dirs(base)   # bajo sudo: carpetas al usuario real YA (poder borrar/leer aunque se interrumpa)
     _harden_results_dir(base)   # 0700: los informes llevan credenciales en claro
+    _rotate_error_log(base)
     _set_commands_log(base / "commands.log")
     info(f"Resultados en {base}")
 
@@ -25703,7 +25761,8 @@ def run_one(ip, name, args, folder=None):
     ports = fast_ports(ip, nmapdir, args.min_rate, args.top, stealth=args.stealth,
                        source_port=args.source_port, ports=forced_ports, tunnel=args.tunnel)
     if ports is None:
-        return
+        _mark_stale_report(base, "la Fase 1 de nmap falló")
+        return False
     # Auto-fallback a connect scan (-sT): con root usamos SYN (-sS), pero en WSL2 mirrored
     # + VPN de HTB los SYN raw se pierden en el túnel → nmap dice "host up" con 0 puertos
     # (falso negativo). Si el SYN no encontró NADA y no estamos ya en connect/stealth,
@@ -25744,7 +25803,9 @@ def run_one(ip, name, args, folder=None):
                                        "El resto de puertos está SIN comprobar (revisa VPN/filtrado y repite)."))
     if not ports:
         warn("No hay puertos abiertos (o el host filtra todo).")
-        return
+        _mark_stale_report(base, "no se encontró ningún puerto abierto" if ports is not None
+                           else "la Fase 1 de nmap falló")
+        return False
     if len(ports) > 150:
         warn(f"{len(ports)} puertos abiertos: ¿tarpit/firewall? Revisa antes de confiar.")
 
@@ -26620,10 +26681,11 @@ def _run_one_guarded(ip, name, args, folder=None):
     """run_one con captura de excepción: si un objetivo peta, NO tumba el resto — se avisa
     y se vuelca el traceback completo a <outdir>/<folder>/error.log (antes solo salía el
     mensaje corto, imposible de depurar). KeyboardInterrupt sí se re-propaga (aborta todo).
-    Devuelve True si fue bien, False si falló."""
+    Devuelve True si fue bien, False si falló o no se pudo escanear (→ rc 1)."""
+    base = Path(args.outdir) / (folder or ip)
+    before = _file_stamp(base / "findings.json")
     try:
-        run_one(ip, name, args, folder=folder)
-        return True
+        return run_one(ip, name, args, folder=folder) is not False
     except KeyboardInterrupt:
         raise
     except Exception as e:
@@ -26631,11 +26693,13 @@ def _run_one_guarded(ip, name, args, folder=None):
         try:
             elog = Path(args.outdir) / (folder or ip) / "error.log"
             elog.parent.mkdir(parents=True, exist_ok=True)
-            elog.write_text(f"{datetime.now():%Y-%m-%d %H:%M:%S}\n{traceback.format_exc()}",
-                            encoding="utf-8")
+            with open(elog, "a", encoding="utf-8") as fh:   # conserva las fases que ya fallaron
+                fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}\n{traceback.format_exc()}")
             err(f"traceback completo en {elog}")
         except OSError as _swallowed:
             _dbg('no pude escribir error.log', _swallowed)
+        if before is not None and _file_stamp(base / "findings.json") == before:
+            _mark_stale_report(base, f"fallo interno: {type(e).__name__}")
         return False
 
 
