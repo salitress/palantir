@@ -1238,21 +1238,24 @@ def _scan_meta_footprint(ip, missing=None, fase2_truncada=False):
             f"necesariamente cerrados: probable rate-limit/flapping tras dos barridos seguidos). "
             f"Compruébalo a mano: nmap -sV -p {ml} {ip}"))
     if fase2_truncada:
+        _why = fase2_truncada if isinstance(fase2_truncada, str) else "nmap cortado por timeout"
         findings.append(("media",
-            "Escaneo: la Fase 2 (enumeración de servicios) NO terminó limpia (nmap cortado por "
-            "timeout) — este informe puede estar INCOMPLETO: léelo como parcial, no como 'no hay "
-            f"nada más'. Repite con más margen: nmap -sV -p <puertos> --host-timeout 20m {ip}"))
+            f"Escaneo: la Fase 2 (enumeración de servicios) NO terminó limpia ({_why}) — este informe "
+            "puede estar INCOMPLETO: léelo como parcial, no como 'no hay nada más'. Repite con más "
+            f"margen: nmap -sV -p <puertos> --host-timeout 20m {ip}"))
     if not findings:
         return None
     return {"proto": "scan", "title": "Escaneo / cobertura", "ports": [], "steps": [],
             "findings": findings, "next": [], "missing": [], "phase": "scanmeta"}
 
 
-def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, udp):
+def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, udp, extra=None,
+                     udp_why=""):
     """Ledger de cobertura 'ausente ≠ limpio': lista explícitamente qué NO se comprobó en este
     run y por qué (fase opt-in desactivada, barrido omitido, sin credencial), para que un
     informe con pocos hallazgos NO se lea como 'el objetivo está limpio'. Deriva de estado que
-    ya se tiene al final del run (servicios detectados + flags) — no añade tráfico ni toca la red.
+    ya se tiene al final del run (servicios detectados + lo que de verdad corrió) — no añade tráfico
+    ni toca la red. `extra`: huecos concretos de este run (texto, o (severidad, texto)).
     Es otro footprint meta, como _scan_meta_footprint: se renderiza y agrega por la vía normal.
     Devuelve None si no hay huecos que señalar (todo lo relevante se cubrió). Puro → testeable."""
     web = any(is_web(p) for p in (services or []))
@@ -1271,18 +1274,19 @@ def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, 
     if web and not nuclei:
         gaps.append("No se lanzaron las plantillas de nuclei (CVEs/exposiciones/misconfig). Actívalo con --nuclei.")
     if not udp:
-        gaps.append("No se hizo barrido UDP (SNMP/IPMI/TFTP…): servicios UDP sin cubrir. Quita "
-                    "--no-udp o corre como root.")
+        gaps.append("No se hizo barrido UDP (SNMP/IPMI/TFTP…): servicios UDP sin cubrir. "
+                    + (f"Motivo: {udp_why}." if udp_why else "Quita --no-udp o corre como root."))
     if not has_creds:
         gaps.append("No se probó el camino AUTENTICADO (enum de dominio credencializada y "
                     "post-explotación tras un (Pwn3d!)): aporta -u/-p (o -H) para cubrirlo.")
+    gaps += list(extra or [])
     if not gaps:
         return None
     findings = [("info",
         "Cobertura — 'ausente ≠ limpio': este informe recoge lo que SÍ se comprobó; lo de abajo "
         "NO se comprobó (fase desactivada, barrido omitido o sin credencial), así que no lo tomes "
         "por limpio — complétalo antes de dar el objetivo por cerrado.")]
-    findings += [("info", g) for g in gaps]
+    findings += [g if isinstance(g, tuple) else ("info", g) for g in gaps]
     return {"proto": "coverage", "title": "Cobertura — qué NO se comprobó", "ports": [], "steps": [],
             "findings": findings, "next": [], "missing": [], "phase": "coverage"}
 
@@ -1696,21 +1700,101 @@ def _mask_out(text, secret):
     return text
 
 
+def _nmap_incomplete(path):
+    """Motivo por el que el XML de nmap NO recoge un escaneo completo, o None si lo recoge (o no hay
+    fichero). Tres casos reales: (1) run() mata a nmap por timeout con SIGKILL → el XML queda SIN
+    CERRAR y no parsea; (2) <finished exit="error">; (3) --host-timeout agotado → nmap escribe
+    exit="success" pero marca el host timedout="true" y OMITE sus puertos."""
+    try:
+        text = Path(path).read_text(errors="replace")
+    except OSError:
+        return None
+    try:
+        root = ET.fromstring(_BAD_XML.sub("", text))
+    except (ET.ParseError, ValueError):
+        return "XML sin cerrar o corrupto: nmap se cortó a medias"
+    fin = root.find("./runstats/finished")
+    if fin is not None and fin.get("exit") == "error":
+        return "nmap terminó con error"
+    if any(h.get("timedout") == "true" for h in root.findall("host")):
+        return "nmap agotó --host-timeout: faltan puertos y salida de scripts"
+    return None
+
+
+def _scan_problem(tag, outfile):
+    """Problema del escaneo nmap `tag` en ESTE run (timeout/código de salida, ver _nmap_run) o, si no
+    lo hubo, lo que delate su XML (ver _nmap_incomplete; también vale para uno reutilizado)."""
+    return getattr(_TLS, "nmap_problems", {}).get(tag) or _nmap_incomplete(outfile)
+
+
+def _scan_params(argv):
+    """(puertos, scripts) de una línea de nmap. puertos: 'all' | ('top', N) | frozenset | None."""
+    ports, scripts = None, frozenset()
+    for i, tok in enumerate(argv):
+        nxt = argv[i + 1] if i + 1 < len(argv) else ""
+        if tok == "-p-":
+            ports = "all"
+        elif tok == "--top-ports":
+            ports = ("top", nxt)
+        elif tok == "-p":
+            ports = frozenset(nxt.split(","))
+        elif tok == "--script":
+            scripts = frozenset(nxt.split(","))
+    return ports, scripts
+
+
+def _cached_scan_mismatch(cmd, outfile):
+    """¿Por qué NO puede --resume reutilizar `outfile` para el comando `cmd`? None si puede. Antes
+    bastaba con que el XML parsease: un fast.xml de '--port 80' servía para siempre como barrido
+    completo y un deep.xml de '--no-scripts' pasaba por la enumeración NSE. Se reutiliza si el XML
+    cubre al menos lo pedido (un -p- previo sirve para --top); un --port explícito exige la misma
+    lista. Un XML sin atributo 'args' se da por bueno."""
+    try:
+        root = ET.fromstring(_BAD_XML.sub("", Path(outfile).read_text(errors="replace")))
+    except (OSError, ET.ParseError, ValueError):
+        return "no se puede leer"
+    fin = root.find("./runstats/finished")
+    if fin is not None and fin.get("exit") == "error":
+        return "el escaneo anterior terminó con error"
+    if not root.get("args"):
+        return None
+    old_ports, old_scripts = _scan_params(root.get("args", "").split())
+    new_ports, new_scripts = _scan_params(cmd)
+    ok = (old_ports == new_ports
+          or (isinstance(new_ports, tuple) and old_ports == "all"))
+    if not ok:
+        return "se hizo sobre otros puertos (--port/--top distintos)"
+    if new_scripts - old_scripts - {"banner"}:
+        return "se hizo sin los scripts NSE que ahora se piden"
+    return None
+
+
 def _nmap_run(cmd, timeout, outfile):
     """Lanza nmap, o —con --resume— reutiliza el XML existente si ya está y parsea,
     para no repetir un escaneo lento (-p-, -sV…) al iterar sobre la misma caja.
     Devuelve el dict YA parseado cuando reutiliza un XML válido bajo --resume (así el llamante no
     vuelve a parsear el MISMO fichero — era un doble parse en la ruta caliente de --resume); None si
-    hubo que escanear de verdad, y entonces el llamante parsea el XML recién escrito."""
+    hubo que escanear de verdad, y entonces el llamante parsea el XML recién escrito. Un timeout o
+    un código de salida distinto de 0 quedan anotados en _TLS.nmap_problems (ver _scan_problem)."""
+    tag = Path(outfile).stem
+    problems = _TLS.__dict__.setdefault("nmap_problems", {})
+    problems.pop(tag, None)
     if RESUME and Path(outfile).is_file():
         _cached = parse_nmap_xml(outfile)
         if _cached is not None:
-            print(f"{C_GREY}    $ [--resume] reutilizo el nmap existente: {outfile}{C_RESET}", flush=True)
-            return _cached
+            _why_not = _cached_scan_mismatch(cmd, outfile)
+            if _why_not is None:
+                print(f"{C_GREY}    $ [--resume] reutilizo el nmap existente: {outfile}{C_RESET}", flush=True)
+                return _cached
+            warn(f"[--resume] no reutilizo {outfile}: {_why_not} → re-escaneo")
     _TLS.nmap_fresh_scan = True   # bajo --resume: hubo que re-escanear de verdad (XML ausente/corrupto) —
                                   # run_one() lo usa para NO reutilizar footprint/creds/searchsploit viejos
                                   # (los puertos/servicios pueden haber cambiado de verdad)
-    run(cmd, timeout=timeout, outfile=outfile)
+    r = run(cmd, timeout=timeout, outfile=outfile)
+    if r is None:
+        problems[tag] = "nmap superó el timeout o no se pudo lanzar"
+    elif getattr(r, "returncode", 0):
+        problems[tag] = f"nmap salió con código {r.returncode}"
     return None
 
 
@@ -1948,6 +2032,8 @@ def udp_scan(ip, nmapdir, stealth=False, source_port=None, tunnel=False):
     parsed = _nmap_run(cmd, 900, prefix + ".xml")
     if parsed is None:   # escaneo fresco → parsea el XML recién escrito
         parsed = parse_nmap_xml(prefix + ".xml")
+    if parsed is None:   # no es '0 puertos UDP': el barrido no llegó a dar resultado
+        _TLS.__dict__.setdefault("nmap_problems", {}).setdefault("udp", "sin salida válida")
     return parsed["ports"] if parsed else []
 
 
@@ -25410,6 +25496,8 @@ def run_one(ip, name, args, folder=None):
     info(f"Resultados en {base}")
 
     _TLS.nmap_fresh_scan = False   # _nmap_run lo pone a True si --resume tuvo que re-escanear de verdad
+    _TLS.nmap_problems = {}        # tag de escaneo → timeout/código de salida (ver _scan_problem)
+    scan_gaps = []                 # lo que NO se llegó a comprobar (alimenta el ledger de cobertura)
     prev = _load_prev_findings(base) if args.resume else None
 
     forced_ports = _parse_ports(args.port) if args.port else None
@@ -25483,7 +25571,16 @@ def run_one(ip, name, args, folder=None):
                   "scripts de vulnerabilidades conocidas (MS17-010, Shellshock…) en un nmap aparte, para que un timeout no borre lo ya enumerado")
             merge_scripts(parsed, deep_scan(ip, ports, nmapdir, SCRIPTS_AGGRESSIVE,
                                             "vuln", "60s", host_timeout="10m", **dsp))
+    # Fase 2 incompleta (timeout de run(), error de nmap) → informe PARCIAL, también en --resume: el
+    # XML viejo sigue igual de incompleto y findings.json se reescribe entero.
+    _fase2_truncada = _scan_problem("deep", nmapdir / "deep.xml")
+    if args.aggressive and not args.no_scripts and parsed is not None:
+        _why_vuln = _scan_problem("vuln", nmapdir / "vuln.xml")
+        if _why_vuln:
+            scan_gaps.append(f"Los scripts vuln (Fase 2b) NO terminaron ({_why_vuln}): la ausencia de "
+                             "hallazgos NSE de vulnerabilidad no significa que no las haya.")
     if parsed is None:
+        _fase2_truncada = _fase2_truncada or "sin salida válida: puertos sin versión ni scripts NSE"
         err("Fase 2 sin salida válida; uso solo los puertos de la fase 1.")
         parsed = {"ports": [{"port": n, "proto": "tcp", "state": "open", "name": "",
                              "product": "", "version": "", "extrainfo": "", "tunnel": "",
@@ -25507,16 +25604,17 @@ def run_one(ip, name, args, folder=None):
              f"que el puerto esté cerrado de verdad. Compruébalo a mano "
              f"(nmap -sV -p {','.join(map(str, missing))} {ip}) o repite el run — --resume NO sirve "
              f"aquí, reutilizaría este mismo resultado sin volver a preguntarle al objetivo.")
-    # Fase 2 truncada (nmap cortado por timeout) → el informe se marcará PARCIAL (ver
-    # _scan_meta_footprint). Solo tiene sentido en un escaneo fresco: en --resume el XML es el
-    # viejo (ya se reportó en su run) y re-marcarlo parcial sería ruido.
-    _fase2_truncada = (not args.resume) and _nmap_finished_exit(str(nmapdir / "deep.xml")) == "error"
-
     want_udp = args.udp or (args.default_creds and is_root())   # creds necesita SNMP(161)/IPMI(623)
+    udp_problem = None
     if want_udp and is_root():
         for u in udp_scan(ip, nmapdir, stealth=args.stealth, source_port=args.source_port, tunnel=args.tunnel):
             u["ip"] = ip
             services.append(u)
+        udp_problem = _scan_problem("udp", nmapdir / "udp.xml")
+        if udp_problem:
+            warn(f"Barrido UDP incompleto: {udp_problem} — los puertos UDP pueden faltar en el informe.")
+            scan_gaps.append(f"El barrido UDP FALLÓ o quedó incompleto ({udp_problem}): puede haber "
+                             "SNMP/IPMI/TFTP sin ver. Repite con 'sudo nmap -sU'.")
 
     # MSSQL anunciado por el SQL Server Browser (1434/udp) pero con 1433/tcp NO visto abierto por
     # el escaneo (típico por un túnel: 1433 sale filtrado mientras la instancia sí acepta
@@ -25840,7 +25938,9 @@ def run_one(ip, name, args, folder=None):
                                cms_scan=CMS_SCAN or any(t.startswith("WPScan ") for t in _fnd_txt),
                                nuclei=NUCLEI or any(t.startswith("Nuclei ") for t in _fnd_txt),
                                fuzz=(not args.no_fuzz) or any(t.startswith("ffuf ") for t in _fnd_txt),
-                               udp=bool(want_udp and is_root()))   # lo que se HIZO, no el flag (sin root no hay UDP)
+                               udp=bool(want_udp and is_root() and not udp_problem),   # lo que se HIZO, no el flag
+                               extra=scan_gaps,
+                               udp_why="el barrido UDP no terminó" if udp_problem else "")
     if _cov_fp:
         footprints.append(_cov_fp)
     render_footprint(footprints)

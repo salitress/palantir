@@ -12413,4 +12413,153 @@ def _selftest_impl():
     _rr = _t_enum(_h_rodc)
     assert any("CACHEADAS" in t and "svc_sql, bob" in t and t.count("svc_sql") == 1 for _s, t in _rr["findings"]), _rr["findings"]
 
+    # ── Núcleo: run_one de extremo a extremo con la red simulada ───────────────────────────────
+    import contextlib as _ctxn
+    import io as _ion
+    _SVC80 = {"port": 80, "proto": "tcp", "state": "open", "name": "http", "product": "", "version": "",
+              "extrainfo": "", "tunnel": "", "scripts": {}, "banner": ""}
+
+    def _run_fake(outdir, argv=(), over=None, ip="10.9.9.9"):
+        """run_one real; solo se sustituye lo que toca la red o lanza herramientas. Devuelve
+        (valor de run_one, carpeta del objetivo, findings.json ya cargado o None)."""
+        args = _build_argparser().parse_args([ip, "-o", str(outdir)] + list(argv))
+        args._noninteractive = True
+        def web_fp():
+            return {"proto": "web", "title": "Web", "ports": [80], "steps": [], "findings": [],
+                    "next": [], "missing": []}
+        fakes = {
+            "fast_ports": lambda *a, **k: [80],
+            "deep_scan": lambda *a, **k: {"ports": [dict(_SVC80)], "host": {}},
+            "udp_scan": lambda *a, **k: [],
+            "grab_all_banners": lambda *a, **k: None,
+            "primary_web_ports": lambda ip_, webs, hn=(): (webs, {}),
+            "footprint_services": lambda *a, **k: ([web_fp()], {80: "Apache PHP"}),
+            "footprint_web_slow": lambda *a, **k: None,
+            "vuln_search": lambda *a, **k: [],
+            "render_vulns": lambda *a, **k: None,
+            "creds_check": lambda *a, **k: [],
+            "provided_creds_check": lambda *a, **k: [],
+            "brutespray_extra_creds_check": lambda *a, **k: [],
+            "fuzz_dirs": lambda *a, **k: [{"path": "admin", "status": 200, "length": 9}],
+            "fuzz_vhost": lambda *a, **k: [],
+            "pick_wordlists": lambda *a, **k: ["/tmp/wl.txt"],
+            "maybe_add_hosts": lambda *a, **k: None,
+            "_make_hostname_symlinks": lambda *a, **k: None,
+            "chown_dirs": lambda *a, **k: None,
+            "chown_results": lambda *a, **k: None,
+            "have": lambda name: True,
+            "is_root": lambda: False,
+        }
+        fakes.update(over or {})
+        flags = {"RESUME": args.resume, "NIKTO": args.nikto, "NUCLEI": args.nuclei, "CRAWL": args.crawl,
+                 "CMS_SCAN": args.cms_scan, "CONNECT": bool(args.connect or args.tunnel),
+                 "TUNNEL": args.tunnel,
+                 "SPRAY_PASSWORDS": [x for x in (args.spray or "").split(",") if x] or None}
+        saved = {k: globals()[k] for k in list(fakes) + list(flags)}
+        old_log, old_tls = _commands_log(), getattr(_TLS, "nmap_fresh_scan", False)
+        globals().update(fakes)
+        globals().update(flags)
+        try:
+            with _ctxn.redirect_stdout(_ion.StringIO()), _ctxn.redirect_stderr(_ion.StringIO()):
+                ret = run_one(ip, "", args)
+        finally:
+            globals().update(saved)
+            _set_commands_log(old_log)
+            _TLS.nmap_fresh_scan = old_tls
+            _TLS.nmap_problems = {}
+            _FUZZ_STOP.clear()
+        base = Path(outdir) / ip
+        fj = base / "findings.json"
+        return ret, base, (json.loads(fj.read_text()) if fj.is_file() else None)
+
+    def _texts(data):
+        """Todos los textos de hallazgo de todos los footprints del findings.json."""
+        return [t for f in data["footprints"] for _s, t in f["findings"]]
+
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td)
+        assert _d and not _d["preliminary"] and "footprint" in _d["phases_done"], _d
+        assert any("ffuf 80:" in t for t in _texts(_d)), _texts(_d)
+
+    # E3/E9/L7: XML sin cerrar (SIGKILL), exit="error" y --host-timeout agotado NO son escaneos completos
+    _NM = ('<?xml version="1.0"?><nmaprun args="{a}">{h}<runstats><finished exit="{x}"/></runstats></nmaprun>')
+    with tempfile.TemporaryDirectory() as _td:
+        _x = Path(_td) / "deep.xml"
+
+        def _wxml(a="nmap -sS -p- 1.2.3.4", h="<host/>", x="success", cut=False):
+            txt = _NM.format(a=a, h=h, x=x)
+            _x.write_text(txt[:60] if cut else txt)
+            return _x
+        assert _nmap_incomplete(_wxml()) is None
+        assert "sin cerrar" in _nmap_incomplete(_wxml(cut=True))
+        assert "error" in _nmap_incomplete(_wxml(x="error"))
+        assert "--host-timeout" in _nmap_incomplete(_wxml(h='<host timedout="true"/>'))
+        assert _nmap_incomplete(Path(_td) / "no-existe.xml") is None
+
+        # caché de --resume: solo vale si cubre lo que se pide AHORA
+        _full = ["nmap", "-sS", "-p-", "1.2.3.4"]
+        _top = ["nmap", "-sS", "--top-ports", "1000", "1.2.3.4"]
+        _p80 = ["nmap", "-sS", "-p", "80", "1.2.3.4"]
+        _wxml(a="nmap -sS -p- 1.2.3.4")
+        assert _cached_scan_mismatch(_full, _x) is None and _cached_scan_mismatch(_top, _x) is None
+        assert _cached_scan_mismatch(_p80, _x)                     # --port explícito: su propia lista
+        _wxml(a="nmap -sS -p 80 1.2.3.4")
+        assert _cached_scan_mismatch(_p80, _x) is None
+        assert _cached_scan_mismatch(_full, _x) and _cached_scan_mismatch(_top, _x)
+        _wxml(a="nmap -sV -p 80 --script banner 1.2.3.4")            # run previo con --no-scripts
+        assert _cached_scan_mismatch(["nmap", "-sV", "-p", "80", "--script", "banner,http-title"], _x)
+        assert _cached_scan_mismatch(["nmap", "-sV", "-p", "80", "--script", "banner"], _x) is None
+        _wxml(x="error")
+        assert _cached_scan_mismatch(_full, _x)
+
+        _real_run_nm, _calls_nm = run, []
+        globals()["run"] = lambda cmd, timeout=None, outfile=None, **k: _calls_nm.append(cmd)  # → None = timeout
+        globals()["RESUME"] = True
+        try:
+            with _ctxn.redirect_stdout(_ion.StringIO()):
+                _wxml(a="nmap -sS -p 80 1.2.3.4")
+                assert _nmap_run(_full, 5, str(_x)) is None and len(_calls_nm) == 1   # no reutiliza
+                assert "timeout" in _scan_problem("deep", _x)
+                _wxml()
+                assert _nmap_run(_full, 5, str(_x)) is not None and len(_calls_nm) == 1
+                assert not _scan_problem("deep", _x)
+        finally:
+            globals()["run"], globals()["RESUME"] = _real_run_nm, False
+
+        # udp_scan sin XML (timeout) deja constancia: no es «0 puertos UDP»
+        _real_nr_u = _nmap_run
+        globals()["_nmap_run"] = lambda cmd, timeout, outfile: None
+        try:
+            _TLS.nmap_problems = {}
+            with _ctxn.redirect_stdout(_ion.StringIO()):
+                assert udp_scan("1.2.3.4", Path(_td)) == [] and _TLS.nmap_problems.get("udp")
+        finally:
+            globals()["_nmap_run"] = _real_nr_u
+            _TLS.nmap_problems = {}
+
+    def _deep_cut(ip_, ports_, nmapdir, *a, **k):            # run() mató a nmap: XML a medias
+        (nmapdir / "deep.xml").write_text("<nmaprun><host>")
+        return None
+
+    def _udp_cut(ip_, nmapdir, **k):
+        _TLS.nmap_problems["udp"] = "nmap superó el timeout o no se pudo lanzar"
+        return []
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, over={"deep_scan": _deep_cut})
+        assert any("Fase 2" in t and "INCOMPLETO" in t for t in _texts(_d)), _texts(_d)
+        _r, _b, _d = _run_fake(_td, argv=["--resume"], over={"deep_scan": _deep_cut})
+        assert any("Fase 2" in t and "INCOMPLETO" in t for t in _texts(_d)), "en --resume también"
+
+    def _deep_timedout(ip_, ports_, nmapdir, *a, **k):       # XML válido, pero --host-timeout agotado
+        (nmapdir / "deep.xml").write_text('<nmaprun><host timedout="true"/><runstats>'
+                                          '<finished exit="success"/></runstats></nmaprun>')
+        return {"ports": [dict(_SVC80)], "host": {}}
+    with tempfile.TemporaryDirectory() as _td:
+        for _argv_to in ([], ["--resume"]):
+            _r, _b, _d = _run_fake(_td, argv=_argv_to, over={"deep_scan": _deep_timedout})
+            assert any("--host-timeout" in t and "INCOMPLETO" in t for t in _texts(_d)), (_argv_to, _texts(_d))
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, over={"udp_scan": _udp_cut, "is_root": lambda: True})
+        assert any("barrido UDP FALLÓ" in t for t in _texts(_d)), _texts(_d)
+
     print("selftest OK")
