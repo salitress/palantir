@@ -1583,6 +1583,9 @@ def _selftest_impl():
     # no solo el login que ya lo llevaba.
     assert any(" -k" in s["cmd"] and "--shares" in s["cmd"] for s in _krbok_fp["steps"]), _krbok_fp["steps"]
     assert any(" -k" in s["cmd"] and "--pass-pol" in s["cmd"] for s in _krbok_fp["steps"]), _krbok_fp["steps"]
+    # B12 (negativo): sin skew de por medio, ninguna nota debe mencionar una resincronización
+    # (nunca se llegó a necesitar).
+    assert not any("resincronización" in s["note"] for s in _krbok_fp["steps"]), _krbok_fp["steps"]
     # provided_creds_check: el MISMO STATUS_NOT_SUPPORTED, pero ahora el reintento automático por
     # Kerberos (krb5.conf SÍ se dejó listo, maybe_setup_krb5 monkeypatcheada a True) TAMBIÉN falla
     # con '-k' — operator-reported en vivo (HTB Voleur, «svc_winrm»): NTLM y Kerberos coinciden en
@@ -1641,6 +1644,12 @@ def _selftest_impl():
     assert not any("NO CONCLUYENTE" in t for _s, t in _krbskewok_fp["findings"]), _krbskewok_fp["findings"]
     assert not any("probablemente incorrectos" in t for _s, t in _krbskewok_fp["findings"]), _krbskewok_fp["findings"]
     assert any("ntpdate" in s["cmd"] for s in _krbskewok_fp["steps"]), _krbskewok_fp["steps"]
+    # B12: el paso del reintento '-k' debe decir que SÍ hubo resincronización (antes la nota solo
+    # mencionaba "resincronizando el reloj si hace falta" cuando el 2º intento TAMBIÉN fallaba por
+    # skew — aquí el 2º intento autentica bien, pero el reloj SÍ se resincronizó de camino, y la
+    # nota vieja no lo decía nunca en ese caso).
+    assert any("-k" in s["cmd"] and "resincronización del reloj" in s["note"]
+               for s in _krbskewok_fp["steps"]), _krbskewok_fp["steps"]
     # Clock skew que PERSISTE incluso tras re-sincronizar (ntpdate no instalado/sin red NTP/sigue
     # desviándose): aquí NO se debe decir "probablemente incorrectos" (NTLM y Kerberos NO han
     # llegado a comprobar de verdad la credencial, el KDC rechaza el ticket antes de eso) — debe
@@ -9305,6 +9314,13 @@ def _selftest_impl():
     # el bug viejo: 'inlanefreight.local' NO debe darse por presente solo por estar 'sub.inlanefreight.local'
     assert not _hosts_has("inlanefreight.local", "172.16.7.9 sub.inlanefreight.local\n")
 
+    # B11: con ip=, una entrada del MISMO FQDN pero con OTRA ip (otro engagement, o la IP del
+    # lab cambió) ya NO cuenta como "está" — antes _maybe_add_krb5_hosts_entry se fiaba solo del
+    # nombre y el krb5.conf del reintento Kerberos acababa apuntando al KDC viejo, en silencio.
+    assert _hosts_has("dc01.inlanefreight.local", _ht, ip="172.16.7.3")           # misma ip: sigue contando
+    assert not _hosts_has("dc01.inlanefreight.local", _ht, ip="10.10.10.10")      # otra ip: ya no
+    assert _hosts_has("dc01.inlanefreight.local", _ht)                           # sin ip=: comportamiento de siempre
+
     # --resume real: _ports_signature + _resume_reuse_ok deciden si footprint/searchsploit/
     # creds por defecto se reutilizan del findings.json anterior en vez de repetirse.
     _svcs_a = [{"port": 445, "proto": "tcp"}, {"port": 53, "proto": "udp"}]
@@ -11814,6 +11830,9 @@ def _selftest_impl():
         assert "jdoe" in _t48_kb_adusers and "asmith" in _t48_kb_adusers
         assert "$krb5asrep$23$jdoe" in (_t48_kb_base / "asrep_kerbrute.txt").read_text()
         assert any("hashcat -m 18200" in n for n in _t48_kb_res["next"])
+        # B10: ruta ABSOLUTA al fichero de hashes (antes era 'asrep_kerbrute.txt' suelto — fallaba
+        # con 'No such file' salvo que el operador lanzara hashcat desde <base>/, no desde su cwd).
+        assert any(str(_t48_kb_base / "asrep_kerbrute.txt") in n for n in _t48_kb_res["next"])
         assert any("GetNPUsers" in n and "-no-pass" in n for n in _t48_kb_res["next"])
 
     globals()["run_capture"] = lambda cmd, timeout=None, quiet=False, **kw: (None, "")

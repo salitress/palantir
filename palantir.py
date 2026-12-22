@@ -644,6 +644,7 @@ _DOM_FIELD_RE = re.compile(
 # hay un único hilo y se comporta igual que un global de siempre.
 _TLS = threading.local()
 _HOSTS_LOCK = threading.Lock()   # serializa escrituras a /etc/hosts con --add-hosts + --jobs
+_KRB5_LOCK = threading.Lock()    # serializa lectura+backup+escritura de /etc/krb5.conf (B11, --jobs)
 
 
 def _set_commands_log(path):
@@ -4398,17 +4399,24 @@ def _maybe_add_krb5_hosts_entry(res, ip, dc_host, domain):
     hace él solo, sin esperarla. Mismo patrón no interactivo que el resto de _kerberos_fallback:
     sin sudo cacheado, falla al instante (nunca se queda colgado esperando una contraseña). Solo
     AÑADE (a diferencia de krb5.conf, /etc/hosts convive con cualquier otro contenido — mismo
-    criterio que maybe_add_hosts)."""
+    criterio que maybe_add_hosts).
+
+    B11: comparte _HOSTS_LOCK con maybe_add_hosts — sin él, con --jobs, dos objetivos a la vez
+    podían leer el MISMO /etc/hosts "sin la entrada todavía", decidir ambos que hacía falta
+    añadirla y escribir cada uno su línea por separado (duplicado, no roto, pero ruidoso e
+    innecesario). También se exige la IP exacta (ver _hosts_has(ip=...)): una entrada VIEJA del
+    mismo FQDN con otra IP (otro engagement, o la IP del lab cambió) ya no se da por buena."""
     path = Path("/etc/hosts")
-    try:
-        current = path.read_text() if path.exists() else ""
-    except OSError:
-        return
-    if _hosts_has(dc_host, current):
-        return
-    line = f"{ip} {dc_host} {domain}"
-    cmd = ["tee", "-a", str(path)] if is_root() else ["sudo", "-n", "tee", "-a", str(path)]
-    rc, out = run_capture(cmd, timeout=10, input_text=line + "\n")
+    with _HOSTS_LOCK:
+        try:
+            current = path.read_text() if path.exists() else ""
+        except OSError:
+            return
+        if _hosts_has(dc_host, current, ip=ip):
+            return
+        line = f"{ip} {dc_host} {domain}"
+        cmd = ["tee", "-a", str(path)] if is_root() else ["sudo", "-n", "tee", "-a", str(path)]
+        rc, out = run_capture(cmd, timeout=10, input_text=line + "\n")
     shown = f"echo '{line}' | {'tee -a' if is_root() else 'sudo -n tee -a'} {path}"
     _step(res, shown, rc == 0, out,
           note="añade la IP+FQDN del DC a /etc/hosts para que el krb5.conf del reintento Kerberos resuelva el KDC por nombre (no por IP, ver _krb5_conf_content)")
@@ -4446,44 +4454,53 @@ def maybe_setup_krb5(res, ip, domain, dc_host=None):
     key = (ip, domain, dc_host)
     if key in _KRB5_SETUP_CACHE:
         return _KRB5_SETUP_CACHE[key]
-    if dc_host:
-        _maybe_add_krb5_hosts_entry(res, ip, dc_host, domain)
-    path = Path("/etc/krb5.conf")
-    content = _krb5_conf_content(domain, ip, dc_host)
-    try:
-        existing = path.read_text() if path.exists() else ""
-    except OSError:
-        _KRB5_SETUP_CACHE[key] = False
-        return False
-    if existing.strip() == content.strip():
-        _KRB5_SETUP_CACHE[key] = True   # ya está exactamente como lo dejaríamos (reintento de otra credencial/protocolo)
-        return True
-    if existing.strip():
-        ts = time.strftime("%Y%m%d-%H%M%S")
-        bak = Path(f"/etc/krb5.conf.palantir-bak.{ts}")
-        cp_cmd = ["cp", "-p", str(path), str(bak)] if is_root() else ["sudo", "-n", "cp", "-p", str(path), str(bak)]
-        rc, out = run_capture(cp_cmd, timeout=10)
-        _step(res, " ".join(cp_cmd), rc == 0, out,
-              note="copia de seguridad de /etc/krb5.conf ANTES de sobrescribirlo (ya tenía contenido de otro realm/engagement)")
-        if rc != 0:
-            res["next"].append(
-                "sudo cp -p /etc/krb5.conf /etc/krb5.conf.bak   # tu /etc/krb5.conf ya tiene contenido y no pude "
-                "copiarlo solo (¿sin sudo cacheado? 'sudo -v' antes de relanzar) — hazlo a mano y reintenta la "
-                "credencial con '-k'")
+    # B11: --jobs puede llamar a esto para DOS objetivos distintos a la vez (dos 'key' distintos,
+    # la caché de arriba no sirve de nada entre ellos) — sin el lock, los dos podían leer el
+    # krb5.conf "aún sin backup", decidir ambos que hacía falta uno y escribir cada uno el suyo
+    # (el segundo backup se solapa con la escritura del primero: se pierde contenido, no solo
+    # ruido). Vuelve a mirar la caché YA dentro del lock: si dos hilos piden la MISMA key a la
+    # vez, el primero que la deja escrita ahorra el trabajo al segundo.
+    with _KRB5_LOCK:
+        if key in _KRB5_SETUP_CACHE:
+            return _KRB5_SETUP_CACHE[key]
+        if dc_host:
+            _maybe_add_krb5_hosts_entry(res, ip, dc_host, domain)
+        path = Path("/etc/krb5.conf")
+        content = _krb5_conf_content(domain, ip, dc_host)
+        try:
+            existing = path.read_text() if path.exists() else ""
+        except OSError:
             _KRB5_SETUP_CACHE[key] = False
             return False
-        res["findings"].append(("info", f"/etc/krb5.conf tenía contenido de otro realm — copia de seguridad en {bak}"))
-    write_cmd = ["tee", str(path)] if is_root() else ["sudo", "-n", "tee", str(path)]
-    rc, out = run_capture(write_cmd, timeout=10, input_text=content)
-    ok = rc == 0
-    _step(res, f"{' '.join(write_cmd)} <<KRB5CONF   (realm {domain.upper()}, kdc={dc_host.lower() if dc_host else ip})", ok, out,
-          note="escribe /etc/krb5.conf solo para que el reintento por Kerberos funcione sin tocar nada a mano")
-    if not ok:
-        res["next"].append(
-            f"sudo tee /etc/krb5.conf > /dev/null <<KRB5EOF\n{content}KRB5EOF   # no pude escribirlo solo "
-            "(¿sin sudo cacheado?) — hazlo a mano y reintenta la credencial con '-k'")
-    _KRB5_SETUP_CACHE[key] = ok
-    return ok
+        if existing.strip() == content.strip():
+            _KRB5_SETUP_CACHE[key] = True   # ya está exactamente como lo dejaríamos (reintento de otra credencial/protocolo)
+            return True
+        if existing.strip():
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            bak = Path(f"/etc/krb5.conf.palantir-bak.{ts}")
+            cp_cmd = ["cp", "-p", str(path), str(bak)] if is_root() else ["sudo", "-n", "cp", "-p", str(path), str(bak)]
+            rc, out = run_capture(cp_cmd, timeout=10)
+            _step(res, " ".join(cp_cmd), rc == 0, out,
+                  note="copia de seguridad de /etc/krb5.conf ANTES de sobrescribirlo (ya tenía contenido de otro realm/engagement)")
+            if rc != 0:
+                res["next"].append(
+                    "sudo cp -p /etc/krb5.conf /etc/krb5.conf.bak   # tu /etc/krb5.conf ya tiene contenido y no pude "
+                    "copiarlo solo (¿sin sudo cacheado? 'sudo -v' antes de relanzar) — hazlo a mano y reintenta la "
+                    "credencial con '-k'")
+                _KRB5_SETUP_CACHE[key] = False
+                return False
+            res["findings"].append(("info", f"/etc/krb5.conf tenía contenido de otro realm — copia de seguridad en {bak}"))
+        write_cmd = ["tee", str(path)] if is_root() else ["sudo", "-n", "tee", str(path)]
+        rc, out = run_capture(write_cmd, timeout=10, input_text=content)
+        ok = rc == 0
+        _step(res, f"{' '.join(write_cmd)} <<KRB5CONF   (realm {domain.upper()}, kdc={dc_host.lower() if dc_host else ip})", ok, out,
+              note="escribe /etc/krb5.conf solo para que el reintento por Kerberos funcione sin tocar nada a mano")
+        if not ok:
+            res["next"].append(
+                f"sudo tee /etc/krb5.conf > /dev/null <<KRB5EOF\n{content}KRB5EOF   # no pude escribirlo solo "
+                "(¿sin sudo cacheado?) — hazlo a mano y reintenta la credencial con '-k'")
+        _KRB5_SETUP_CACHE[key] = ok
+        return ok
 
 
 def _kerberos_fallback(res, nxc, np, ip, user, secret, is_hash, domain, local_auth, dc_host=None):
@@ -4526,7 +4543,11 @@ def _kerberos_fallback(res, nxc, np, ip, user, secret, is_hash, domain, local_au
     ok = _nxc_login_ok(out)
     pwn = bool(re.search(r"\(Pwn3d!\)", out))
     skew = False
+    resynced = False   # B12: ¿se LLEGÓ a intentar una resincronización en ESTA llamada? (no "¿sigue
+                        # desincronizado tras ella?", que es lo que medía `skew` — la nota de abajo
+                        # debe reflejar si se intentó, salga bien o mal, no solo cuando NO sirvió)
     if not (ok or pwn) and _KRB_SKEW_RE.search(out):
+        resynced = True
         _try_clock_sync(res, ip)
         rc, out = _run_capture_retry(cmd, timeout=40, quiet=True)
         out = out or ""
@@ -4537,7 +4558,7 @@ def _kerberos_fallback(res, nxc, np, ip, user, secret, is_hash, domain, local_au
     shown = f"{nxc} {np} {ip} -u {shlex.quote(user)} {shown_sec} -k"
     _step(res, shown, ok or pwn, _mask_out(out, secret),
           note="reintento automático por Kerberos tras STATUS_NOT_SUPPORTED (krb5.conf propio + '-k'"
-               + (", resincronizando el reloj si hace falta" if skew else "") + ")")
+               + (", con resincronización del reloj (se detectó clock skew en el 1er intento)" if resynced else "") + ")")
     if ok or pwn:
         res["findings"].append(("alta",
             f"{np.upper()}: STATUS_NOT_SUPPORTED con NTLM, pero «{user}» SÍ es una credencial VÁLIDA por "
@@ -12533,7 +12554,11 @@ def _kerbrute_run_pass(res, kb, ip, domain, wl, base):
                                 + (f" (→ {base / _hf})" if base else "") + " — crackear OFFLINE, sin tocar el dominio"))
         _kb_modes = _hashcat_roast_modes("\n".join(hashes))   # etype real del dump (kerbrute suele dar RC4, pero no se asume)
         _kb_m = "/".join(_kb_modes) if _kb_modes else "18200"
-        res["next"].append(f"hashcat -m {_kb_m} {_hf} /usr/share/wordlists/rockyou.txt   # crackea los AS-REP que kerbrute ya volcó (o john --format=krb5asrep)")
+        # B10: ruta ABSOLUTA (como kerb.txt/asrep.txt, ver 18641) — el operador casi nunca lanza
+        # este hashcat desde <base>/ (palantir escribe sus salidas ahí, no en el cwd desde el que
+        # se invocó), así que un nombre suelto fallaba con 'No such file' salvo coincidencia de cwd.
+        _hf_path = str(Path(base) / _hf) if base else _hf
+        res["next"].append(f"hashcat -m {_kb_m} {_hf_path} /usr/share/wordlists/rockyou.txt   # crackea los AS-REP que kerbrute ya volcó (o john --format=krb5asrep)")
     # #18: cobertura real del enum (cuántos nombres probó) desde la línea 'Done!' de kerbrute, para
     # que el operador sepa si la lista fue amplia o mínima.
     cov = _parse_kerbrute_coverage(out)
@@ -25299,17 +25324,25 @@ def preflight(args, check_all=False, check_only=False):
     return True
 
 
-def _hosts_has(domain, text):
+def _hosts_has(domain, text, ip=None):
     """¿El hostname `domain` ya está en el contenido de /etc/hosts como TOKEN completo (uno de
     los nombres tras la IP), no como subcadena de otro? Ignora comentarios y es case-insensitive.
     Antes se usaba un regex con \\b que daba un falso positivo: 'inlanefreight.local' casaba dentro
     de 'dc01.inlanefreight.local' (el '.' cuenta como frontera de palabra), así que el apex se
-    daba por presente aunque solo estuviera el subdominio. Puro → testeable sin red."""
+    daba por presente aunque solo estuviera el subdominio.
+
+    `ip`, si se da, exige ADEMÁS que la línea traiga esa MISMA IP (B11): un FQDN ya presente
+    pero con una IP VIEJA (de un engagement/run anterior contra la misma caja, o tras un
+    cambio de IP del lab) no cuenta como "está" — antes _maybe_add_krb5_hosts_entry daba la
+    entrada por buena igualmente y el krb5.conf del reintento Kerberos apuntaba al KDC
+    equivocado, en silencio. Sin `ip` (comportamiento por defecto, usado por maybe_add_hosts
+    para no reabrir ese flujo aquí) se ignora la IP, igual que antes. Puro → testeable sin red."""
     dl = domain.lower()
     for line in text.splitlines():
         toks = line.split("#", 1)[0].split()   # fuera el comentario; IP + hostnames
         if len(toks) >= 2 and dl in (t.lower() for t in toks[1:]):
-            return True
+            if ip is None or toks[0] == ip:
+                return True
     return False
 
 
