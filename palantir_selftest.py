@@ -12634,4 +12634,78 @@ def _selftest_impl():
         assert {t for t in _texts(_d) if "enumerado-bien" in t} == {"ssh: enumerado-bien", "ftp: enumerado-bien"}
     assert fp_ftp is _real_ftp and fp_ssh is _real_ssh
 
+    # E4/E5: ni un Ctrl-C ni un fallo de ffuf pueden leerse como «sin resultados»
+    _web80 = {"port": 80, "tunnel": "", "name": "http"}
+    _real_rf5, _real_vs5 = run_ffuf, _vhost_sig
+    globals()["_vhost_sig"] = lambda *a, **k: (None, 0, "")   # sin red
+
+    def _ffuf_rc(rc, stop=False):
+        def _f(url, wl, outfile, scheme, extra, **kw):
+            kw["info"].update(rc=rc, elapsed=1.0, maxtime=600)
+            if stop:
+                _FUZZ_STOP.set()
+            return []
+        return _f
+    with tempfile.TemporaryDirectory() as _td:
+        try:
+            for _rc5, _needle in ((1, "código 1"), (None, "no se pudo lanzar"), (-9, "timeout o señal")):
+                globals()["run_ffuf"] = _ffuf_rc(_rc5)
+                _pl = []
+                with _ctxn.redirect_stdout(_ion.StringIO()):
+                    fuzz_dirs("10.0.0.1", _web80, ["/x/a.txt"], None, Path(_td), partial=_pl)
+                assert len(_pl) == 1 and _needle in _pl[0], (_rc5, _pl)
+                _vp = []
+                with _ctxn.redirect_stdout(_ion.StringIO()):
+                    assert fuzz_vhost("10.0.0.1", _web80, "x.htb", "/x/a.txt", Path(_td), problems=_vp) == []
+                assert _vp and _needle in _vp[0], (_rc5, _vp)
+                assert "--fuzz-budget" not in _ffuf_hit_findings(80, [], partial=_pl)[0][1]
+            # Ctrl-C en la 1ª lista: esa queda interrumpida y las demás, no lanzadas
+            globals()["run_ffuf"] = _ffuf_rc(0, stop=True)
+            _pl = []
+            fuzz_dirs("10.0.0.1", _web80, ["/x/a.txt", "/x/b.txt"], None, Path(_td), partial=_pl)
+            assert _pl == ["a.txt (interrumpida con Ctrl-C)", "b.txt (no lanzada: Ctrl-C)"], _pl
+        finally:
+            globals()["run_ffuf"], globals()["_vhost_sig"] = _real_rf5, _real_vs5
+            _FUZZ_STOP.clear()
+
+    _real_fdirs = fuzz_dirs
+
+    def _fd_partial(*a, **k):
+        k["partial"].append("wl.txt (ffuf FALLÓ, código 1)")
+        return []
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, over={"fuzz_dirs": _fd_partial})
+        assert any(t.startswith("ffuf 80: cobertura PARCIAL") for t in _texts(_d)), _texts(_d)
+        assert "Fuzzing de :80 PARCIAL" in _cov(_d), _cov(_d)
+
+    # vhost fuzzing fallido → hueco en la cobertura (no «sin vhosts»)
+    def _vh_fail(*a, **k):
+        k["problems"].append("ffuf FALLÓ, código 1")
+        return []
+    with tempfile.TemporaryDirectory() as _td:
+        _wlv = Path(_td) / "subs.txt"
+        _wlv.write_text("www\n")
+        _r, _b, _d = _run_fake(_td, argv=["--vhost", "x.htb", "--vhost-wordlist", str(_wlv)],
+                               over={"fuzz_vhost": _vh_fail,
+                                     "footprint_services": lambda *a, **k: ([], {})})
+        assert "Vhost fuzzing de :80" in _cov(_d) and "sin vhosts" in _cov(_d), _cov(_d)
+
+    # Ctrl-C en el primer puerto: el segundo, que no llegó a empezar, queda anotado
+    def _two_web(*a, **k):
+        return {"ports": [dict(_SVC80), dict(_SVC80, port=8000)], "host": {}}
+
+    def _web2(*a, **k):
+        return [{"proto": "web", "title": "Web", "ports": [n], "steps": [], "findings": [], "next": [],
+                 "missing": []} for n in (80, 8000)], {}
+
+    def _ctrlc(*a, **k):
+        raise KeyboardInterrupt
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, argv=["--stealth"],
+                               over={"deep_scan": _two_web, "footprint_services": _web2, "fuzz_dirs": _ctrlc})
+        assert any("ffuf 80:" in t and "interrumpido" in t for t in _texts(_d)), _texts(_d)
+        assert any("ffuf 8000:" in t and "NO se llegó a fuzzear" in t for t in _texts(_d)), _texts(_d)
+        assert ":8000 NO se llegó a fuzzear" in _cov(_d), _cov(_d)
+    assert fuzz_dirs is _real_fdirs
+
     print("selftest OK")

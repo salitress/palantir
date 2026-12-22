@@ -2490,6 +2490,15 @@ def _ffuf_was_cut(elapsed, maxtime):
     return elapsed >= maxtime - 0.5
 
 
+def _ffuf_rc_problem(rc):
+    """Texto del fallo según el código de salida de ffuf (None = ni arrancó; <0 = matado)."""
+    if rc is None:
+        return "ffuf no se pudo lanzar"
+    if rc < 0:
+        return "ffuf cortado por timeout o señal"
+    return f"ffuf FALLÓ, código {rc}"
+
+
 def _ffuf_done_path(outfile):
     return Path(str(outfile) + ".done")
 
@@ -2684,8 +2693,10 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
     _t_start = time.monotonic()
     _budget = _ffuf_budget(stealth)
     _lim_mt = _ffuf_limits(stealth)[1]
-    for wl in wordlists:
+    for _idx, wl in enumerate(wordlists):
         if _FUZZ_STOP.is_set():                  # el operador cortó el fuzzing (Ctrl-C): no más listas
+            if partial is not None:
+                partial.extend(f"{Path(w).name} (no lanzada: Ctrl-C)" for w in wordlists[_idx:])
             break
         outfile = webdir / f"ffuf_{p['port']}_{otag}_{Path(wl).stem}.json"
         # --resume: ffuf es la fase más lenta de todo el run (hasta 600s POR wordlist) y antes
@@ -2736,7 +2747,10 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
                 # Hilo del pool: el KeyboardInterrupt solo llega al principal, que activa _FUZZ_STOP un
                 # instante después del SIGINT que ffuf ya recibió (y con el que sale rc=0). Margen corto.
                 _FUZZ_STOP.wait(0.5)
-            if _ri.get("rc") == 0 and not _FUZZ_STOP.is_set():   # ffuf terminó SOLO (no Ctrl-C/kill/fallo)
+            if _FUZZ_STOP.is_set():
+                if partial is not None:
+                    partial.append(f"{Path(wl).name} (interrumpida con Ctrl-C)")
+            elif _ri.get("rc") == 0:                 # ffuf terminó SOLO (no Ctrl-C/kill/fallo)
                 _cut = _ffuf_was_cut(_ri["elapsed"], _ri["maxtime"])
                 _ffuf_mark(outfile, _cut, _ri["elapsed"], _ri["maxtime"])
                 if _cut:
@@ -2744,6 +2758,11 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
                          "resultados parciales para esa lista")
                     if partial is not None:
                         partial.append(f"{Path(wl).name} (cortada a los {_ri['maxtime']} s)")
+            elif "rc" in _ri:                        # un fallo de ffuf NO es «sin resultados»
+                _why = _ffuf_rc_problem(_ri["rc"])
+                warn(f"ffuf: {Path(wl).name} — {_why}: la lista NO se recorrió")
+                if partial is not None:
+                    partial.append(f"{Path(wl).name} ({_why})")
         for r in results:
             # BUG real (encontrado al implementar -recursion arriba): 'input.FUZZ' es solo la
             # palabra del wordlist que coincidió — para un hit DENTRO de una subcarpeta
@@ -2785,9 +2804,10 @@ def _ffuf_hit_findings(port, hits, max_list=5, partial=None):
     informe nunca debe dar a entender que se probó un diccionario que quedó a medias."""
     out = []
     if partial:
+        _hint = (" (--fuzz-budget MIN amplía el presupuesto)"
+                 if any(("cortada" in x and "ffuf" not in x) or "presupuesto" in x for x in partial) else "")
         out.append(("media", f"ffuf {port}: cobertura PARCIAL del fuzzing — {', '.join(partial)}; "
-                             "lo que no salió podría estar en el resto del diccionario "
-                             "(--fuzz-budget MIN amplía el presupuesto)"))
+                             "lo que no salió podría estar en el resto del diccionario" + _hint))
     if not hits:
         return out
     top = sorted(hits, key=lambda h: -(h.get("length") or 0))[:max_list]
@@ -3046,7 +3066,7 @@ def _drop_catchall(hits, control_sig, sig_of):
     return [h for h in hits if sig_of(h) != control_sig]
 
 
-def fuzz_vhost(ip, p, domain, wordlist, webdir, stealth=False, proxy=None):
+def fuzz_vhost(ip, p, domain, wordlist, webdir, stealth=False, proxy=None, problems=None):
     scheme = web_scheme(p)
     outfile = webdir / f"ffuf_vhost_{p['port']}.json"
     hdr = ["-H", f"Host: FUZZ.{domain}"]
@@ -3068,7 +3088,19 @@ def fuzz_vhost(ip, p, domain, wordlist, webdir, stealth=False, proxy=None):
                           "length": r.get("length")})
         return o
 
-    out = _collect(run_ffuf(url, wordlist, outfile, scheme, hdr, stealth=stealth, proxy=proxy))
+    why = []          # fallo/corte del ÚLTIMO intento (el que decide el resultado)
+
+    def _run(**kw):
+        ri = {}
+        res = run_ffuf(url, wordlist, outfile, scheme, hdr, stealth=stealth, proxy=proxy, info=ri, **kw)
+        why.clear()
+        if "rc" in ri and ri["rc"] != 0:
+            why.append(_ffuf_rc_problem(ri["rc"]))
+        elif "rc" in ri and _ffuf_was_cut(ri["elapsed"], ri["maxtime"]):
+            why.append(f"cortado a los {ri['maxtime']} s")
+        return res
+
+    out = _collect(_run())
     # Catch-all puro: contra un servidor que responde IGUAL a cualquier Host, el -ac de
     # ffuf calibra sobre esa página comodín y puede filtrar TODO (devuelve []). Si así fue,
     # medimos el tamaño de un Host inexistente y reintentamos con -fs <len> (deja pasar solo
@@ -3084,14 +3116,15 @@ def fuzz_vhost(ip, p, domain, wordlist, webdir, stealth=False, proxy=None):
         # Solo se usa '-fs' si se pudo medir el tamaño REAL (no truncado): si ni con 5 MB cabe, se
         # omite el reintento '-fs' (mejor sin él que con un tamaño equivocado que lo marca todo).
         if base[0] is not None and base[1] < _CAP:
-            out = _collect(run_ffuf(url, wordlist, outfile, scheme, hdr,
-                                    stealth=stealth, proxy=proxy, fs=base[1]))
+            out = _collect(_run(fs=base[1]))
     # Guarda anti-comodín: aunque ffuf use -ac/-fs, un catch-all que redirige/sirve lo mismo
     # para CUALQUIER Host puede colar un hit basura (p. ej. una cadena aleatoria como
     # vhost "real"). Medimos la firma de un Host inexistente y tiramos lo que casa.
     if out:
         control = _vhost_sig(ip, p, os.urandom(6).hex() + "." + domain)
         out = _drop_catchall(out, control, lambda h: _vhost_sig(ip, p, h["host"]))
+    if problems is not None:
+        problems.extend(why)
     return out
 
 
@@ -26274,11 +26307,13 @@ def run_one(ip, name, args, folder=None):
                     for d in cdirs:
                         info(f"{tag} — directorio CGI descubierto (/{d}) → fuzz DENTRO con {cext} "
                              "(ffuf no recursa en un 403 y .sh no está en la lista normal)")
+                        _cgi_partial = []
                         chits = fuzz_dirs(ip, p, [cwl], cext, webdir, stealth=args.stealth, proxy=args.proxy,
                                           hostname=extra_dom, on_hit=_mk_on_hit(p, live, tag),
-                                          subpath=d, recursion=False)
+                                          subpath=d, recursion=False, partial=_cgi_partial)
                         with fuzz_lock:
                             live.merge(chits)
+                            live.partial.extend(f"/{d} {x}" for x in _cgi_partial)
                     scripts = _cgi_scripts_from_hits(live.snapshot())
                     with fuzz_lock:
                         wfpr = by_port_web.get(p["port"])
@@ -26309,6 +26344,7 @@ def run_one(ip, name, args, folder=None):
                         _cgi_followup(p, live, tag)
                     except KeyboardInterrupt:
                         with fuzz_lock:          # lo encontrado hasta ahora NO se pierde
+                            live.partial.append("interrumpido con Ctrl-C")
                             _publish_port(p, live)
                         raise
                     with fuzz_lock:              # salida + web_hits + informe, atómico por puerto
@@ -26317,6 +26353,9 @@ def run_one(ip, name, args, folder=None):
                             good(f"{tag} — {len(final)} rutas:")
                             for h in sorted(final, key=lambda x: -(x["length"] or 0))[:40]:
                                 print(f"    {C_GREEN}{h['status']}{C_RESET} /{h['path']}  ({h['length']} b)")
+                        elif live.partial:
+                            warn(f"{tag} — 0 rutas, pero el fuzzing quedó PARCIAL ({', '.join(live.partial)}): "
+                                 "NO es un «sin resultados».")
                         else:
                             info(f"{tag} — sin resultados.")
 
@@ -26350,6 +26389,17 @@ def run_one(ip, name, args, folder=None):
                             _lv = port_live.get(_pp["port"])
                             if _lv is not None:
                                 _publish_port(_pp, _lv)
+                                continue
+                            _wf = by_port_web.get(_pp["port"])
+                            if _wf is not None:          # sin tocar lo de runs anteriores: solo la nota
+                                _wf["findings"].append(("media", f"ffuf {_pp['port']}: cobertura PARCIAL del "
+                                                        "fuzzing — NO se llegó a fuzzear este puerto (Ctrl-C)"))
+                for _pp in webs_fuzz:            # al ledger, aunque no haya footprint web donde anotarlo
+                    _lv = port_live.get(_pp["port"])
+                    if _lv is None:
+                        scan_gaps.append(("media", f"El puerto web :{_pp['port']} NO se llegó a fuzzear."))
+                    elif _lv.partial:
+                        scan_gaps.append(("media", f"Fuzzing de :{_pp['port']} PARCIAL — {', '.join(_lv.partial)}."))
             else:
                 warn("No hay wordlist de directorios (instala seclists o pasa -w).")
 
@@ -26383,6 +26433,15 @@ def run_one(ip, name, args, folder=None):
 
         if _fuzz_on:
 
+            def _vhost_noted(p, dom, wordlist):
+                why = []
+                vh = fuzz_vhost(ip, p, dom, wordlist, webdir, stealth=args.stealth, proxy=args.proxy, problems=why)
+                if why:
+                    warn(f"vhost fuzzing :{p['port']} ({dom}) incompleto — {why[0]}: NO es un «sin vhosts».")
+                    scan_gaps.append(("media", f"Vhost fuzzing de :{p['port']} (Host: FUZZ.{dom}) incompleto — "
+                                               f"{why[0]}: no lo leas como «sin vhosts»."))
+                return vh
+
             # Fase 7 — vhost: dominio de --vhost/hostname, o el base autodescubierto.
             # Si ya nos dieron --vhost-names, los vhosts ya están en `vhosts` (arriba) y
             # NO hace falta fuzzing de diccionario — nos lo saltamos entero.
@@ -26401,6 +26460,7 @@ def run_one(ip, name, args, folder=None):
                 vwl = args.vhost_wordlist or DNS_WORDLIST
                 if not Path(vwl).is_file():
                     warn("No hay wordlist de subdominios; me salto el vhost fuzzing.")
+                    scan_gaps.append("Sin fuzzing de vhosts: no hay wordlist de subdominios (--vhost-wordlist).")
                 else:
                     for dom in vhost_domains:
                         ct_labels = sorted(set(ct_labels_by_base.get(dom, [])))
@@ -26416,7 +26476,7 @@ def run_one(ip, name, args, folder=None):
                                       "subdominios YA confirmados por una CA real (crt.sh) — se prueban primero, antes del diccionario genérico de abajo")
                             for p in webs_fuzz if ct_labels else []:
                                 tag = f"{web_scheme(p)}://{ip}:{p['port']}"
-                                vh = fuzz_vhost(ip, p, dom, str(ctwl), webdir, stealth=args.stealth, proxy=args.proxy)
+                                vh = _vhost_noted(p, dom, str(ctwl))
                                 if vh:
                                     vhosts.append((dom, vh))
                                     good(f"{tag} — {len(vh)} vhosts (crt.sh):")
@@ -26428,7 +26488,7 @@ def run_one(ip, name, args, folder=None):
                               "prueba subdominios en la cabecera Host: un mismo IP puede servir varios vhosts, algunos no publicados en DNS")
                         for p in webs_fuzz:
                             tag = f"{web_scheme(p)}://{ip}:{p['port']}"
-                            vh = fuzz_vhost(ip, p, dom, vwl, webdir, stealth=args.stealth, proxy=args.proxy)
+                            vh = _vhost_noted(p, dom, vwl)
                             if vh:
                                 vhosts.append((dom, vh))
                                 good(f"{tag} — {len(vh)} vhosts:")
@@ -26451,18 +26511,23 @@ def run_one(ip, name, args, folder=None):
                     for p in webs_fuzz:
                         exts = ext if ext is not None else guess_extensions(p, whatweb_cache.get(p["port"], ""))
                         tag = f"{web_scheme(p)}://{fqdn}:{p['port']} (Host:)"
+                        _p7 = []
                         hits = fuzz_dirs(ip, p, wls, exts, webdir, stealth=args.stealth,
-                                         proxy=args.proxy, host_header=fqdn)
+                                         proxy=args.proxy, host_header=fqdn, partial=_p7)
+                        if _p7:
+                            warn(f"{tag} — fuzzing PARCIAL ({', '.join(_p7)})")
+                            scan_gaps.append(("media", f"Fuzzing del vhost {fqdn}:{p['port']} PARCIAL — {', '.join(_p7)}."))
                         if hits:
                             web_hits[f"{fqdn}:{p['port']}"] = hits
                             _write_report(preliminary=True, quiet=True)
                             good(f"{tag} — {len(hits)} rutas:")
                             for h in sorted(hits, key=lambda x: -(x["length"] or 0))[:40]:
                                 print(f"    {C_GREEN}{h['status']}{C_RESET} /{h['path']}  ({h['length']} b)")
-                        else:
+                        elif not _p7:
                             info(f"{tag} — sin resultados.")
             elif wls and len(vh_fqdns) > 6:
                 info(f"Fase 7b — {len(vh_fqdns)} vhosts (>6): me salto el fuzzing de directorios por vhost para no dispararme")
+                scan_gaps.append(f"Fase 7b omitida: {len(vh_fqdns)} vhosts (>6), sus directorios NO se fuzzearon.")
         elif not args.no_fuzz and webs and not shutil.which("ffuf"):
             warn("ffuf no está instalado: me salto el fuzzing web.")
         elif not args.no_fuzz and not webs:
