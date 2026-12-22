@@ -8601,6 +8601,27 @@ def _selftest_impl():
                                   [{"sev": "alta", "title": "A", "cmds": ["x"], "tip": "t", "targeted": True}])
     assert [t for t, _c in _m3_cards] == ["C", "A"] and _m3_cards[1][1]["cmds"] == ["x"], _m3_cards
 
+    # Etiquetas: 'manual' sale de la nota y 'plantilla' de los huecos del comando. Solo lo ejecutable
+    # tal cual lleva data-sug (lo único que copia «Copiar comandos») y el '$'.
+    for _tpl in ("coercer coerce --listener-ip TU_IP", "impacket-rbcd -delegate-to 'EQUIPO_OBJETIVO$' x",
+                 "nxc ssh h -u users.txt -p pass.txt", "certipy find -u a@d -p '<pass>'",
+                 "bloodyAD … add groupMember 'X' ME", "hydra -l USER -P l.txt ssh://h"):
+        assert _cmd_badges(_tpl, "") == ["plantilla"], _tpl
+    for _ok in ("nxc smb 10.0.0.1 -u bob -p x --shares", "cat a > b 2>&1", "sudo tee x <<KRB5EOF",
+                "hydra h http-post-form '/l:u=^USER^&p=^PASS^:F=no'", "ldapsearch -b DC=a,DC=b", "echo $USER"):
+        assert _cmd_badges(_ok, "") == [], _ok
+    assert _cmd_badges("x", "confirma antes; paso MANUAL") == ["manual"]
+    assert _cmd_badges("x", "validar credenciales (manual)") == ["manual"]
+    _bd_fp = [{"proto": "smb", "title": "SMB", "ports": [445], "steps": [], "missing": [], "findings": [],
+               "next": ["nxc smb h --shares   # lista", "python3 s.py h   # paso MANUAL", "coercer -l TU_IP"]}]
+    _bd_h = build_html("10.0.0.6", [], {}, _bd_fp, [], [], {}, [], None, "2026-01-01 00:00")
+    assert _bd_h.count('data-sug="1"') == 1 and 'data-sug="1" type="button" data-cmd="nxc smb h --shares"' in _bd_h
+    assert '<li class="run"><code>nxc smb h --shares</code>' in _bd_h and "<li><code>python3 s.py h</code>" in _bd_h
+    assert "kind-manual" in _bd_h and "kind-plantilla" in _bd_h
+    assert "button.copy[data-sug]" in _bd_h
+    _bd_md = build_markdown("10.0.0.6", [], {}, _bd_fp, [], [], {}, [], None, "2026-01-01 00:00")
+    assert "- **[manual]** `python3 s.py h` — paso MANUAL" in _bd_md and "- **[plantilla]** `coercer -l TU_IP`" in _bd_md
+
     # _html_steps: solo colapsa si TODOS los pasos fallaron; con al menos 1 éxito, se ve entero
     assert "attempts" not in _html_steps(
         [{"cmd": "a", "ok": True, "output": "", "note": ""}, {"cmd": "b", "ok": False, "output": "", "note": ""}],

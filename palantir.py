@@ -22212,6 +22212,13 @@ white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal;max-height:460px;o
 .next li{margin:7px 0;line-height:1.5}
 .next li.note{color:var(--muted);font-size:12.5px}
 .next code,.cmd{white-space:pre-wrap}
+/* el '$' es CSS a propósito (no se copia) y solo lo llevan los ejecutables tal cual */
+.next li.run>code::before,.cmd.run::before{content:"$ ";color:var(--faint)}
+.kind{display:inline-block;margin-left:7px;padding:0 7px;border-radius:5px;vertical-align:middle;
+font-family:var(--mono);font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;line-height:1.7}
+.cnote .kind{margin-left:0}
+.kind-manual{background:var(--med-bg);color:var(--med);border:1px solid var(--med-bd)}
+.kind-plantilla{background:var(--low-bg);color:var(--low);border:1px dashed var(--low-bd)}
 /* la nota de un comando va FUERA de la caja: texto apagado, no se copia */
 .cnote{color:var(--muted);font-size:12px;line-height:1.5;margin:4px 0 0;max-width:100ch;overflow-wrap:anywhere}
 .why{color:var(--faint);font-size:12px;margin:4px 0 0;padding-left:14px;border-left:2px solid var(--border2)}
@@ -22295,13 +22302,11 @@ if(be)be.onclick=()=>document.querySelectorAll('details').forEach(d=>d.open=true
 const bc=document.getElementById('collapse');
 if(bc)bc.onclick=()=>document.querySelectorAll('details').forEach(d=>d.open=false);
 // Copiar TODOS los comandos sugeridos (en orden de aparición, sin repetir) — para pegar el plan
-// de ataque entero en la terminal de un tirón.
+// de ataque entero en la terminal de un tirón. Solo botones data-sug: sugerencias ejecutables tal
+// cual (ni lo ya ejecutado, ni los pasos manuales, ni las plantillas).
 const ca=document.getElementById('copyall');
-// Se excluyen los botones data-ref (plantillas de REFERENCIA del apéndice ACL/DACL, llenas de
-// placeholders <DC>/<DOM>/ME/VICTIMA) — su copia individual sigue funcionando, pero NO se mezclan
-// en el «pega el plan entero»: ahí solo deben ir next-steps/quick-wins/recon ejecutables de verdad.
 if(ca)ca.onclick=()=>{const seen=new Set(),cmds=[];
-document.querySelectorAll('button.copy:not([data-ref])').forEach(b=>{const c=(b.dataset.cmd||'').trim();
+document.querySelectorAll('button.copy[data-sug]').forEach(b=>{const c=(b.dataset.cmd||'').trim();
 if(c&&!seen.has(c)){seen.add(c);cmds.push(c);}});
 palCopy(cmds.join('\\n'),()=>{const o=ca.textContent;ca.textContent='✓ '+cmds.length+' copiados';
 ca.classList.add('ok');setTimeout(()=>{ca.textContent=o;ca.classList.remove('ok');},1400);});};
@@ -22349,14 +22354,17 @@ def _fmt_size(length):
         return _h(str(length))
 
 
-def _copy_btn(cmd, ref=False):
+def _copy_btn(cmd, ref=False, sug=False):
     """Botón ⧉ que copia `cmd` al portapapeles (el texto va en data-cmd, escapado para
     el atributo; el JS del informe lo lee). Así no hay que seleccionar a mano comandos
     largos (enum4linux, nxc con credenciales…) para pegarlos en la terminal.
     ref=True marca el botón como plantilla de REFERENCIA (apéndice ACL/DACL, con placeholders
     <DC>/<DOM>/ME/VICTIMA): su copia individual sigue, pero «Copiar comandos» (copyall) lo SALTA
-    para no meter plantillas no ejecutables en medio del plan de ataque."""
+    para no meter plantillas no ejecutables en medio del plan de ataque.
+    sug=True: es una SUGERENCIA ejecutable tal cual; «Copiar comandos» copia solo estas (ni los
+    comandos ya ejecutados, ni los manuales, ni las plantillas)."""
     _ref = ' data-ref="1"' if ref else ''
+    _ref += ' data-sug="1"' if sug else ''
     return f'<button class="copy"{_ref} type="button" data-cmd="{_h(cmd)}" title="copiar comando">⧉</button>'
 
 
@@ -22420,36 +22428,74 @@ def _split_cmd(step):
     return cmd, note
 
 
+# El paso es MANUAL si su nota lo dice; es una PLANTILLA si aún lleva huecos que rellenar (TU_IP,
+# <pass>, users.txt…). Ninguno de los dos se puede pegar y lanzar tal cual.
+_MANUAL_STEP_RE = re.compile(r"\bMANUAL\b|\(manual\b|\bNO se lanza solo\b|\bno se ejecuta solo\b")
+_TEMPLATE_STEP_RE = re.compile(
+    r"<[A-Za-z_áéíóúñ](?:[^<>\n]{0,60}[A-Za-z0-9_}áéíóúñ.])?>"                   # <pass>, <DC>…
+    r"|…"                                                                          # 'bloodyAD … add'
+    r"|(?<![\w^%$.\-{])(?:USER|USUARIO|PASS|HASH|DOMINIO(?:_NIS)?|DOM|ME|VICTIMA|OBJETO"
+    r"|OBJETIVO_PRIVILEGIADO|EQUIPO_OBJETIVO|TU_IP|TU_USUARIO|TU-SERVIDOR-OOB|CA_FQDN|DC_FQDN"
+    r"|DC_HOSTNAME|NETBIOS-DEL-R?O?DC|DOMAIN_SID(?:-500)?|GRUPO(?:-INTERMEDIO)?|GPO-GUID|PUERTO"
+    r"|SUBZONA|COMMUNITY|REPO)(?![\w^%])"
+    r"|AES256_KEY_DE_|CONTRASEÑA_O_HASH_DE_|\bTARGET(?=\$|\.DOM\b)|(?<=/)SID\b"
+    r"|(?:(?<=-dc-ip )|(?<=--host )|(?<=-S )|(?<=@)|(?<=ldap://))DC\b"
+    r"|(?<![\w.\-])(?:users|pass)\.txt\b")
+_CMD_BADGE_HELP = {"manual": "paso manual: léelo antes de lanzarlo",
+                   "plantilla": "lleva huecos por rellenar: no se puede pegar tal cual"}
+
+
+def _cmd_badges(cmd, note):
+    """['manual'?, 'plantilla'?] de un next-step ya separado. Puro → testeable sin red."""
+    badges = ["manual"] if _MANUAL_STEP_RE.search(note) else []
+    if _TEMPLATE_STEP_RE.search(cmd):
+        badges.append("plantilla")
+    return badges
+
+
+def _html_badges(badges):
+    return "".join(f'<span class="kind kind-{b}" title="{_CMD_BADGE_HELP[b]}">{b}</span>' for b in badges)
+
+
 def _html_next_item(step, ref=False):
-    """<li> de un next-step: el comando en <code> (lo único que copia ⧉) y la nota aparte."""
+    """<li> de un next-step: el comando en <code> (lo único que copia ⧉), sus etiquetas y la nota
+    aparte. Solo los ejecutables tal cual llevan '$' y entran en «Copiar comandos»."""
     cmd, note = _split_cmd(step)
     if not cmd:
         return f'<li class="note">{_h(note)}</li>'
+    badges = _cmd_badges(cmd, note)
+    run = not badges and not ref
     note_html = f'<div class="cnote">{_h(note)}</div>' if note else ""
-    return f'<li><code>{_h(cmd)}</code>{_copy_btn(cmd, ref=ref)}{note_html}</li>'
+    li = '<li class="run">' if run else "<li>"
+    return f'{li}<code>{_h(cmd)}</code>{_copy_btn(cmd, ref=ref, sug=run)}{_html_badges(badges)}{note_html}</li>'
 
 
 def _html_cmd_box(step):
-    """Caja de comando de un quick win, con la nota debajo (fuera de la caja)."""
+    """Caja de comando de un quick win, con las etiquetas y la nota debajo (fuera de la caja)."""
     cmd, note = _split_cmd(step)
     note_html = f'<div class="cnote">{_h(note)}</div>' if note else ""
     if not cmd:
         return note_html
-    return f'<div class="cmd">$ {_h(cmd)}{_copy_btn(cmd)}</div>{note_html}'
+    badges = _cmd_badges(cmd, note)
+    cls = "cmd" if badges else "cmd run"
+    if badges:
+        note_html = f'<div class="cnote">{_html_badges(badges)} {_h(note)}</div>'
+    return f'<div class="{cls}">{_h(cmd)}{_copy_btn(cmd, sug=not badges)}</div>{note_html}'
 
 
 def _md_step(step, marker="- "):
     """El mismo reparto comando/nota que _html_next_item, para report.md."""
     cmd, note = _split_cmd(step)
-    note = _md_esc(note)
     if not cmd:
-        return f"{marker}{note}"
+        return f"{marker}{_md_esc(note)}"
+    tags = "".join(f"**[{b}]** " for b in _cmd_badges(cmd, note))
+    note = _md_esc(note)
     pad = " " * len(marker)
     if "\n" in cmd:                      # multi-línea: bloque de código, no un code-span
         body = "\n".join(pad + ln for ln in cmd.replace("```", "~~~").split("\n"))
-        return f"{marker}{note}\n{pad}```bash\n{body}\n{pad}```"
+        return f"{marker}{tags}{note}\n{pad}```bash\n{body}\n{pad}```"
     code = f"`` {cmd} ``" if "`" in cmd else f"`{cmd}`"
-    return f"{marker}{code}" + (f" — {note}" if note else "")
+    return f"{marker}{tags}{code}" + (f" — {note}" if note else "")
 
 
 def _html_finding_card(sev, txt, extra=""):
@@ -22618,7 +22664,9 @@ HTML_LEGEND = (
     '<span class="it"><span class="conf c-heuristico">HEURÍSTICO</span> a validar</span></span>'
     '<span class="grp"><span class="glbl">comando</span>'
     '<span class="it"><span class="dirigido">·dirigido</span> explota el hallazgo</span>'
-    '<span class="it"><span class="generico">·genérico</span> paso del protocolo</span></span>'
+    '<span class="it"><span class="generico">·genérico</span> paso del protocolo</span>'
+    '<span class="it"><span class="kind kind-manual">manual</span> léelo antes</span>'
+    '<span class="it"><span class="kind kind-plantilla">plantilla</span> rellena los huecos</span></span>'
     '</div>')
 
 
@@ -23071,7 +23119,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     <input id="filter" placeholder="filtrar protocolos / texto…">
     <button class="btn" id="expand">Expandir todo</button>
     <button class="btn" id="collapse">Colapsar todo</button>
-    <button class="btn" id="copyall" title="copia todos los comandos sugeridos, sin repetir">Copiar comandos</button>
+    <button class="btn" id="copyall" title="copia los comandos sugeridos ejecutables, sin repetir (ni plantillas, ni manuales, ni lo ya ejecutado)">Copiar comandos</button>
   </div></div>
   <details open id="sec-ports"><summary>Puertos y servicios <span class="pill">{len(services)}</span></summary>
     <div class="body">{ports_tbl}</div></details>
