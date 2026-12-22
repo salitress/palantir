@@ -12995,4 +12995,44 @@ def _selftest_impl():
         _r, _b, _d = _run_fake(_td, over={"deep_scan": _ctrl_c, "_guarded": True})
         assert _r == "Ctrl-C" and "Ctrl-C" in _d["last_run_failed"]["reason"], _d.get("last_run_failed")
 
+    # N4: el mismo hecho con otra severidad u otra credencial sale UNA vez, sin perder quién lo vio
+    _n4 = _all_findings([], {}, [{"findings": [("info", "x"), ("media", "AD (cred alice): sin bloqueo")]},
+                                 {"findings": [["alta", "x"], ["alta", "AD (cred bob): sin bloqueo"]]}], [])
+    assert _n4 == [("alta", "x"), ("alta", "AD (cred alice, bob): sin bloqueo")], _n4
+    assert _all_findings([], {}, [{"findings": _n4}, {"findings": [("alta", "AD (cred bob): sin bloqueo")]}], []) == _n4
+    # N5: la metadata de Escaneo/Cobertura no cuenta como hallazgo; sus huecos (media) sí
+    _n5 = _all_findings([], {}, [{"phase": "scanmeta", "findings": [("info", "meta")]},
+                                 {"phase": "coverage", "findings": [("info", "a"), ("media", "hueco")]}], [])
+    assert _n5 == [("media", "hueco")], _n5
+
+    # N3: repetir --resume no acumula el mismo comando una y otra vez
+    def _n3(out_, ok_, nxt):
+        return {"proto": "reuse-smb", "title": "t", "ports": [445], "findings": [], "missing": [],
+                "steps": [{"cmd": "nxc smb h", "ok": ok_, "output": out_, "note": ""}], "next": [nxt]}
+    _m1 = _merge_creds_provided_footprint(_n3("10:00", True, "cmd -x   # uno"), _n3("10:05", True, "cmd -x   # dos"))
+    assert [s["output"] for s in _m1["steps"]] == ["10:05"] and _m1["next"] == ["cmd -x   # dos"], _m1
+    _m2 = _merge_creds_provided_footprint(_m1, _n3("caído", False, "cmd -x"))
+    assert [s["output"] for s in _m2["steps"]] == ["caído", "10:05"], _m2["steps"]     # la que funcionó se queda
+    _m3 = _merge_creds_provided_footprint(_m2, _n3("caído otra vez", False, "cmd -x"))
+    assert [s["output"] for s in _m3["steps"]] == ["caído otra vez", "10:05"], _m3["steps"]
+
+    # E12: solo la lista REAL cuenta como «ya conozco los usuarios», no un aviso que la menciona
+    assert _AD_USERLIST_RE.match("AD (cred a): 5 usuarios del dominio (→ x): a, b")
+    assert not _AD_USERLIST_RE.match("SMB (cred a): me salto --users/--rid-brute — la lista completa de usuarios "
+                                     "del dominio ya se conoce")
+    for _txt12, _want in (("AD (cred a): 5 usuarios del dominio: a", True),
+                          ("LDAP (cred a): me salto --users — la lista completa de usuarios del dominio ya…", False)):
+        _seen12 = []
+
+        def _pcc(*a, _seen=_seen12, _txt=_txt12, **k):
+            _seen.append(k.get("known_ad_users"))
+            fpr = _fp("reuse-smb", "Credenciales", [445])
+            fpr["findings"].append(("info", _txt))
+            return [fpr]
+        with tempfile.TemporaryDirectory() as _td:
+            _a12 = ["-u", "a", "-p", "b"]
+            _run_fake(_td, argv=_a12, over={"provided_creds_check": _pcc})
+            _run_fake(_td, argv=["--resume"] + _a12, over={"provided_creds_check": _pcc})
+        assert _seen12 == [False, _want], (_txt12, _seen12)
+
     print("selftest OK")

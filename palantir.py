@@ -23102,7 +23102,10 @@ def _all_findings(services, host, footprints, vulns):
     solo tenía footprints, y Markdown se perdía el resumen de exploits que sí sale en HTML)."""
     all_findings = []
     for fpr in footprints:
-        all_findings += fpr["findings"]
+        # Los 'info' de Escaneo/Cobertura son metadatos del run, no hallazgos: siguen en su sección
+        # pero no inflan «Hallazgos: N» ni las tarjetas.
+        meta = fpr.get("phase") in ("scanmeta", "coverage")
+        all_findings += [f for f in fpr["findings"] if not (meta and f[0] == "info")]
     for label, line in highlight(services, host):
         all_findings.append(("media", f"{label}: {line}"))
     for v in (vulns or []):
@@ -23118,13 +23121,23 @@ def _all_findings(services, host, footprints, vulns):
                                  f"en exploit-db (peor: {worst}; {ids}…) — verificar"))
     # Dedup conservando orden: el MISMO hallazgo puede venir de varias fases (p. ej. anónimo y
     # con credencial), y repetirlo solo añade ruido al informe.
-    seen, uniq = set(), []
-    for f in all_findings:
-        t = tuple(f)   # en --resume los findings se recargan de findings.json como listas (no hashables)
-        if t not in seen:
-            seen.add(t)
-            uniq.append(t)
-    return uniq
+    # El MISMO hecho visto con otra severidad, o confirmado con otra credencial («(cred X)»), es UN
+    # hallazgo: se queda la severidad más alta y se citan todas las credenciales que lo vieron.
+    seen: dict = {}   # clave → [sev, texto, credenciales]
+    for f in all_findings:   # en --resume los findings se recargan de findings.json como listas
+        sev, text = f
+        tag = _CRED_TAG_RE.search(text)
+        key = _CRED_TAG_RE.sub("(cred)", text)
+        cur = seen.setdefault(key, [sev, text, []])
+        if SEV_ORDER.get(sev, 9) < SEV_ORDER.get(cur[0], 9):
+            cur[0] = sev
+        if tag:
+            cur[2] += [c for c in tag.group(0)[len("(cred "):-1].split(", ") if c not in cur[2]]
+    out = []
+    for sev, text, creds in seen.values():
+        m = _CRED_TAG_RE.search(text)
+        out.append((sev, f"{text[:m.start()]}(cred {', '.join(creds)}){text[m.end():]}" if m else text))
+    return out
 
 
 HTML_LEGEND = (
@@ -25752,6 +25765,8 @@ def _norm_fp(f):
 
 
 _CRED_TAG_RE = re.compile(r"\(cred [^)]+\)")
+# El hallazgo de la lista REAL de usuarios del dominio (no los avisos que solo la mencionan)
+_AD_USERLIST_RE = re.compile(r"AD \(cred [^)]+\): \d+ usuarios del dominio")
 
 
 def _norm_finding_key(f):
@@ -25788,9 +25803,14 @@ def _merge_creds_provided_footprint(old, new):
     venir de JSON (listas) y new recién calculado (tuplas): se normaliza a tupla para comparar,
     nunca se asume un tipo concreto. 'missing'/'ports' se unen sin duplicar."""
     merged = dict(new)
-    seen_steps = {(s.get("cmd"), s.get("output")) for s in new.get("steps", [])}
-    merged["steps"] = list(new.get("steps", [])) + [
-        s for s in old.get("steps", []) if (s.get("cmd"), s.get("output")) not in seen_steps]
+    # Un comando repetido queda UNA vez (su salida cambia en cada pasada: hora, orden…), la de NEW; la
+    # de OLD solo sobrevive si fue la que SÍ funcionó y la de ahora falla.
+    new_steps = list(new.get("steps", []))
+    ran = {s.get("cmd") for s in new_steps}
+    ran_ok = {s.get("cmd") for s in new_steps if s.get("ok")}
+    merged["steps"] = new_steps + [
+        s for s in old.get("steps", [])
+        if s.get("cmd") not in ran or (s.get("ok") and s.get("cmd") not in ran_ok)]
     # Dedup de hallazgos por clave NORMALIZADA: "(cred <X>)" → "(cred)", para que un hallazgo de
     # nivel-DOMINIO (noPac, Domain/Enterprise Admins, MachineAccountQuota, sin bloqueo, N usuarios
     # del dominio, política…) no se duplique solo porque dos credenciales distintas lo confirmaron
@@ -25815,8 +25835,9 @@ def _merge_creds_provided_footprint(old, new):
     merged["findings"] = list(new.get("findings", [])) + [
         f for f in old.get("findings", [])
         if _norm_finding_key(f) not in seen_find and not (_finding_cred_users(f) & new_cred_users)]
-    seen_next = set(new.get("next", []))
-    merged["next"] = list(new.get("next", [])) + [n for n in old.get("next", []) if n not in seen_next]
+    seen_next = {n.split("   #", 1)[0].rstrip() for n in new.get("next", [])}   # mismo comando, otro comentario
+    merged["next"] = list(new.get("next", [])) + [n for n in old.get("next", [])
+                                                  if n.split("   #", 1)[0].rstrip() not in seen_next]
     merged["missing"] = sorted(set(old.get("missing", [])) | set(new.get("missing", [])))
     merged["ports"] = sorted(set(old.get("ports", [])) | set(new.get("ports", [])))
     # Enlace hallazgo→comando: combina el de OLD (recargado del JSON, restaurado por _norm_fp) con el
@@ -26276,7 +26297,7 @@ def run_one(ip, name, args, folder=None):
     # lanzarla con la credencial NUEVA que este run esté probando — ver `known_ad_users` en
     # provided_creds_check: en AD con ACLs estándar cualquier cuenta de dominio ve la misma
     # lista, así que repetirla por cada credencial aportada es coste sin información nueva.
-    _known_ad_users = any("usuarios del dominio" in t for f in prev_creds_provided.values()
+    _known_ad_users = any(_AD_USERLIST_RE.match(t) for f in prev_creds_provided.values()
                           for _s, t in f.get("findings", []))
     fresh_creds_provided = []
     # _win/pcreds YA se calcularon arriba (antes de la Fase 5: footprint_services los necesita
