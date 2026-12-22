@@ -24281,7 +24281,7 @@ def _mark_stale_report(base, reason):
             text = re.sub(f"{_STALE_MARK}.*?{_STALE_MARK}", "", doc.read_text(encoding="utf-8"), flags=re.S)
             block = _STALE_MARK + block + _STALE_MARK
             # La etiqueta <body> lleva atributos (class="has-side"): insertar tras la etiqueta completa.
-            _atomic_write_text(doc, re.sub(anchor, lambda m: m.group(0) + block, text, count=1) if anchor else block + text)
+            _atomic_write_text(doc, re.sub(anchor, lambda m, b=block: m.group(0) + b, text, count=1) if anchor else block + text)
             marked = True
         if marked:
             warn(f"En {base} queda el informe de un run ANTERIOR: lo marco como NO actualizado.")
