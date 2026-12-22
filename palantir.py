@@ -18224,19 +18224,26 @@ def _surface_ad_enum(res, u, mod, out, base=None, seen=None, is_dc=True, ip=None
 # nxc/modules/laps.py imprime por equipo legible:
 #   'Computer:<nombre> User:<usuario relleno a 15> Password:<contraseña>'
 # El campo User va justificado a 15 (':<15'): en LAPSv1 (ms-Mcs-AdmPwd) el usuario va VACÍO → 15
-# espacios antes de 'Password:'. Por eso NO vale 'User:\S+' (exige ≥1 no-espacio justo tras 'User:'
-# y se COMÍA las entradas LAPSv1 con usuario vacío, bug real); se usa '.*?' perezoso hasta
-# 'Password:' para tragarse el relleno o el nombre de la cuenta gestionada (LAPSv2/msLAPS-Password,
-# mismo módulo). '.' no cruza saltos de línea → sigue siendo una entrada por línea.
-_LAPS_HIT_RE = re.compile(r"Computer:(\S+)\s+User:.*?Password:(\S+)")
+# espacios antes de 'Password:'. '(\S*)\s*' (en vez de 'User:\S+', que exige ≥1 no-espacio y se
+# COMÍA las entradas LAPSv1 con usuario vacío, bug real) captura el nombre de la cuenta gestionada
+# en LAPSv2 (msLAPS-Password: viene del JSON 'n', normalmente 'Administrator' pero configurable) y
+# queda vacío en LAPSv1 (_parse_laps_hits rellena 'Administrator' ahí — v1/ms-Mcs-AdmPwd SIEMPRE
+# rota la cuenta Administrator local, nunca lleva el nombre en el atributo). Confirmado contra
+# nxc/modules/laps.py real: 'for sAMAccountName, user, password in laps_computers: …highlight(…)'.
+_LAPS_HIT_RE = re.compile(r"Computer:(\S+)\s+User:(\S*)\s*Password:(\S+)")
 
 
 def _parse_laps_hits(out):
-    """(equipo, contraseña) por cada LAPS legible en la salida de `nxc ldap -M laps` (v1 ms-Mcs-AdmPwd
-    y v2 msLAPS-Password, mismo módulo). Formato confirmado en el código fuente de nxc
-    (nxc/modules/laps.py). Tolera el usuario vacío de LAPSv1 (relleno de espacios). Puro → testable
-    sin red."""
-    return _LAPS_HIT_RE.findall(out or "")
+    """(equipo, usuario, contraseña) por cada LAPS legible en la salida de `nxc ldap -M laps` (v1
+    ms-Mcs-AdmPwd y v2 msLAPS-Password, mismo módulo). Formato confirmado en el código fuente de
+    nxc (nxc/modules/laps.py). El usuario vacío de LAPSv1 (relleno de espacios) se normaliza a
+    'Administrator' — v1 rota siempre esa cuenta y nunca trae el nombre en el atributo; v2 sí lo
+    trae (normalmente también 'Administrator', pero configurable) y se respeta tal cual. Puro →
+    testable sin red."""
+    out_hits = []
+    for comp, user, pw in _LAPS_HIT_RE.findall(out or ""):
+        out_hits.append((comp, user.strip() or "Administrator", pw))
+    return out_hits
 
 
 # nxc ldap --gmsa: por cada gMSA (Group Managed Service Account) cuyo managed password puede leer
@@ -19321,10 +19328,22 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
           note="LAPS: ¿esta credencial puede leer la contraseña de administrador local que LAPS rota "
                "automáticamente? Debería poder muy poca gente — SOLO LECTURA (atributo LDAP)")
     if laps_hits:
-        comps = ", ".join(c for c, _pw in laps_hits[:5])
+        comps = ", ".join(c for c, _lu, _pw in laps_hits[:5])
         res["findings"].append(("critica",
             f"LDAP (cred {u}): LAPS legible — {len(laps_hits)} contraseña(s) de administrador local "
             f"recuperada(s): {comps}{' …' if len(laps_hits) > 5 else ''}"))
+        # Retroalimentación (TEMA 6): a diferencia de gMSA (credencial de DOMINIO, válida en
+        # cualquier host), el admin local de LAPS SOLO vale para SU PROPIA máquina — soldarla al
+        # pool de ESTE host (que _reuse_chain reprueba contra `ip`) para OTRO equipo del dominio
+        # sería probar la contraseña del equipo EQUIVOCADO casi siempre, no una reutilización real.
+        # Solo se suelda cuando el nombre de equipo de LAPS coincide con el de ESTE objetivo
+        # (dc_host, ya resuelto por run_one): el caso real de "este mismo host expone su propio
+        # admin local" — nunca el resto de equipos, que quedan solo como hallazgo para el operador.
+        if pool is not None and dc_host:
+            _this_netbios = dc_host.split(".", 1)[0].lower()
+            for _lcomp, _luser, _lpw in laps_hits:
+                if _lcomp.rstrip("$").lower() == _this_netbios:
+                    _pool_add(pool, _luser, _lpw, False)
     # gMSA (Group Managed Service Account): si esta credencial está en el grupo autorizado a
     # leer el managed password (msDS-ManagedPassword) de alguna gMSA, nxc --gmsa devuelve su
     # hash NT DIRECTAMENTE — no hay nada que crackear (la contraseña la gestiona el KDS, 120-240

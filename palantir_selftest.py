@@ -864,11 +864,13 @@ def _selftest_impl():
     # _parse_laps_hits: formato real de nxc/modules/laps.py — 'User:' viene con el usuario
     # rellenado a 15 caracteres (de ahí el '\s+' del regex: puede haber varios espacios antes
     # de 'Password:', no uno solo). Varias líneas → varios equipos; sin 'Password:' no hay hit.
+    # TEMA 6/Priority 1: ahora también devuelve el usuario (3-tupla), para poder reutilizar la
+    # credencial — LAPSv1 (ms-Mcs-AdmPwd) nunca lo trae → se normaliza a 'Administrator'.
     assert _parse_laps_hits(
         "Getting LAPS Passwords\n"
         "Computer:WS01$ User:Administrator      Password:AbCdEf123!\n"
         "Computer:WS02$ User:Administrator      Password:GhIjKl456?\n"
-    ) == [("WS01$", "AbCdEf123!"), ("WS02$", "GhIjKl456?")]
+    ) == [("WS01$", "Administrator", "AbCdEf123!"), ("WS02$", "Administrator", "GhIjKl456?")]
     assert _parse_laps_hits("Getting LAPS Passwords") == []
     assert _parse_laps_hits("") == []
     assert _parse_laps_hits("No result found with attribute ms-MCS-AdmPwd or msLAPS-Password !") == []
@@ -2851,9 +2853,10 @@ def _selftest_impl():
     # _parse_pwd_not_required: parser puro del formato 'User: <name> Status: <enabled|disabled>'
     assert _parse_pwd_not_required(_pnr_out) == [("svc-legacy", "enabled"), ("olduser", "disabled"), ("WS01$", "enabled")]
     assert _parse_pwd_not_required("") == []
-    # LAPSv1 (usuario vacío = 15 espacios): _LAPS_HIT_RE no debe comerse la entrada (bug real)
-    assert _parse_laps_hits("Computer:PC01 User:                Password:Secr3t!") == [("PC01", "Secr3t!")]
-    assert _parse_laps_hits("Computer:PC02 User:admin Password:Adm1nPw") == [("PC02", "Adm1nPw")]   # v2 con usuario
+    # LAPSv1 (usuario vacío = 15 espacios): _LAPS_HIT_RE no debe comerse la entrada (bug real);
+    # el usuario vacío se normaliza a 'Administrator' (v1/ms-Mcs-AdmPwd siempre rota esa cuenta).
+    assert _parse_laps_hits("Computer:PC01 User:                Password:Secr3t!") == [("PC01", "Administrator", "Secr3t!")]
+    assert _parse_laps_hits("Computer:PC02 User:admin Password:Adm1nPw") == [("PC02", "admin", "Adm1nPw")]   # v2 con usuario propio
 
     # AD#7: _filetime_to_unix + _parse_stale_computers (pwdLastSet MUY antiguo en EQUIPOS). FILETIME
     # determinista (now_epoch se pasa, no se lee el reloj). 0 = 'cambiar en próximo login' → None.
@@ -3975,7 +3978,8 @@ def _selftest_impl():
 
     # _creds_enum(ldap, pool=...): un gMSA legible (--gmsa) es credencial de DOMINIO, reutilizable
     # contra cualquier host — debe entrar al pool de reutilización (a diferencia de LAPS, que es
-    # local de UNA máquina concreta y no se añade aquí).
+    # local de UNA máquina concreta: solo se añade si el equipo de LAPS es ESTE MISMO objetivo —
+    # ver el siguiente bloque de pruebas, más abajo).
     _real_rc_gmsa, _real_certipy_gmsa, _real_have_gmsa = run_capture, globals().get("certipy_bin"), globals()["have"]
     globals()["certipy_bin"] = lambda: None
     globals()["have"] = lambda name: False
@@ -4003,6 +4007,40 @@ def _selftest_impl():
                    389, 389, None, domain="inlanefreight.local")
     finally:
         globals()["run_capture"], globals()["certipy_bin"], globals()["have"] = _real_rc_gmsa, _real_certipy_gmsa, _real_have_gmsa
+
+    # TEMA 6/Priority 1: LAPS SÍ alimenta el pool, pero SOLO cuando el equipo de LAPS es ESTE
+    # MISMO objetivo (dc_host) — el admin local de LAPS no vale contra otro equipo del dominio.
+    _real_rc_laps, _real_certipy_laps, _real_have_laps = run_capture, globals().get("certipy_bin"), globals()["have"]
+    globals()["certipy_bin"] = lambda: None
+    globals()["have"] = lambda name: False
+
+    def _fake_laps_rc(cmd, timeout=None, quiet=False, **kw):
+        if "-M" in cmd and "laps" in cmd:
+            return 0, ("LDAP 10.0.0.1 389 DC01 [*] Computer:DC01$ User:Administrator      Password:S3lfAdm1n!\n"
+                       "LDAP 10.0.0.1 389 DC01 [*] Computer:WS02$ User:Administrator      Password:OtherBox!\n")
+        return 0, "LDAP 10.0.0.1 389 DC01 [*] ok"
+    globals()["run_capture"] = _fake_laps_rc
+    _ceres_laps = _fp("reuse-ldap", "x", [389])
+    _laps_pool = []
+    try:
+        _creds_enum(_ceres_laps, "FAKE_NXC", "ldap", "10.0.0.1", "jon", "Welcome1", False, False, True,
+                   389, 389, None, domain="inlanefreight.local", dc_host="dc01.inlanefreight.local", pool=_laps_pool)
+    finally:
+        globals()["run_capture"], globals()["certipy_bin"], globals()["have"] = _real_rc_laps, _real_certipy_laps, _real_have_laps
+    # el equipo que coincide con dc_host (DC01) SÍ entra al pool; el OTRO equipo (WS02) no.
+    assert _laps_pool == [{"user": "Administrator", "secret": "S3lfAdm1n!", "is_hash": False}], _laps_pool
+    assert any(s == "critica" and "LAPS legible" in t and "DC01$" in t and "WS02$" in t
+               for s, t in _ceres_laps["findings"]), _ceres_laps["findings"]   # el hallazgo sigue listando AMBOS equipos
+    # sin dc_host (no se sabe si ESTE objetivo es alguno de los equipos listados): no se suelda nada.
+    _ceres_laps_nodc = _fp("reuse-ldap", "x", [389])
+    _laps_pool_nodc = []
+    globals()["run_capture"] = _fake_laps_rc
+    try:
+        _creds_enum(_ceres_laps_nodc, "FAKE_NXC", "ldap", "10.0.0.1", "jon", "Welcome1", False, False, True,
+                   389, 389, None, domain="inlanefreight.local", pool=_laps_pool_nodc)
+    finally:
+        globals()["run_capture"], globals()["certipy_bin"], globals()["have"] = _real_rc_laps, _real_certipy_laps, _real_have_laps
+    assert _laps_pool_nodc == [], _laps_pool_nodc
 
     # _creds_enum(smb, pool=...): GPP autologon (Registry.xml) ya tenía parser estructurado
     # (_parse_gpp_autologin, usado en _dump_creds_batch1 tras Pwn3d!) pero esta 2ª vía (con
