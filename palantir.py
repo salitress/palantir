@@ -3388,17 +3388,50 @@ _NXC_OBJREPR_RE = re.compile(
     r"|^\s*0x[0-9a-fA-F]+>[,\]]?\s*$")   # cola envuelta: '0x<hex>>' / ',' / ']'
 
 
+# El RichHandler parte cada registro del log interno en varias líneas: SOLO la primera lleva el
+# 'fichero.py:NNN' que corta _NXC_NOISE_RE; las de continuación salen sangradas a la columna del
+# mensaje (>= 20 espacios) y sobrevivían al filtro ('hostname=…, kerberos=False,' / 'ipv6=False…'
+# / 'baseDN', repetidas en cada llamada a nxc). La salida REAL de un protocolo/módulo empieza
+# siempre en la columna 0 (etiqueta, IP, puerto, host — _NXC_RESULT_RE), así que no se confunden.
+_NXC_CONT_RE = re.compile(r"^[ \t]{20}")
+_NXC_RESULT_RE = re.compile(r"^[A-Z][\w.\-]*[ \t]+\S+[ \t]+\d{1,5}[ \t]+\S")
+# Última línea de un traceback ('UnicodeError: …', 'impacket.x.SessionError'); exige 'Nombre:' o el
+# nombre a solas para no confundirla con un trozo de código envuelto ('Error as e:').
+_PY_EXC_LINE_RE = re.compile(r"^(?:\w+\.)*\w*(?:Error|Exception|Exit|Interrupt)(?::[ \t].*)?$")
+
+
 def _strip_nxc_noise(cmd, output):
     """Quita del 'output' de una invocación de nxc (ver _NXC_BASENAMES) las líneas de log
-    interno de la librería (ver los comentarios de _NXC_NOISE_RE y _NXC_OBJREPR_RE). Para
-    cualquier otro comando, devuelve 'output' sin tocar. Puro → testeable sin red."""
+    interno de la librería (ver los comentarios de _NXC_NOISE_RE, _NXC_OBJREPR_RE y _NXC_CONT_RE)
+    y colapsa cada traceback de Python en UNA sola línea (un traceback 'rich' son ~100 líneas de
+    código fuente de impacket; seis iguales llegaron a ser el 14% del informe). La salida completa
+    sigue en commands.log. Para cualquier otro comando, devuelve 'output' sin tocar. Idempotente.
+    Puro → testeable sin red."""
     if not output:
         return output
     first = (cmd or "").split(None, 1)
     if not first or Path(first[0]).name not in _NXC_BASENAMES:
         return output
-    kept = [line for line in output.splitlines()
-            if not _NXC_NOISE_RE.search(line) and not _NXC_OBJREPR_RE.search(line)]
+    lines, kept, i = output.splitlines(), [], 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if "Traceback (most recent call last)" in line:
+            rich, exc = line[:1] in (" ", "\t"), ""     # rich: TODO el bloque va sangrado
+            while i < len(lines) and not _NXC_RESULT_RE.match(lines[i]):
+                body, text = lines[i], lines[i].strip()
+                if text and body[:1] not in (" ", "\t"):
+                    if not rich and _PY_EXC_LINE_RE.match(text):   # traceback plano: excepción en col. 0
+                        exc = text
+                        i += 1
+                    break
+                if rich and _PY_EXC_LINE_RE.match(text):
+                    exc = text
+                i += 1
+            kept.append("[traceback de Python de nxc omitido" + (f": {exc[:200]}" if exc else "")
+                        + " — completo en commands.log]")
+        elif not (_NXC_NOISE_RE.search(line) or _NXC_OBJREPR_RE.search(line) or _NXC_CONT_RE.match(line)):
+            kept.append(line)
     return "\n".join(kept)
 
 
@@ -22349,7 +22382,8 @@ def _html_steps_raw(steps):
         out.append(f'<div class="cmd">{mark} $ {_h(st["cmd"])}{_copy_btn(st["cmd"])}</div>')
         if st.get("note"):                            # modo educativo: el porqué de cada comando
             out.append(f'<div class="why">↳ por qué: {_h(st["note"])}</div>')
-        output = st["output"]
+        # También al PINTAR, no solo en _step: un --resume recarga pasos de un findings.json antiguo.
+        output = _strip_nxc_noise(st["cmd"], st["output"])
         if output:
             lines = output.split("\n")
             if len(lines) > _STEP_OUT_FOLD_LINES:

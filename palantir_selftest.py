@@ -10799,6 +10799,41 @@ def _selftest_impl():
     # Un comando que NO es nxc se queda intacto, aunque su salida por casualidad termine en algo.py:1
     assert _strip_nxc_noise("python3 script.py:1", "cualquier salida.py:1") == "cualquier salida.py:1"
     assert _strip_nxc_noise("nxc smb x", "") == ""   # sin salida: no revienta
+    # Continuaciones del RichHandler (sangradas a la columna del mensaje, sin 'fichero.py:NNN') y
+    # tracebacks: fuera las primeras, una sola línea los segundos. Formato real (nxc wmi, DC con
+    # NTLM deshabilitado), incluidas las líneas en blanco rellenas a 80 columnas.
+    _cont = " " * 20
+    _nxc_tb = "\n".join([
+        _cont + "hostname=10.129.232.130, kerberos=False,                    ",
+        _cont + "ipv6=False, link-local ipv6=False                           ",
+        _cont + "    Traceback (most recent call last)                       ",
+        _cont + "  /usr/lib/python3/dist-packages/nxc/con                    ",
+        " " * 80,
+        _cont + "    174         self.logger.info(f\"Socke                    ",
+        _cont + "    180         except Exception as e:                      ",
+        _cont + "BufferTooShort: unpack requires a buffer of 2 bytes",
+        _cont + "Error as e:",
+        _cont + "UnicodeDecodeError: 'utf-8' codec can't decode byte",
+        "WMI         10.129.232.130  135    DC               [-] voleur.htb\\: STATUS_NOT_SUPPORTED",
+        "[-] Module GPP_PRIVILEGES is not supported for protocol wmi",
+    ])
+    _tb_clean = _strip_nxc_noise("/usr/bin/nxc wmi 10.129.232.130 -u '' -p ''", _nxc_tb)
+    assert _tb_clean.split("\n") == [
+        "[traceback de Python de nxc omitido: UnicodeDecodeError: 'utf-8' codec can't decode byte "
+        "— completo en commands.log]",
+        "WMI         10.129.232.130  135    DC               [-] voleur.htb\\: STATUS_NOT_SUPPORTED",
+        "[-] Module GPP_PRIVILEGES is not supported for protocol wmi"], _tb_clean
+    assert _strip_nxc_noise("nxc wmi x", _tb_clean) == _tb_clean   # idempotente (se reaplica al pintar)
+    # Traceback PLANO de Python (nxc que revienta): se conserva la excepción y lo que venga después.
+    _plain_tb = ("Traceback (most recent call last):\n  File \"/usr/bin/nxc\", line 8, in <module>\n"
+                 "    sys.exit(main())\nKeyError: 'tunnel'\n[*] sigue vivo")
+    assert _strip_nxc_noise("nxc smb x", _plain_tb) == (
+        "[traceback de Python de nxc omitido: KeyError: 'tunnel' — completo en commands.log]\n[*] sigue vivo")
+    # Un findings.json ANTIGUO (--resume) se limpia también al pintar.
+    _old_h = _html_steps_raw([{"cmd": "nxc smb x -u '' -p ''", "ok": False, "note": "",
+                              "output": _cont + "ipv6=False, link-local ipv6=False\nSMB  1.1.1.1  445  DC  [-] no"}])
+    assert "link-local" not in _old_h and "[-] no" in _old_h, _old_h
+
     # _step() ya aplica el filtro solo — el informe nunca ve el log interno, commands.log (ver
     # _log_nxc_output, aparte) sigue completo porque usa la salida CRUDA, no la de _step().
     _nres_noise = _fp("smb", "SMB", [445])
