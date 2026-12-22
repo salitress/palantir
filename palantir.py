@@ -21718,7 +21718,8 @@ _STRONG_KW_RE = re.compile(
 # saliendo en cards de "ya tienes Administrator (Pwn3d!)".
 _PRE_FOOTHOLD_STEP_RE = re.compile(
     r"queryuser <RID>|brute de RIDs|-u '' -p ''|"
-    r"(?:smbclient|rpcclient|smbmap)\b[^\n]*\s-N\b", re.I)
+    r"(?:smbclient|rpcclient|smbmap)\b[^\n]*\s-N\b|"
+    r"ldapsearch\b(?=[^\n#]*\s-x\b)(?![^\n#]*\s-D\b)", re.I)
 
 # Hallazgo POST-FOOTHOLD: ya hay una credencial válida / admin en mano para el objetivo
 # ('credencial aportada …', '(cred X): …', 'Pwn3d!', 'credencial … válida'). En estos, los pasos
@@ -22385,6 +22386,9 @@ def _comment_start(line):
 
 # Una frase, no un comando: 'Confirma …', 'Si entras: …', "rpcclient: 'queryuser <RID>' / …".
 _PROSE_STEP_RE = re.compile(r"^(?:[A-ZÁÉÍÓÚÑ¿¡][a-záéíóúñü]*[,:]?[ \t]|[\w\-]+:[ \t])")
+# "shell cuando tengas credenciales válidas" deja de ser condicional si el comando ya las lleva puestas.
+_STALE_COND_RE = re.compile(r"[ \t]*\(?\bcuando tengas (?:las |unas )?credenciales(?: válidas)?\)?")
+_CRED_PLACEHOLDER_RE = re.compile(r"(?<![\w^])(?:USER|PASS|HASH)(?![\w^])")
 # 'cliente  ->  lo que se teclea DENTRO': lo de la derecha no forma parte del comando de shell.
 _STEP_ARROW_RE = re.compile(r"[ \t]{2,}(?:->|→)[ \t]{2,}")
 
@@ -22410,7 +22414,10 @@ def _split_cmd(step):
             cmds.append(cmd)
         if note:
             notes.append(note)
-    return "\n".join(cmds), " — ".join(notes)
+    cmd, note = "\n".join(cmds), " — ".join(notes)
+    if cmd and not _CRED_PLACEHOLDER_RE.search(cmd):
+        note = _STALE_COND_RE.sub("", note).strip(" —")
+    return cmd, note
 
 
 def _html_next_item(step, ref=False):
@@ -24580,6 +24587,104 @@ def _strip_redundant_roast_suggestions(footprints):
         fpr["next"] = [n for n in fpr["next"] if not n.endswith(_REDUNDANT_ROAST_SUFFIXES)]
 
 
+# Con una credencial de DOMINIO ya confirmada, parte de los next-steps escritos antes dejan de
+# tener sentido (anónimos, "si aún no tienes credenciales") y, si el DC no acepta NTLM, los que
+# usan la credencial sin Kerberos fallan SIEMPRE.
+_DOMAIN_CRED_PROTOS = ("smb", "ldap", "winrm", "wmi", "msrpc", "mssql", "kerberos", "rdp", "adws")
+_ANON_AUTH_RE = re.compile(r"-u\s+(?:''|\"\")\s+-p\s+(?:''|\"\")")
+_ANON_STEP_RE = re.compile(
+    _ANON_AUTH_RE.pattern + r"|\bldapsearch\b(?=.*\s-x\b)(?!.*\s-D\b)"
+    r"|\b(?:smbclient|rpcclient|smbmap)\b.*\s-N\b|\brpcclient\b.*\s-U\s*(?:''|\"\")")
+_NO_CRED_YET_RE = re.compile(r"\b(?:si|cuando)\b[^#]*?\bno (?:tiene|tienes|tengas) credenciales")
+# El hallazgo de _kerberos_fallback: esa credencial SOLO entra por Kerberos (NTLM restringido en el DC).
+_KRB_ONLY_FINDING_RE = re.compile(r"STATUS_NOT_SUPPORTED con NTLM, pero «([^»]+)» SÍ es una credencial VÁLIDA por Kerberos")
+_SH_WORD = r"(?:'[^']*'|\"[^\"]*\"|[^\s'\"])+"
+
+
+def _drop_outdated_steps(footprints, auth):
+    """Quita los pasos anónimos y los de "si aún no tienes credenciales". Un 'nxc … -M módulo'
+    anónimo no se tira: se reescribe con la credencial (`auth` = '-u X -p Y' / '-u X -H Z'),
+    porque el módulo no llega a correr si el login anónimo se rechaza. Muta `footprints`."""
+    def fix(step):
+        pos = _comment_start(step)
+        cmd, note = (step[:pos], step[pos:]) if pos >= 0 else (step, "")
+        if _NO_CRED_YET_RE.search(note):
+            return None
+        if not _ANON_STEP_RE.search(cmd):
+            return step
+        if " -M " in cmd and _ANON_AUTH_RE.search(cmd):
+            return _ANON_AUTH_RE.sub(lambda _m: auth, cmd) + note
+        return None
+
+    for fpr in footprints:
+        fpr["next"] = [n for n in (fix(x) for x in fpr["next"]) if n is not None]
+        cmd_for = fpr.get("_cmd_for") or {}
+        for key in list(cmd_for):
+            cmd_for[key] = [n for n in (fix(x) for x in cmd_for[key]) if n is not None]
+            if not cmd_for[key]:
+                del cmd_for[key]
+
+
+def _kerberos_step(step, users, fqdn, domain):
+    """Adapta un next-step que usa una credencial de `users` a un DC sin NTLM: '-k' en las
+    herramientas que lo admiten (con FQDN donde el SPN lo exige), getTGT + 'evil-winrm -r' para
+    WinRM (ni nxc ni evil-winrm aceptan la contraseña por Kerberos) y un aviso en el resto.
+    Idempotente. Puro → testeable sin red."""
+    pos = _comment_start(step)
+    cmd, note = (step[:pos].rstrip(), step[pos:]) if pos >= 0 else (step, "")
+    user = next((u for u in users if re.search(r"(?<![\w.$\-])" + re.escape(u) + r"(?![\w$\-]|\.\w)", cmd)), None)
+    words = re.findall(_SH_WORD, cmd)
+    if words[:1] == ["sudo"]:
+        words = words[1:]
+    if not user or not words or "\n" in cmd or "--local-auth" in cmd:
+        return step
+    tool = Path(words[0]).name
+    proto = words[1] if len(words) > 1 else ""
+    has_k = re.search(r"\s(?:-k|--kerberos)(?=\s|$)", cmd)
+    ip_m = re.search(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])", cmd)
+    ip = ip_m.group(0) if ip_m else ""
+
+    def k_after_secret(c):
+        return re.sub(r"(\s-(?:p|H)\s+" + _SH_WORD + ")", r"\1 -k", c, count=1)
+
+    if (tool == "evil-winrm" and " -r " not in cmd) or (tool in _NXC_BASENAMES and proto == "winrm"):
+        secret = re.search(r"\s-(p|H)\s+(" + _SH_WORD + ")", cmd)
+        if not (secret and domain and (fqdn or ip)):
+            return step
+        try:
+            value = "".join(shlex.split(secret.group(2)))
+        except ValueError:
+            return step
+        account = (f"{shlex.quote(f'{domain}/{user}')} -hashes :{shlex.quote(value)}" if secret.group(1) == "H"
+                   else shlex.quote(f"{domain}/{user}:{value}"))
+        return (f"impacket-getTGT {account} && KRB5CCNAME={shlex.quote(user + '.ccache')} "
+                f"evil-winrm -i {fqdn or ip} -r {domain.upper()}   # shell por WinRM con Kerberos (NTLM "
+                "deshabilitado en el DC)" + (f"; si da KRB_AP_ERR_SKEW: sudo ntpdate {ip}" if ip else ""))
+    if has_k:
+        return step
+    if tool in _NXC_BASENAMES:
+        if proto in ("smb", "ldap", "wmi", "mssql", "rdp"):
+            cmd = k_after_secret(cmd)
+    elif tool.startswith("impacket-") and tool != "impacket-getTGT":
+        cmd = re.sub(r"(^|\s)(\S*impacket-[\w.\-]+)", r"\1\2 -k", cmd, count=1)
+        if fqdn and ip and "@" + ip in cmd:                  # el SPN exige el nombre, no la IP
+            cmd = cmd.replace("@" + ip, "@" + fqdn)
+            if "-dc-ip" not in cmd:
+                cmd += f" -dc-ip {ip}"
+    elif tool in ("certipy", "certipy-ad"):
+        cmd = k_after_secret(cmd)
+        if fqdn and " -target " not in cmd:
+            cmd += f" -target {fqdn}"
+    elif tool == "bloodyAD":
+        cmd = k_after_secret(cmd)
+        if fqdn and ip:
+            cmd = cmd.replace(f"--host {ip}", f"--host {fqdn}")
+    elif tool in ("coercer", "ldeep", "SOAPy", "petitpotam.py") or tool.startswith("xfreerdp"):
+        warn_note = "OJO: el DC no acepta NTLM, hace falta Kerberos"
+        return step if warn_note in note else (f"{cmd}   {note} — {warn_note}" if note else f"{cmd}   # {warn_note}")
+    return f"{cmd}   {note}" if note else cmd
+
+
 def _fill_cred_placeholder(footprints):
     """Varios next-steps ('evil-winrm -i ip -u USER -p PASS', 'impacket-wmiexec
     DOMINIO/USER:PASS@ip', 'nxc smb ip -u USER -p PASS -x whoami', 'xfreerdp ... /u:USER
@@ -24612,7 +24717,11 @@ def _fill_cred_placeholder(footprints):
     _signing_disabled/_coerce de _combine_relay_opportunity)."""
     best, best_admin = None, False
     best_hash, best_hash_admin = None, False
+    domain_cred = False
     for fpr in footprints:
+        if (fpr.get("_valid_cred") or fpr.get("_valid_cred_hash")) and \
+                re.sub(r"^(?:reuse|creds)-", "", fpr.get("proto", "")) in _DOMAIN_CRED_PROTOS:
+            domain_cred = True
         cred = fpr.pop("_valid_cred", None)
         admin = fpr.pop("_valid_cred_admin", False)
         if cred and (best is None or (admin and not best_admin)):
@@ -24677,6 +24786,20 @@ def _fill_cred_placeholder(footprints):
                 continue   # solo hash, sin plaintext → fuera las de contraseña con placeholder
             pruned.append(n)
         fpr["next"] = pruned
+    cred = best or best_hash
+    if domain_cred and cred:
+        _drop_outdated_steps(footprints, f"-u {shlex.quote(cred[0])} " + (
+            f"-p {shlex.quote(cred[1]) if cred[1] else chr(39) * 2}" if best else f"-H {shlex.quote(cred[1])}"))
+    # NTLM restringido es una política del DC entero: si UNA credencial solo entró por Kerberos,
+    # todas las credenciales de dominio confirmadas necesitan '-k'.
+    krb_users = {m.group(1) for fpr in footprints for _s, t in fpr["findings"]
+                 for m in [_KRB_ONLY_FINDING_RE.search(str(t))] if m}
+    if krb_users:
+        users = sorted(krb_users | {c[0] for c in (best, best_hash) if c}, key=len, reverse=True)
+        name, domain = _nxc_identity_from_footprints(footprints)
+        fqdn = f"{name.lower()}.{domain}" if name and domain else None
+        for fpr in footprints:
+            _map_cmds(fpr, lambda n: _kerberos_step(n, users, fqdn, domain))
 
 
 def _combine_relay_opportunity(footprints, ip):

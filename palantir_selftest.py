@@ -4558,6 +4558,43 @@ def _selftest_impl():
     _fill_cred_placeholder([_fc_noroast])
     assert any("AS-REP roast (con creds)" in n for n in _fc_noroast["next"]), _fc_noroast["next"]
 
+    # DC sin NTLM (la credencial solo entró por Kerberos): los next-steps que la usan llevan '-k' (o el
+    # flujo getTGT en WinRM) y los anónimos / "si aún no tienes credenciales" desaparecen.
+    _krb_fp = _fp("smb", "SMB", [445])
+    _krb_fp["steps"] = [{"cmd": "nxc smb 10.0.0.9", "ok": False, "note": "",
+                         "output": "SMB 10.0.0.9 445 DC [*] x (name:DC) (domain:corp.htb) (NTLM:False)"}]
+    _krb_fp["next"] = [
+        "nxc smb 10.0.0.9 -u USER -p PASS -x whoami   # ejecución remota",
+        "impacket-wmiexec corp.htb/USER:PASS@10.0.0.9   # RCE por WMI",
+        "evil-winrm -i 10.0.0.9 -u USER -p PASS   # shell cuando tengas credenciales válidas",
+        "ldapsearch -x -H ldap://10.0.0.9 -b DC=corp,DC=htb   # volcado anónimo del árbol",
+        "nxc smb 10.0.0.9 -u '' -p '' -M timeroast   # hashes por NTP",
+        "smbclient -N -L //10.0.0.9   # sesión nula",
+        "impacket-GetNPUsers corp.htb/ -usersfile u.txt -no-pass   # AS-REP (si la Fase 5d aún no tiene credenciales)",
+        "nxc ssh 10.0.0.9 -u bob -p 'S3 cr' -x id   # ssh no habla Kerberos",
+    ]
+    _krb_reuse = _fp("reuse-smb", "x", [445])
+    _krb_reuse["findings"] = [("alta", "SMB: STATUS_NOT_SUPPORTED con NTLM, pero «bob» SÍ es una credencial VÁLIDA por Kerberos — x")]
+    _stash_valid_cred(_krb_reuse, "bob", "S3 cr", False)
+    _fill_cred_placeholder([_krb_fp, _krb_reuse])
+    _kn = _krb_fp["next"]
+    assert _kn[0] == "nxc smb 10.0.0.9 -u bob -p 'S3 cr' -k -x whoami   # ejecución remota", _kn
+    assert _kn[1] == "impacket-wmiexec -k 'corp.htb/bob:S3 cr'@dc.corp.htb -dc-ip 10.0.0.9   # RCE por WMI" \
+        or _kn[1] == "impacket-wmiexec -k corp.htb/bob:'S3 cr'@dc.corp.htb -dc-ip 10.0.0.9   # RCE por WMI", _kn[1]
+    assert _kn[2].startswith("impacket-getTGT 'corp.htb/bob:S3 cr' && KRB5CCNAME=bob.ccache "
+                             "evil-winrm -i dc.corp.htb -r CORP.HTB"), _kn[2]
+    assert _kn[3] == "nxc smb 10.0.0.9 -u bob -p 'S3 cr' -k -M timeroast   # hashes por NTP", _kn
+    assert _kn[4] == "nxc ssh 10.0.0.9 -u bob -p 'S3 cr' -x id   # ssh no habla Kerberos" and len(_kn) == 5, _kn
+    assert _kerberos_step(_kn[0], ["bob"], "dc.corp.htb", "corp.htb") == _kn[0]   # idempotente
+    assert _kerberos_step("nxc smb 10.0.0.9 -u bobby -p x", ["bob"], None, None) == "nxc smb 10.0.0.9 -u bobby -p x"
+    # Sin Kerberos obligatorio no se añade '-k'; la nota condicional se cae al pintar si el comando ya
+    # lleva la credencial, y se mantiene si sigue siendo plantilla.
+    assert _split_cmd("evil-winrm -i h -u a -p b   # shell cuando tengas credenciales válidas")[1] == "shell"
+    assert "cuando tengas" in _split_cmd("evil-winrm -i h -u USER -p PASS   # shell cuando tengas credenciales válidas")[1]
+    assert _cmds_for("LDAP: credencial aportada válida — «bob»",
+                     ["ldapsearch -x -H ldap://h -b DC=a   # anónimo", "nxc ldap h -u bob -p x --users"]) \
+        == ["nxc ldap h -u bob -p x --users"]
+
     # Pass-the-hash (operator-reported: Administrator con -H tras backup_operator→DCSync, Pwn3d!
     # confirmado por LDAP/SMB/WINRM/WMI, pero el informe no daba NINGÚN comando para conectarse —
     # ni evil-winrm, ni wmiexec, ni xfreerdp — porque _stash_valid_cred descartaba CUALQUIER hash
