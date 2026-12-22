@@ -3166,7 +3166,7 @@ def _selftest_impl():
                 pass
             _calls.clear()
             globals()["RESUME"], globals()["run_capture"] = True, _fake_spray_timeout
-            _again = _spray_phase("10.0.0.1", "corp.local", _d, _dc_services)
+            _again, _ = _spray_phase("10.0.0.1", "corp.local", _d, _dc_services)
             if _cutter is _fake_spray_neterr:
                 assert len(_calls) == 1, _calls   # no llegó a rociar → se reintenta
             else:
@@ -12818,7 +12818,7 @@ def _selftest_impl():
             "deep_scan": lambda *a, **k: {"ports": [dict(_SVC80)], "host": {}},
             "udp_scan": lambda *a, **k: [],
             "grab_all_banners": lambda *a, **k: None,
-            "primary_web_ports": lambda ip_, webs, hn=(): (webs, {}),
+            "primary_web_ports": lambda ip_, webs, hn=(): (webs, {}, []),
             "footprint_services": lambda *a, **k: ([web_fp()], {80: "Apache PHP"}),
             "footprint_web_slow": lambda *a, **k: None,
             "vuln_search": lambda *a, **k: [],
