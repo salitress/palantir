@@ -1,4 +1,7 @@
-# palantir
+<picture>
+  <source media="(max-width: 600px)" srcset="img/cover-en-mobile.svg">
+  <img src="img/cover-en.svg" width="100%" alt="palantir: see the whole target before you touch it">
+</picture>
 
 [![selftest](https://github.com/salitress/palantir/actions/workflows/selftest.yml/badge.svg)](https://github.com/salitress/palantir/actions/workflows/selftest.yml)
 [![Release](https://img.shields.io/github/v/release/salitress/palantir?label=release)](https://github.com/salitress/palantir/releases)
