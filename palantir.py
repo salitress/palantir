@@ -1212,7 +1212,7 @@ def _nmap_finished_exit(path):
     return (fin.get("exit") or None) if fin is not None else None
 
 
-def _scan_meta_footprint(ip, missing=None, fase2_truncada=False):
+def _scan_meta_footprint(ip, missing=None, fase2_truncada=False, port_args=("-p-",)):
     """Footprint sintético 'Escaneo / cobertura' con metadata de reproducibilidad del escaneo
     (super-auditoría: todo SOLO LECTURA sobre lo que nmap ya reportó), para que el informe sea
     honesto sobre lo que midió en vez de leerse siempre como 'esto es todo lo que hay':
@@ -1229,7 +1229,7 @@ def _scan_meta_footprint(ip, missing=None, fase2_truncada=False):
     else:
         st = "connect scan (-sT): sin root, nmap no puede hacer SYN raw"
     findings.append(("info", f"Escaneo: tipo efectivo = {st}. "
-                     f"Reproducible con: nmap {scan_type()} -p- {ip}"))
+                     f"Reproducible con: nmap {scan_type()} -Pn {' '.join(port_args)} {ip}"))
     if missing:
         ml = ", ".join(map(str, missing))
         findings.append(("media",
@@ -1303,10 +1303,17 @@ def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, 
 _CMS_TOOLS = ("wpscan", "joomscan", "droopescan")
 
 
-def _creds_confirmed(footprints):
+# Protocolos en los que un login confirmado es una credencial de DOMINIO (para el grafo de ataque)
+_AD_CRED_PROTOS = ("smb", "ldap", "winrm", "wmi", "rdp", "mssql", "reuse")
+
+
+def _creds_confirmed(footprints, protos=None):
     """¿Alguna credencial APORTADA quedó confirmada (de este run o recargada de un --resume)? Los
-    footprints 'creds_provided' solo marcan «alta»/«critica» tras un login real."""
+    footprints 'creds_provided' solo marcan «alta»/«critica» tras un login real. `protos`: limita a
+    esos protocolos ('reuse-smb' → 'smb')."""
     for f in footprints:
+        if protos is not None and re.sub(r"^reuse-", "", str(f.get("proto"))) not in protos:
+            continue
         if f.get("_valid_cred") or f.get("_valid_cred_hash"):
             return True
         if f.get("phase") == "creds_provided" and any(s in ("alta", "critica") for s, _t in f.get("findings", [])):
@@ -25650,6 +25657,8 @@ def run_one(ip, name, args, folder=None):
     prev = _load_prev_findings(base) if args.resume else None
 
     forced_ports = _parse_ports(args.port) if args.port else None
+    port_args = (["-p", ",".join(map(str, forced_ports))] if forced_ports       # lo que se escanea DE VERDAD
+                 else ["--top-ports", "1000"] if args.top else ["-p-"])
     if args.port and not forced_ports:
         warn("--port no tenía ningún puerto válido; hago el barrido normal.")
     # Por un túnel/pivot NO se recorta el alcance: el -p- entero funciona con --max-retries 10
@@ -25702,6 +25711,7 @@ def run_one(ip, name, args, folder=None):
         ports = fast_ports(ip, nmapdir, args.min_rate, args.top, stealth=args.stealth,
                            source_port=args.source_port, ports=[80, 443, 8080, 8443], tunnel=args.tunnel, tag="fast_web")
         if ports:
+            port_args = ["-p", "80,443,8080,8443"]
             scan_gaps.append(("media", "El barrido de puertos no devolvió nada: SOLO se miraron 80/443/8080/8443. "
                                        "El resto de puertos está SIN comprobar (revisa VPN/filtrado y repite)."))
     if not ports:
@@ -26067,9 +26077,13 @@ def run_one(ip, name, args, folder=None):
         _phase_fail("kerbrute diferido (fallback)", e, base)
     # Metadata de escaneo (tipo efectivo, puertos 'flapping', Fase 2 truncada): se añade al final
     # para que viaje al informe/JSON como una sección propia, no solo como aviso efímero en pantalla.
-    _scan_fp = _scan_meta_footprint(ip, missing=missing, fase2_truncada=_fase2_truncada)
+    _scan_fp = _scan_meta_footprint(ip, missing=missing, fase2_truncada=_fase2_truncada, port_args=port_args)
     if _scan_fp:
         footprints.append(_scan_fp)
+    # Relay reflexivo: combina SMB signing no requerido + coacción NTLM (MSRPC) del MISMO host, si
+    # ambos aparecen — ver _combine_relay_opportunity. ANTES del reasoner (su arista nace de este
+    # hallazgo) y de los rellenos de placeholders (que así rellenan también su comando).
+    _combine_relay_opportunity(footprints, ip)
     # Reasoner de caminos AD (v2.12.0): del hallazgo al CAMINO. Sobre lo que YA se detectó (no
     # re-escanea), construye el grafo de ataque y calcula la ruta más corta a Domain Admin desde el
     # foothold actual. Recommend-only. Otro footprint meta; antes del ledger para que la ruta salga
@@ -26082,8 +26096,10 @@ def run_one(ip, name, args, folder=None):
         # "GoodSync Server" disparaba un 'Camino a Domain Admin' CRÍTICO inventado). Todas las aristas
         # AD reales nacen de footprints, así que restringir la entrada no pierde ninguna.
         _ad_findings = [f for fp in footprints for f in fp["findings"]]
-        _adp_fp = _ad_path_footprint(_ad_findings, ip,
-                                     has_creds=bool(args.user or args.user_list or args.creds_file))
+        # «Tienes credencial» = un login CONFIRMADO, no que se pasara -u (con --local-auth, solo
+        # LDAP prueba una cuenta de dominio).
+        _adp_fp = _ad_path_footprint(_ad_findings, ip, has_creds=_creds_confirmed(
+            footprints, ("ldap",) if args.local_auth else _AD_CRED_PROTOS))
         if _adp_fp:
             footprints.append(_adp_fp)
     except Exception as e:
@@ -26166,11 +26182,7 @@ def run_one(ip, name, args, folder=None):
     # credencial de verdad, se rellena en los next-steps genéricos (evil-winrm, wmiexec, nxc
     # ... -x whoami…) que se generaron ANTES de que esa credencial existiera.
     _fill_cred_placeholder(footprints)
-    # Relay reflexivo: combina SMB signing no requerido + coacción NTLM (MSRPC) del MISMO host,
-    # si ambos aparecen — ver _combine_relay_opportunity. Mismo sitio que los dos rellenos de
-    # arriba (y por la misma razón: funciona igual en fresco que tras --resume).
-    _combine_relay_opportunity(footprints, ip)
-    # brutespray multi-protocolo: mismo momento que el relay de arriba (necesita conocer TODOS
+    # brutespray multi-protocolo: mismo momento que los rellenos de arriba (necesita conocer TODOS
     # los footprints ya corridos) — solo añade algo al informe si hay 2+ servicios crackeables
     # (ver _suggest_brutespray); con 0 o 1, no mete ruido.
     _bs_fp = _suggest_brutespray(footprints, ip)

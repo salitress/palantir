@@ -12708,4 +12708,44 @@ def _selftest_impl():
         assert ":8000 NO se llegó a fuzzear" in _cov(_d), _cov(_d)
     assert fuzz_dirs is _real_fdirs
 
+    # E6: «Reproducible con» refleja los puertos que se escanearon de verdad
+    def _meta(data):
+        return " ".join(t for f in data["footprints"] if f["proto"] == "scan" for _s, t in f["findings"])
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, argv=["--top"])
+        assert "--top-ports 1000 10.9.9.9" in _meta(_d) and "-p- " not in _meta(_d), _meta(_d)
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, argv=["--port", "80"])
+        assert "-p 80 10.9.9.9" in _meta(_d), _meta(_d)
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, over={"fast_ports": lambda *a, **k: [80] if k.get("tag") == "fast_web" else []})
+        assert "-p 80,443,8080,8443 10.9.9.9" in _meta(_d), _meta(_d)
+        assert "SOLO se miraron 80/443/8080/8443" in _cov(_d), _cov(_d)
+
+    # E7 + L4: el camino «desde una credencial de dominio» exige un login confirmado, y el relay
+    # reflexivo ya existe cuando el reasoner corre
+    def _relay_fps(*a, **k):
+        smb = dict(_fp("smb", "SMB", [445]), _signing_disabled=True)
+        rpc = dict(_fp("msrpc", "MSRPC", [135]), _coerce=True, _coerce_via="MS-EFSRPC")
+        return [smb, rpc], {}
+
+    def _adpath(data):
+        return " ".join(t for f in data["footprints"] if f["proto"] == "adpath" for _s, t in f["findings"])
+
+    def _cred_on(proto, sev):
+        def _f(*a, **k):
+            fpr = _fp(proto, "cred", [445])
+            fpr["findings"].append((sev, "resultado de la credencial aportada"))
+            return [fpr]
+        return _f
+    _relay = {"footprint_services": _relay_fps}
+    for _pc, _argv7, _want in ((_cred_on("reuse-smb", "info"), ["-u", "a", "-p", "b"], False),
+                               (_cred_on("reuse-ssh", "alta"), ["-u", "a", "-p", "b"], False),
+                               (_cred_on("reuse-smb", "alta"), ["-u", "a", "-p", "b", "--local-auth"], False),
+                               (_cred_on("reuse-smb", "alta"), ["-u", "a", "-p", "b"], True)):
+        with tempfile.TemporaryDirectory() as _td:
+            _r, _b, _d = _run_fake(_td, argv=_argv7, over=dict(_relay, provided_creds_check=_pc))
+            assert ("desde una credencial de dominio" in _adpath(_d)) is _want, (_argv7, _adpath(_d))
+            assert not _want or "relay reflexivo" in _adpath(_d), _adpath(_d)
+
     print("selftest OK")
