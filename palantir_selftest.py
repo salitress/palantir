@@ -12866,4 +12866,77 @@ def _selftest_impl():
         _r, _b, _d = _run_fake(_td, argv=["--resume", "--port", "80"])
         assert "-p- 10.9.9.9" in _meta(_d) and "--port" not in _cov(_d), (_meta(_d), _cov(_d))
 
+    # L15 + L3: --resume --spray no vuelve a rociar lo ya rociado (riesgo de bloqueo) ni pierde el hallazgo
+    _sprays, _spray_out = [], ["[+] VALID LOGIN:\t jon@corp.local:Welcome1\n"]
+
+    def _kb_run(cmd, timeout=None, **kw):
+        if "passwordspray" in cmd:
+            _sprays.append(Path(cmd[-3]).read_text().split())
+            return 0, _spray_out[0]
+        return 0, ""
+
+    def _dc_scan(*a, **k):
+        return {"ports": [dict(_SVC80, port=n, name=nm) for n, nm in
+                          ((88, "kerberos-sec"), (389, "ldap"), (445, "microsoft-ds"))], "host": {}}
+    _sov = {"deep_scan": _dc_scan, "fast_ports": lambda *a, **k: [88, 389, 445], "run_capture": _kb_run,
+            "_kerbrute_bin": lambda: "kb", "footprint_services": lambda *a, **k: ([], {})}
+    _sargs = ["--spray", "Welcome1", "-D", "corp.local"]
+
+    def _valid(data):
+        return [t for t in _texts(data) if "VÁLIDA" in t]
+    with tempfile.TemporaryDirectory() as _td:
+        (Path(_td) / "10.9.9.9").mkdir()
+        _uf = Path(_td) / "10.9.9.9" / "ad_users.txt"
+        _uf.write_text("admin\njon\n")
+        _r, _b, _d = _run_fake(_td, argv=_sargs, over=_sov)
+        assert _sprays == [["admin", "jon"]] and len(_valid(_d)) == 1, (_sprays, _texts(_d))
+        _sf = next(f for f in _d["footprints"] if f["proto"] == "spray")
+        assert _sf["sprayed"] and "Welcome1" not in json.dumps(_sf["sprayed"]), _sf["sprayed"]
+        _r, _b, _d = _run_fake(_td, argv=["--resume"] + _sargs, over=_sov)
+        assert len(_sprays) == 1 and len(_valid(_d)) == 1, "repitió el spray o perdió el hallazgo"
+        _r, _b, _d = _run_fake(_td, argv=["--resume"], over=_sov)
+        assert len(_valid(_d)) == 1, "sin --spray se perdió el hallazgo"
+        _uf.write_text("admin\njon\nnueva\n")
+        _r, _b, _d = _run_fake(_td, argv=["--resume"] + _sargs, over=_sov)
+        assert _sprays[-1] == ["nueva"], _sprays
+        _r, _b, _d = _run_fake(_td, argv=["--resume", "--spray", "Otra", "-D", "corp.local"], over=_sov)
+        assert _sprays[-1] == ["admin", "jon", "nueva"], _sprays
+    for _out15, _again in (("USER LOCKED OUT and safe mode on! Aborting...\n", False),
+                           ("NETWORK ERROR - Can't talk to KDC. Aborting...\n", True)):
+        with tempfile.TemporaryDirectory() as _td:
+            (Path(_td) / "10.9.9.9").mkdir()
+            (Path(_td) / "10.9.9.9" / "ad_users.txt").write_text("admin\n")
+            _sprays.clear()
+            _spray_out[0] = _out15
+            _r, _b, _d = _run_fake(_td, argv=_sargs, over=_sov)
+            assert "Password Spraying (--spray): NO se comprobó" in _cov(_d), _cov(_d)
+            _r, _b, _d = _run_fake(_td, argv=["--resume"] + _sargs, over=_sov)
+            assert (len(_sprays) == 2) is _again, (_out15, len(_sprays))
+    with tempfile.TemporaryDirectory() as _td:          # no es un DC: se dice, no silencio
+        _r, _b, _d = _run_fake(_td, argv=["--spray", "x"])
+        assert "NO lanzado: el objetivo no parece un controlador" in _cov(_d), _cov(_d)
+
+    # L3 + N2: --resume --no-fuzz conserva tablas de fuzzing, vhosts y su fingerprint
+    _vhw = []
+
+    def _vh_fp(ip_, webs_, vhosts_):
+        _vhw.append(1)
+        fpr = _fp("vhost-web", "Fingerprint por vhost", [80])
+        fpr["findings"].append(("info", "dev.x.htb (80): whatweb"))
+        return fpr
+    _vov = {"fuzz_vhost": lambda *a, **k: [{"host": "dev.x.htb", "status": 200, "length": 5}], "fp_vhost_web": _vh_fp}
+    with tempfile.TemporaryDirectory() as _td:
+        _wlv = Path(_td) / "subs.txt"
+        _wlv.write_text("dev\n")
+        _vargs = ["--vhost", "x.htb", "--vhost-wordlist", str(_wlv)]
+        _r, _b, _d = _run_fake(_td, argv=_vargs, over=_vov)
+        assert set(_d["web"]) == {"80", "dev.x.htb:80"} and _d["vhosts"] and len(_vhw) == 1, _d["web"]
+        for _extra in (["--no-fuzz"], ["--no-fuzz", "--nikto"]):
+            _r, _b, _d = _run_fake(_td, argv=["--resume"] + _vargs + _extra, over=_vov)
+            assert set(_d["web"]) == {"80", "dev.x.htb:80"} and _d["vhosts"], (_extra, _d["web"], _d["vhosts"])
+            assert sum(1 for t in _texts(_d) if t.startswith("ffuf 80: 1 ruta(s)/")) == 1, (_extra, _texts(_d))
+            assert [f["proto"] for f in _d["footprints"]].count("vhost-web") == 1 and len(_vhw) == 1
+        _r, _b, _d = _run_fake(_td, argv=["--resume"] + _vargs, over=_vov)     # re-fuzz: sin duplicar
+        assert [len(h) for _dom, h in _d["vhosts"]] == [1], _d["vhosts"]
+
     print("selftest OK")

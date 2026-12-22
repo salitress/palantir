@@ -12676,7 +12676,47 @@ def _read_ad_users(base):
     return [l.strip() for l in txt.splitlines() if l.strip()]
 
 
-def _spray_phase(ip, domain, base, services):
+def _spray_record(pw, users):
+    """Constancia de que `pw` ya se roció contra `users` (para que --resume no lo repita). Se guarda un
+    PBKDF2 con sal, no la contraseña: el findings.json no debe añadirla bajo --hide-secrets."""
+    salt = os.urandom(16)
+    return {"salt": salt.hex(), "users": list(users),
+            "digest": hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8", "surrogateescape"), salt, 100_000).hex()}
+
+
+def _sprayed_users(records, pw):
+    """Usuarios (en minúsculas) contra los que `pw` ya se roció según `records` (ver _spray_record)."""
+    users = set()
+    for r in records or []:
+        try:
+            salt = bytes.fromhex(r["salt"])
+            digest = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8", "surrogateescape"), salt, 100_000).hex()
+            if digest == r["digest"]:
+                users |= {str(u).lower() for u in r["users"]}
+        except (KeyError, TypeError, ValueError):
+            continue
+    return users
+
+
+def _merge_spray_footprint(old, new):
+    """Spray de un run anterior + el de ESTE (cualquiera puede faltar): nada de lo ya obtenido se pierde."""
+    if not old or not new:
+        return new or old
+    merged = dict(new)
+    cmds = {s.get("cmd") for s in new.get("steps", [])}
+    merged["steps"] = list(new.get("steps", [])) + [s for s in old.get("steps", []) if s.get("cmd") not in cmds]
+    seen = {tuple(f) for f in new.get("findings", [])}
+    merged["findings"] = list(new.get("findings", [])) + [f for f in old.get("findings", []) if tuple(f) not in seen]
+    for key in ("next", "missing"):
+        merged[key] = list(dict.fromkeys(list(new.get(key, [])) + list(old.get(key, []))))
+    cf = {**(old.get("_cmd_for") or {}), **(new.get("_cmd_for") or {})}
+    if cf:
+        merged["_cmd_for"] = cf
+    merged["sprayed"] = new.get("sprayed") or old.get("sprayed") or []
+    return merged
+
+
+def _spray_phase(ip, domain, base, services, done=None):
     """Fase de password spraying AUTOMÁTICO (--spray): rocía la(s) contraseña(s) dada(s) contra
     los usuarios AD que palantir YA descubrió en vivo (<base>/ad_users.txt), con
     `kerbrute passwordspray --safe`. SIN -u: los usuarios los saca palantir. OJO: una pre-auth
@@ -12685,7 +12725,8 @@ def _spray_phase(ip, domain, base, services):
     None si no aplica (no es un DC). El password spraying por Kerberos solo tiene sentido contra
     un DC. Las contraseñas salen en claro en el informe/commands.log por defecto (igual que
     --pass), o enmascaradas con --hide-secrets; los aciertos user:pass se enseñan EN PANTALLA
-    (good()) además."""
+    (good()) además.
+    `done`: registros de runs anteriores (--resume): no se vuelve a rociar lo ya rociado."""
     if not is_domain_controller(services):
         return None
     res = _fp("spray", "Password Spraying (--spray)", [])
@@ -12706,14 +12747,33 @@ def _spray_phase(ip, domain, base, services):
             "Password spraying: no hay usuarios AD descubiertos (ad_users.txt vacío) → nada que rociar. "
             "Deja correr el kerbrute userenum (no uses --no-userenum) o aporta -u/-U."))
         return res
-    userfile = str(Path(base) / "ad_users.txt")
+    done = list(done or [])
+    res["sprayed"] = done
     warn(f"Password spraying ACTIVO contra {len(users)} usuario(s) con kerbrute --safe (aborta si "
          "detecta un bloqueo). Una pre-auth fallida cuenta como login fallido: con una política de "
          "bloqueo agresiva PUEDE bloquear cuentas — es un paso ACTIVO que pediste tú con --spray.")
     for pw in SPRAY_PASSWORDS:
-        info(f"kerbrute passwordspray -d {domain} --dc {ip} {userfile} {_sec_disp(pw)} --safe   ({len(users)} usuarios)")
+        already = _sprayed_users(done, pw)
+        pending = [u for u in users if u.lower() not in already]
+        if not pending:
+            info(f"[--resume] {_sec_disp(pw)} ya se roció contra los {len(users)} usuarios: NO se repite "
+                 "(evita bloqueos).")
+            continue
+        userfile = str(Path(base) / "ad_users.txt")
+        if already:
+            info(f"[--resume] {len(users) - len(pending)} usuario(s) ya rociados con esa contraseña: solo "
+                 f"pruebo los {len(pending)} nuevos.")
+            userfile = str(Path(base) / "spray_users_pendientes.txt")
+            Path(userfile).write_text("\n".join(pending) + "\n", encoding="utf-8")
+        info(f"kerbrute passwordspray -d {domain} --dc {ip} {userfile} {_sec_disp(pw)} --safe   ({len(pending)} usuarios)")
         rc, out = run_capture([kb, "passwordspray", "-d", domain, "--dc", ip, userfile, pw, "--safe"],
                               timeout=1800, quiet=True)
+        locked = bool(re.search(r"LOCKED OUT|safe mode", out, re.I))
+        # Se anota como rociada si terminó; tras un BLOQUEO también (nunca volver a golpear esas cuentas)
+        if locked or (rc == 0 and not re.search(r"aborting", out, re.I)):
+            done.append(_spray_record(pw, pending))
+        else:
+            res["failed"] = True
         valid = _parse_kerbrute_spray(out)
         shown = _mask_out(out, pw)
         _step(res, f"kerbrute passwordspray -d {domain} --dc {ip} {userfile} {_sec_disp(pw)} --safe", bool(valid), shown,
@@ -12737,7 +12797,8 @@ def _spray_phase(ip, domain, base, services):
         # Aborting...") o realm equivocado ("...Wrong Realm... Aborting..."). Antes la regex
         # 'lockout|aborting' marcaba CUALQUIER abort como bloqueo, así que sobre un túnel flaky un
         # abort de RED se reportaba como "cuentas bloqueadas" (falso, #35). Se distingue la causa.
-        if re.search(r"LOCKED OUT|safe mode", out, re.I):
+        if locked:
+            res["failed"] = True
             _lock_f = ("Password spraying: kerbrute ABORTÓ por BLOQUEO detectado (--safe) — revisa qué cuentas "
                 "quedaron bloqueadas antes de seguir rociando.")
             res["findings"].append(("alta", _lock_f))
@@ -23988,6 +24049,34 @@ def _reuse_prev_phase(prev_phases, phase, off_by_flag, need_fresh=False):
     return off_by_flag or not need_fresh
 
 
+def _prev_web_state(prev):
+    """(web_hits, vhosts) del findings.json anterior (--resume), en la forma en que los usa run_one."""
+    web = {int(k) if str(k).isdigit() else k: v for k, v in ((prev or {}).get("web") or {}).items() if v}
+    return web, [(d, hits) for d, hits in (prev or {}).get("vhosts") or []]
+
+
+def _add_vhosts(vhosts, dom, hits):
+    """Añade los vhosts de `dom` sin repetir host (con --resume ya puede haber entradas): manda lo nuevo."""
+    hosts = {h["host"] for h in hits}
+    for i, (d, old) in enumerate(vhosts):
+        if d == dom:
+            vhosts[i] = (d, [h for h in old if h["host"] not in hosts] + list(hits))
+            return
+    vhosts.append((dom, list(hits)))
+
+
+def _carry_web_findings(footprints, prev_footprints):
+    """Un footprint web RECALCULADO en --resume conserva los hallazgos de fuzzing del run anterior."""
+    for fpr in footprints:
+        if fpr.get("proto") != "web" or any(str(t).startswith(("ffuf ", "CGI ")) for _s, t in fpr["findings"]):
+            continue
+        old = next((o for o in prev_footprints if o.get("proto") == "web" and o.get("ports") == fpr.get("ports")), None)
+        for sev, text in (old or {}).get("findings", []):
+            if str(text).startswith(("ffuf ", "CGI ")):
+                fpr["findings"].append((sev, text))
+                _attach_cmd(fpr, text, (old.get("_cmd_for") or {}).get(text) or [])
+
+
 def _whatweb_from_footprints(footprints):
     """{puerto: salida de whatweb} de los footprints web recargados con --resume: sin ella el fuzzing
     adivinaba las extensiones a ciegas."""
@@ -25769,6 +25858,8 @@ def run_one(ip, name, args, folder=None):
     scan_gaps = []                 # lo que NO se llegó a comprobar (alimenta el ledger de cobertura)
     _TLS.failed_phases = []        # fases que reventaron (ver _phase_fail)
     prev = _load_prev_findings(base) if args.resume else None
+    # Lo ya rociado se conserva aunque cambien los puertos: las cuentas son las mismas
+    prev_spray = next((_norm_fp(f) for f in (prev or {}).get("footprints", []) if f.get("phase") == "spray"), None)
 
     forced_ports = _parse_ports(args.port) if args.port else None
     port_args = (["-p", ",".join(map(str, forced_ports))] if forced_ports       # lo que se escanea DE VERDAD
@@ -25958,10 +26049,13 @@ def run_one(ip, name, args, folder=None):
         # --resume posterior diera por hechas fases que nunca se hicieron con estos puertos.
         _early_prev = _early_prev_state(prev, _reuse_scan)
         _early_footprints = [_norm_fp(f) for f in _early_prev.get("footprints", [])] if _early_prev else []
+        if prev_spray and not _early_prev:
+            _early_footprints = [dict(prev_spray, phase="spray")]
         _early_phases_done = list(_early_prev.get("phases_done", [])) if _early_prev else []
         _early_vulns = (_early_prev.get("vulns") or []) if _early_prev else []
         _early_cves = (_early_prev.get("cves") or []) if _early_prev else []
-        write_reports(base, ip, services, host, _early_footprints, _early_vulns, _early_domains, {}, [],
+        _early_web, _early_vhosts = _prev_web_state(_early_prev)
+        write_reports(base, ip, services, host, _early_footprints, _early_vulns, _early_domains, _early_web, _early_vhosts,
                       extra_dom, preliminary=True, quiet=True, phases_done=_early_phases_done, name=name,
                       no_fuzz=args.no_fuzz, cves=_early_cves)
         chown_results(base)
@@ -26037,6 +26131,8 @@ def run_one(ip, name, args, folder=None):
                 _ok_prev = {(f["proto"], tuple(f["ports"])): f for f in _prev_footprint_phase() if not f.get("failed")}
                 footprints = [_ok_prev.get((f["proto"], tuple(f["ports"])), f) if f.get("failed") else f
                               for f in footprints]
+            if resume_reuse_ok:
+                _carry_web_findings(footprints, _prev_footprint_phase())
             footprint_partial = any(f.get("failed") for f in footprints)
             footprint_ok = not footprint_partial
         except Exception as e:
@@ -26316,18 +26412,29 @@ def run_one(ip, name, args, folder=None):
     # dada contra esos usuarios descubiertos en vivo, SIN que el operador tenga que dar -u. Paso
     # ACTIVO (puede bloquear cuentas) pero pedido explícitamente con --spray; kerbrute --safe lo
     # protege. Solo en un DC con dominio resuelto (ver _spray_phase).
+    spray_fp = None
     if SPRAY_PASSWORDS:
         try:
             ad_domain_for_spray = _pick_ad_domain(domains, extra_dom, getattr(args, "domain", None))
-            spray_fp = _spray_phase(ip, ad_domain_for_spray, base, services)
+            spray_fp = _spray_phase(ip, ad_domain_for_spray, base, services,
+                                    done=(prev_spray or {}).get("sprayed"))
             if spray_fp:
-                spray_fp["phase"] = "spray"
-                footprints.append(spray_fp)
                 render_footprint([spray_fp])
+                if not spray_fp["steps"] and not spray_fp.get("sprayed"):
+                    scan_gaps.append("Password spraying pedido (--spray) pero NO lanzado (ver su sección).")
+            else:
+                warn("--spray: el objetivo no parece un controlador de dominio → NO se rocía nada.")
+                scan_gaps.append("Password spraying (--spray) NO lanzado: el objetivo no parece un "
+                                 "controlador de dominio.")
         except Exception as e:
             _phase_fail("password spraying", e, base)
+    _spray_all = _merge_spray_footprint(prev_spray, spray_fp)   # lo del run anterior no se pierde
+    if _spray_all:
+        _spray_all["phase"] = "spray"
+        footprints.append(_spray_all)
 
-    web_hits, vhosts = {}, []
+    web_hits, vhosts = _prev_web_state(prev) if resume_reuse_ok else ({}, [])
+    new_vhost_hosts = set()   # vhosts vistos en ESTE run (si no hay, se conserva el fingerprint anterior)
 
     if vhost_names:
         phase(f"Fase 7 — vhosts dados a mano con --vhost-names ({len(vhost_names)}), sin fuzzing",
@@ -26335,7 +26442,9 @@ def run_one(ip, name, args, folder=None):
         by_base = {}
         for h in vhost_names:
             by_base.setdefault(base_domain(h), []).append({"host": h, "status": "-", "length": "-"})
-        vhosts += list(by_base.items())
+        for _dom, _hits in by_base.items():
+            _add_vhosts(vhosts, _dom, _hits)
+        new_vhost_hosts.update(vhost_names)
 
     # Informe en vivo: lee footprints/web_hits/vhosts EN EL MOMENTO de llamar (se van
     # rellenando durante el fuzzing). preliminary=True pinta banner + auto-refresh; quiet=True
@@ -26612,7 +26721,8 @@ def run_one(ip, name, args, folder=None):
                                 tag = f"{web_scheme(p)}://{ip}:{p['port']}"
                                 vh = _vhost_noted(p, dom, str(ctwl))
                                 if vh:
-                                    vhosts.append((dom, vh))
+                                    _add_vhosts(vhosts, dom, vh)
+                                    new_vhost_hosts.update(h["host"] for h in vh)
                                     good(f"{tag} — {len(vh)} vhosts (crt.sh):")
                                     for h in vh:
                                         print(f"    {C_GREEN}{h['status']}{C_RESET} {h['host']}  ({h['length']} b)")
@@ -26624,7 +26734,8 @@ def run_one(ip, name, args, folder=None):
                             tag = f"{web_scheme(p)}://{ip}:{p['port']}"
                             vh = _vhost_noted(p, dom, vwl)
                             if vh:
-                                vhosts.append((dom, vh))
+                                _add_vhosts(vhosts, dom, vh)
+                                new_vhost_hosts.update(h["host"] for h in vh)
                                 good(f"{tag} — {len(vh)} vhosts:")
                                 for h in vh:
                                     print(f"    {C_GREEN}{h['status']}{C_RESET} {h['host']}  ({h['length']} b)")
@@ -26674,7 +26785,11 @@ def run_one(ip, name, args, folder=None):
         if vhost_fqdns:
             maybe_add_hosts(ip, vhost_fqdns, args)
 
-        if vhosts and webs:
+        _prev_vhost_fp = [_norm_fp(f) for f in (prev.get("footprints", []) if resume_reuse_ok else [])
+                          if f.get("proto") == "vhost-web"]
+        if _prev_vhost_fp and not new_vhost_hosts:   # nada nuevo: no repito whatweb, conservo el anterior
+            footprints.extend(_prev_vhost_fp)
+        elif vhosts and webs:
             info(f"Fingerprint por vhost ({len(set(h['host'] for _, hits in vhosts for h in hits))} nombre/s) — whatweb con el Host: correcto")
             why("cada vhost puede servir contenido DISTINTO (versión de Apache, CMS, SO) — el whatweb normal de la Fase 5 solo ve el vhost por defecto")
             vw = fp_vhost_web(ip, webs_fuzz, vhosts)
