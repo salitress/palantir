@@ -12698,6 +12698,28 @@ def _sprayed_users(records, pw):
     return users
 
 
+def _spray_journal(base):
+    """Constancia en disco (spray_history.json) de lo rociado, ver _spray_record. Se escribe ANTES de
+    lanzar kerbrute: si el run muere a mitad (Ctrl-C, kill, corte), --resume sigue sabiendo que esos
+    usuarios ya se golpearon."""
+    path = Path(base) / "spray_history.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        warn(f"no pude leer {path} ({e}): no sé qué se roció en runs anteriores.")
+        return []
+    return [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
+
+
+def _spray_journal_write(base, records):
+    try:
+        _atomic_write_text(Path(base) / "spray_history.json", json.dumps(records))
+    except OSError as e:
+        warn(f"no pude anotar el spray en {base} ({e}): si se corta, --resume no lo sabrá.")
+
+
 def _merge_spray_footprint(old, new):
     """Spray de un run anterior + el de ESTE (cualquiera puede faltar): nada de lo ya obtenido se pierde."""
     if not old or not new:
@@ -12748,13 +12770,29 @@ def _spray_phase(ip, domain, base, services, done=None):
             "Deja correr el kerbrute userenum (no uses --no-userenum) o aporta -u/-U."))
         return res
     done = list(done or [])
+    journal = _spray_journal(base)
+    if RESUME:
+        seen = {r.get("salt") for r in done}
+        done += [r for r in journal if r.get("salt") not in seen]
     res["sprayed"] = done
+
+    def _cut_finding():
+        txt = ("Password spraying INCOMPLETO: un intento se cortó a mitad y parte de los usuarios puede no "
+               "haberse probado. --resume no lo repite (riesgo de bloqueo); para forzarlo, lanza sin --resume.")
+        if ("media", txt) not in res["findings"]:
+            res["findings"].append(("media", txt))
+
     warn(f"Password spraying ACTIVO contra {len(users)} usuario(s) con kerbrute --safe (aborta si "
          "detecta un bloqueo). Una pre-auth fallida cuenta como login fallido: con una política de "
          "bloqueo agresiva PUEDE bloquear cuentas — es un paso ACTIVO que pediste tú con --spray.")
     for pw in SPRAY_PASSWORDS:
         already = _sprayed_users(done, pw)
         pending = [u for u in users if u.lower() not in already]
+        if RESUME and any(r.get("incompleto") and _sprayed_users([r], pw) for r in done):
+            _cut_finding()
+        elif not RESUME and _sprayed_users(journal, pw):
+            warn("Esa contraseña ya se roció en un run anterior (spray_history.json): repetirla cuenta como "
+                 "otro login fallido por usuario.")
         if not pending:
             info(f"[--resume] {_sec_disp(pw)} ya se roció contra los {len(users)} usuarios: NO se repite "
                  "(evita bloqueos).")
@@ -12766,14 +12804,26 @@ def _spray_phase(ip, domain, base, services, done=None):
             userfile = str(Path(base) / "spray_users_pendientes.txt")
             Path(userfile).write_text("\n".join(pending) + "\n", encoding="utf-8")
         info(f"kerbrute passwordspray -d {domain} --dc {ip} {userfile} {_sec_disp(pw)} --safe   ({len(pending)} usuarios)")
+        record = dict(_spray_record(pw, pending), incompleto=True)
+        journal.append(record)
+        _spray_journal_write(base, journal)
         rc, out = run_capture([kb, "passwordspray", "-d", domain, "--dc", ip, userfile, pw, "--safe"],
                               timeout=1800, quiet=True)
         locked = bool(re.search(r"LOCKED OUT|safe mode", out, re.I))
-        # Se anota como rociada si terminó; tras un BLOQUEO también (nunca volver a golpear esas cuentas)
+        # Se anota como rociada si terminó; tras un BLOQUEO también (nunca volver a golpear esas cuentas).
+        # Cortada por timeout (rc None con salida) hubo intentos: se anota como incompleta. Solo un fallo
+        # que kerbrute reporta (red/realm) o no haber podido lanzarlo deja que se reintente.
         if locked or (rc == 0 and not re.search(r"aborting", out, re.I)):
-            done.append(_spray_record(pw, pending))
+            record["incompleto"] = False
+            done.append(record)
         else:
+            if rc is None and out:
+                done.append(record)
+                _cut_finding()
+            else:
+                journal.remove(record)
             res["failed"] = True
+        _spray_journal_write(base, journal)
         valid = _parse_kerbrute_spray(out)
         shown = _mask_out(out, pw)
         _step(res, f"kerbrute passwordspray -d {domain} --dc {ip} {userfile} {_sec_disp(pw)} --safe", bool(valid), shown,

@@ -2996,6 +2996,44 @@ def _selftest_impl():
     assert any(s == "alta" and "BLOQUEO" in t for s, t in _sp_lock["findings"]), _sp_lock["findings"]
     assert any(s == "media" and "red/KDC" in t for s, t in _sp_net["findings"]), _sp_net["findings"]
     assert not any("BLOQUEO" in t for _s, t in _sp_net["findings"]), _sp_net["findings"]
+    # Spray cortado a mitad (Ctrl-C o timeout): --resume NO lo repite y el informe lo dice; un fallo de
+    # red que kerbrute reporta sí se puede reintentar.
+    _real_resume_s = globals()["RESUME"]
+    _calls = []
+
+    def _fake_spray_ctrlc(cmd, timeout=None, **kw):
+        if cmd and "passwordspray" in cmd:
+            _calls.append(cmd)
+            raise KeyboardInterrupt
+        return 0, ""
+
+    def _fake_spray_timeout(cmd, timeout=None, **kw):
+        if cmd and "passwordspray" in cmd:
+            _calls.append(cmd)
+            return None, "Version: dev\n[*] salida parcial"
+        return 0, ""
+    globals()["_kerbrute_bin"], globals()["SPRAY_PASSWORDS"] = (lambda: "FAKE_KB"), ["Otono2024"]
+    try:
+        for _cutter in (_fake_spray_ctrlc, _fake_spray_timeout, _fake_spray_neterr):
+            _d = Path(tempfile.mkdtemp())
+            (_d / "ad_users.txt").write_text("administrator\njon\n")
+            globals()["RESUME"], globals()["run_capture"] = False, _cutter
+            try:
+                _spray_phase("10.0.0.1", "corp.local", _d, _dc_services)
+            except KeyboardInterrupt:
+                pass
+            _calls.clear()
+            globals()["RESUME"], globals()["run_capture"] = True, _fake_spray_timeout
+            _again = _spray_phase("10.0.0.1", "corp.local", _d, _dc_services)
+            if _cutter is _fake_spray_neterr:
+                assert len(_calls) == 1, _calls   # no llegó a rociar → se reintenta
+            else:
+                assert not _calls, _calls
+                assert any("INCOMPLETO" in x for _s, x in _again["findings"]), _again["findings"]
+            assert "Otono2024" not in (_d / "spray_history.json").read_text()   # solo el digest
+    finally:
+        globals()["_kerbrute_bin"], globals()["run_capture"] = _real_kbbin_s, _real_rc_s
+        globals()["SPRAY_PASSWORDS"], globals()["RESUME"] = _real_spray_pw, _real_resume_s
 
     # _parse_nxc_signing: banner de nxc smb, formato real confirmado contra un run (ver
     # fixtures de arriba, línea con '(signing:False) (SMBv1:None)'). True/False/None.
