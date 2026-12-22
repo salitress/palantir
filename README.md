@@ -41,7 +41,7 @@ GetNPUsers`/`GetUserSPNs` (AS-REP roast / Kerberoasting), `adidnsdump`
 *Illustrative example (synthetic data, generated for this README) — this is
 what `report.html` looks like after a real scan: summary cards up top,
 **★ Quick wins** with a copy button on every command, findings sorted by
-severity, and a **"Jump to:"** index into every protocol section.*
+severity, and an index into every protocol section.*
 
 ## Why
 
@@ -425,8 +425,8 @@ More copy-paste examples in [Usage](#usage).
      **always** written, even if you `Ctrl-C` or a fuzzing command fails —
      you never end up without a report.
    - **`report.html`** — a self-contained report (no CDNs), dark amber
-     theme, with **Quick wins** up top, a **"Jump to:"** index into every
-     section (opens the target `<details>` and scrolls to it), **native
+     theme, with **Quick wins** up top, a **sidebar** index with per-severity counts
+     (a drawer on phones; opens the target `<details>` and scrolls to it), **native
      `<details>` collapsibles** grouped by **real protocol** (the anonymous
      footprint + default credentials (phase 5c) + provided credentials
      (phase 5d) for the SAME protocol live in one collapsible, with
@@ -681,7 +681,7 @@ python3 tests/test_golden.py
 | `--snmp-wordlist FILE` | Community-string wordlist for the SNMP brute force with `onesixtyone` (only with `--aggressive`; default: seclists'). |
 | `--userenum-wordlist FILE` | Username wordlist for phase 5's `kerbrute userenum` (AD user enum over Kerberos pre-auth; **never locks accounts**). Without this, on a DC with a known domain it automatically uses `jsmith.txt` if installed (realistic employee names, minutes — see Requirements above) or otherwise a **small** seclists list (seconds); give it a big one (e.g. xato-10M) for a thorough sweep (it'll take a while, up to 2h). |
 | `--no-userenum` | Don't run phase 5's automatic `kerbrute userenum` (leaves it as a suggestion only). |
-| `--spray PASS` | **Automatic password spraying** against the AD users palantir discovers **live** (`kerbrute userenum` + SMB/LDAP enum → `ad_users.txt`): sprays **this** password against all of them with `kerbrute passwordspray --safe`. **No `-u` needed** — palantir finds the users on its own. Several passwords, comma-separated. Only against a **DC with a resolved domain**. An **active** step: a failed pre-auth counts as a failed login and **can lock accounts** — `--safe` aborts as soon as it detects a lockout, and palantir warns beforehand. The password is **masked** in the report; `user:pass` hits only show on screen. A hit is a **critical** finding with next steps to reuse the credential. |
+| `--spray PASS` | **Automatic password spraying** against the AD users palantir discovers **live** (`kerbrute userenum` + SMB/LDAP enum → `ad_users.txt`): sprays **this** password against all of them with `kerbrute passwordspray --safe`. **No `-u` needed** — palantir finds the users on its own. Several passwords, comma-separated. Only against a **DC with a resolved domain**. An **active** step: a failed pre-auth counts as a failed login and **can lock accounts** — `--safe` aborts as soon as it detects a lockout, and palantir warns beforehand. The password is **masked** in the report; `user:pass` hits only show on screen. A hit is a **critical** finding and is reused against the other protocols. What was sprayed is recorded in `spray_history.json`, so `--resume` doesn't repeat it. |
 | `--min-rate N` | Minimum nmap packets/second (default `5000`). Higher = faster and noisier. **Ignored with `--tunnel`** (there, a fixed rate is exactly what loses ports through the pivot). |
 | `--jobs N` / `-j` | Targets to scan **in parallel** (default `1` = sequential). For a `/24` or a large list. Each target in its own thread, with its own `report.html`/`commands.log`, `[ip]`-tagged lines, no interactive prompts. Live nmap/ffuf output from several targets interleaves. **Don't combine with `--tunnel`** (it saturates the shared tunnel → you lose ports; palantir warns). |
 | `--user USER` / `-u` | Phase 5d: username to reuse against every `nxc`-detected service. Combines with `--pass` (or with `--pass-list`/`-P`). |

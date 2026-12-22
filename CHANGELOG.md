@@ -6,6 +6,51 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.38.0] - 2026-12-22
+
+Informe HTML reorganizado, un informe que ya no presenta como completo lo que quedó a medias, más
+retroalimentación entre fases y correcciones de NetExec y Kerberos. Sin flags nuevos.
+
+### Added
+
+- **Retroalimentación**: las credenciales por defecto, los aciertos de `--spray` y la contraseña LAPS
+  del propio objetivo se reutilizan en los demás protocolos (1 intento por par).
+- Los nombres que revela una redirección HTTP alimentan el fuzzing de vhosts.
+- `spray_history.json`: registro de lo ya rociado (usuarios y digest, nunca la contraseña).
+
+### Changed
+
+- **Informe HTML**: barra lateral con índice y severidad (menú en el móvil); quick wins y hallazgos en
+  un solo bloque; protocolos sin hallazgos agrupados; hallazgos largos plegados.
+- **Comandos**: van separados de las notas; «Copiar comandos» solo copia los ejecutables; los que hay
+  que completar llevan etiqueta «manual» o «plantilla»; con una credencial solo Kerberos se adaptan a `-k`.
+- La exposición se escribe como nivel más nota de postura (100 = menos expuesto), también en consola,
+  Markdown y `--diff`.
+- **SMBGhost** con build desconocido pasa a «media» (crítica solo en 18362/18363).
+- **PrintNightmare**: dos pasos copiables y en un venv propio, para no pisar el impacket del sistema.
+
+### Cambios de comportamiento
+
+- `-p`/`-H`/`-P` sin usuario, o `--spray` vacío, ahora son un error (también si vienen del fichero rc).
+- `--resume` sobre un CIDR o rango hace ping sweep y conserva los hosts con carpeta de resultados.
+- `error.log` rota a `error.log.anterior`.
+- `findings.json` guarda el historial del spray; los hallazgos repetidos entre credenciales se funden.
+
+### Fixed
+
+- Un nmap cortado, un ffuf que falla o un Ctrl-C salen como parciales, no como «sin resultados»; se
+  guarda tras cada fase, `findings.json` se escribe de forma atómica y `--resume` no pierde datos.
+- Un spray cortado a mitad ya no se repite con `--resume` (riesgo de bloqueo de cuentas).
+- Un `nxc` con el login fallido ya no sale como paso correcto.
+- `--port` con rangos amplios; regreSSHion y enumeración de usuarios SSH en distros ya parcheadas;
+  hashcat 32200 para AS-REP AES256; volcado LSA; copias de respaldo; 403 genéricos; ZooKeeper;
+  `-U <(...)`.
+- **NetExec**: `daclread` reconoce `AllExtendedRights`/`ControlAccess`; `printnightmare` con admin es
+  no concluyente; `--local-auth` para `sa`; puerto real en evil-winrm; NTLM restringido en el lote de
+  módulos; IPMI cipher-0, `nfs-ls` y X11.
+- **Kerberos**: nota de resync del reloj, ruta y modo real del hash AS-REP, `/etc/hosts` y `krb5.conf`
+  con `--jobs`, y aviso de que el resync puede romper HTTPS posteriores.
+
 ## [2.37.0] - 2026-12-22
 
 Ronda amplia de mejoras sobre toda la superficie (correcciones, fuga de secretos, protocolos
