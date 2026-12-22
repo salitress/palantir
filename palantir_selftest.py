@@ -8545,7 +8545,7 @@ def _selftest_impl():
     assert "MSRPC / WMI" in _gdoc
     assert 'class="subhead"' in _gdoc and "Credenciales por defecto" in _gdoc and "Credenciales aportadas" in _gdoc
     assert 'details class="attempts"' in _gdoc            # "por defecto" (solo falló) va colapsado…
-    assert "x\\alice" in _gdoc                            # …pero "aportadas" (tuvo éxito) se ve entero
+    assert "x\\alice" in _gdoc                            # …y lo que tuvo éxito ("aportadas") queda a la vista
     _gmd = build_markdown("10.0.0.5", [], {}, _grp_fprs, [], [], {}, [], None, "2026-01-01 00:00")
     assert _gmd.count("## MSRPC / WMI") == 1
     assert "### Credenciales aportadas" in _gmd           # sub-encabezado porque hay 2+ sub-bloques con contenido
@@ -8651,10 +8651,12 @@ def _selftest_impl():
     for _href in re.findall(r'href="#([^"]+)"', _sb_side):
         assert f'id="{_href}"' in _sb_h, _href                                # ningún enlace roto
 
-    # _html_steps: solo colapsa si TODOS los pasos fallaron; con al menos 1 éxito, se ve entero
-    assert "attempts" not in _html_steps(
-        [{"cmd": "a", "ok": True, "output": "", "note": ""}, {"cmd": "b", "ok": False, "output": "", "note": ""}],
+    # _html_steps: los fallidos se pliegan SIEMPRE (haya o no éxitos); los que funcionaron quedan fuera
+    _st_mix = _html_steps(
+        [{"cmd": "cmd-ko", "ok": False, "output": "", "note": ""}, {"cmd": "cmd-ok", "ok": True, "output": "", "note": ""}],
         collapsible=True)
+    assert "1 intento sin éxito" in _st_mix and _st_mix.index("cmd-ok") < _st_mix.index("<details") < _st_mix.index("cmd-ko")
+    assert "attempts" not in _html_steps([{"cmd": "a", "ok": True, "output": "", "note": ""}], collapsible=True)
     assert "attempts" in _html_steps([{"cmd": "a", "ok": False, "output": "", "note": ""}], collapsible=True)
     assert "attempts" not in _html_steps([{"cmd": "a", "ok": False, "output": "", "note": ""}], collapsible=False)
     # #24: la salida LARGA (>_STEP_OUT_FOLD_LINES líneas) se pliega bajo <details class="out">; la

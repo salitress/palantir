@@ -22607,18 +22607,25 @@ def _html_steps_raw(steps):
 
 
 def _html_steps(steps, collapsible=False):
-    """Como _html_steps_raw, pero si collapsible=True y NINGÚN paso tuvo éxito (típico de
-    sesión nula/credenciales por defecto que no abrieron nada), el detalle completo se pliega
-    bajo un <details> con un resumen de una línea en vez de ocupar pantalla con N intentos
-    fallidos uno a uno — nada se borra, solo deja de estorbar por defecto. Con --resume
-    reutilizando el footprint de un run anterior (ver run_one): el usuario quería justo esto,
-    'que no se ponga lo que no ha devuelto nada'."""
-    if not collapsible or not steps or any(st["ok"] for st in steps):
+    """Como _html_steps_raw, pero si collapsible=True los intentos FALLIDOS se pliegan bajo un
+    <details> con un resumen de una línea, aunque otros pasos sí tuvieran éxito: la mayoría de los
+    pasos ejecutados no devuelven nada (96 de 132 en un run real contra un DC) y enterraban lo que
+    sí funcionó. Nada se borra, solo deja de estorbar por defecto. Con --resume reutilizando el
+    footprint de un run anterior (ver run_one): el usuario quería justo esto, 'que no se ponga lo
+    que no ha devuelto nada'."""
+    if not collapsible or not steps:
         return _html_steps_raw(steps)
-    n = len(steps)
-    return (f'<details class="attempts"><summary>{n} intento{"s" if n != 1 else ""} '
-            f'probado{"s" if n != 1 else ""}, ninguno con éxito — ver comandos</summary>'
-            f'<div class="body">{_html_steps_raw(steps)}</div></details>')
+    done = [st for st in steps if st["ok"]]
+    failed = [st for st in steps if not st["ok"]]
+    if not failed:
+        return _html_steps_raw(done)
+    n = len(failed)
+    plural = "s" if n != 1 else ""
+    label = (f"{n} intento{plural} sin éxito" if done else
+             f"{n} intento{plural} probado{plural}, ninguno con éxito")
+    return (_html_steps_raw(done)
+            + f'<details class="attempts"><summary>{label} — ver comandos</summary>'
+              f'<div class="body">{_html_steps_raw(failed)}</div></details>')
 
 
 _CRED_TITLE_RX = re.compile(r"^Credenciales (?:por defecto|aportadas) — (.+)$")
@@ -22874,11 +22881,11 @@ def _html_footprint_sections(footprints):
                 done = {_step_key(st) for st in g["anon"]["steps"]}
                 steps = [st for st in steps if _step_key(st) not in done]
                 repeated = len(fpr["steps"]) - len(steps)
-            # Lo que más ruido da cuando no encuentra nada (sesión nula/creds por defecto que
-            # no abrieron ninguna puerta) se pliega — lo aportado SIEMPRE se muestra entero.
+            # Lo que más ruido da cuando no encuentra nada (sesión nula/creds por defecto que no
+            # abrieron ninguna puerta, o la mitad de la enum con credencial) se pliega.
             # group=True: agrupa por credencial (generales, luego user por user).
             inner = _html_findings_block(fpr["findings"], group=True)
-            inner += _html_steps(steps, collapsible=(kind != "provided"))
+            inner += _html_steps(steps, collapsible=True)
             if repeated:
                 inner += (f'<p class="miss">{repeated} comando{"s" if repeated != 1 else ""} ya '
                           f'ejecutado{"s" if repeated != 1 else ""} arriba (mismo resultado): no se '
