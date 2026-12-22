@@ -8765,6 +8765,15 @@ def _posture_score(all_findings):
     return {"score": score, "band": _posture_band(score), "components": counts, "weighted": round(pressure)}
 
 
+_EXPO_LABEL = {"buena": "baja", "media": "media", "alta": "alta", "critica": "crítica"}
+
+
+def _expo_label(band):
+    """Nivel de EXPOSICIÓN en palabras. El número es una nota de postura (100 = menos expuesto), así
+    que «Exposición 23/100 · critica» se leía al revés: se escriben los dos conceptos por separado."""
+    return _EXPO_LABEL.get(band, band)
+
+
 def _posture_breakdown(pt):
     """Desglose AUDITABLE del score de exposición, para tooltip/MD: cuántos hallazgos de cada
     severidad entraron y la presión total que produjeron. A propósito NO imprime 'peso×n' (sería
@@ -8827,7 +8836,7 @@ _SEVERITY_METHOD_LINES = [
     "hallazgo, NO es un CVSS salvo donde se indique.",
     "CVSS: se muestra (' · CVSS x.x') solo junto a un CVE con vector oficial NVD v3.1 conocido; es "
     "el único número verificable del informe. Un CVE sin vector no muestra CVSS (no se inventa).",
-    "Exposición (0-100): heurística de triage a partir de señales DETECTADAS. Pesos por severidad "
+    "Exposición y postura (0-100): heurística de triage a partir de señales DETECTADAS. Pesos por severidad "
     "(crítica=25, alta=10, media=4, info/baja=1) con rendimientos DECRECIENTES por volumen —cada "
     "hallazgo extra de una severidad pesa menos: presión = Σ peso·(1+ln n); score = 100 − presión. "
     "La BANDA la fija la PEOR severidad presente mediante una ventana (crítica→20-59, alta→40-59, "
@@ -22867,7 +22876,8 @@ def _html_cards(services, footprints, all_findings):
         ("Críticas", n_crit, "sev-critica" if n_crit else "", "", ""),
         ("Altas", n_alta, "sev-alta" if n_alta else "", "", ""),
         ("Hallazgos", len(all_findings), "", "", ""),
-        (f"Exposición · {_pt['band']}", f"{_pt['score']}/100", "accent", _meter, _expo_attr),
+        (f"Postura · exposición {_expo_label(_pt['band'])}", f"{_pt['score']}/100", "accent", _meter,
+         _expo_attr or ' title="100 = menos expuesto"'),
     ]
     cards_html = "".join(
         f'<div class="card {cls}"{title_attr}>'
@@ -23274,7 +23284,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
   <button class="navbtn" id="navbtn" type="button" aria-label="Abrir índice" aria-expanded="false">☰</button>
   <div class="brand"><span class="dot"></span>palantir</div>
   <div class="hmeta">recon de <b>{_h(ip)}{title_extra}</b>{sub_domain}<br>generado {_h(when)}{_prelim_txt}</div>
-  <div class="hexpo"><span class="expo-chip"{f' title="{_h(_posture_breakdown(_pt))}"' if _posture_breakdown(_pt) else ''}><span class="dotc" style="background:{_bandcol}"></span>Exposición {_pt['score']}/100 · {_h(_pt['band'])}</span></div>
+  <div class="hexpo"><span class="expo-chip"{f' title="{_h(_posture_breakdown(_pt))}"' if _posture_breakdown(_pt) else ''}><span class="dotc" style="background:{_bandcol}"></span>Exposición {_h(_expo_label(_pt['band']))} · postura {_pt['score']}/100</span></div>
 </header>
 <div class="shell">
 {nav_html}
@@ -23369,7 +23379,7 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
         _pt = _posture_score(all_findings)
         L += [f"## Hallazgos ({len(all_findings)})", ""]
         _expo_bd = _posture_breakdown(_pt)
-        L += [f"**Exposición:** {_pt['score']}/100 ({_pt['band']}) "
+        L += [f"**Exposición:** {_expo_label(_pt['band'])} · postura {_pt['score']}/100 (100 = menos expuesto) "
               "_— heurística de triage sobre señales detectadas, no es compromiso confirmado_"
               + (f" · desglose: {_expo_bd}" if _expo_bd else ""), ""]
         if _summary:

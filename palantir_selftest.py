@@ -8664,6 +8664,17 @@ def _selftest_impl():
     assert _em_h.index('id="sec-fp-ssh"') < _em_i < _em_h.index('id="sec-fp-ftp"') < _em_h.index('id="sec-fp-ntp"')
     assert '<span class="tag">FTP, NTP</span><span class="pill">2</span>' in _em_h
 
+    # Redacción de la exposición: nivel en palabras y, aparte, la nota de postura (100 = menos expuesto).
+    assert [_expo_label(b) for b in ("buena", "media", "alta", "critica")] == ["baja", "media", "alta", "crítica"]
+    _ex_fp = [{"proto": "smb", "title": "SMB", "ports": [445], "steps": [], "next": [], "missing": [],
+               "findings": [("critica", "x")]}]
+    _ex_h = build_html("10.0.0.6", [], {}, _ex_fp, [], [], {}, [], None, "x")
+    _ex_pt = _posture_score([("critica", "x")])
+    _ex_sc, _ex_l = _ex_pt["score"], _expo_label(_ex_pt["band"])
+    assert f"Exposición {_ex_l} · postura {_ex_sc}/100" in _ex_h and f"Postura · exposición {_ex_l}" in _ex_h
+    assert f"**Exposición:** {_ex_l} · postura {_ex_sc}/100 (100 = menos expuesto)" in \
+        build_markdown("10.0.0.6", [], {}, _ex_fp, [], [], {}, [], None, "x")
+
     # JS del informe: el filtro lee textContent (innerText ignora los <details> cerrados), al imprimir
     # se despliega todo y el estado sobrevive a la recarga (sessionStorage, siempre en try).
     assert "innerText" not in HTML_JS.replace("textContent y no innerText: innerText", "") and "textContent" in HTML_JS
@@ -11205,7 +11216,7 @@ def _selftest_impl():
         globals()["_all_findings"] = _real_all
     assert "**Exposición:**" in _md_fx and "Apéndice · MITRE ATT&CK" in _md_fx and "T1558.004" in _md_fx
     assert "Metodología de severidad" in _md_fx
-    assert "sec-mitre" in _html_fx and "sec-method" in _html_fx and "Exposición ·" in _html_fx
+    assert "sec-mitre" in _html_fx and "sec-method" in _html_fx and "Postura · exposición" in _html_fx
     # confianza por hallazgo cableada en ambos informes (col. en la tabla MD + chip en HTML).
     # El fixture (SMBGhost/AS-REP) no trae marca de duda ni de observación → ambos 'inferido'.
     assert "| Sev | Conf. | Hallazgo |" in _md_fx and "| critica | inferido |" in _md_fx
