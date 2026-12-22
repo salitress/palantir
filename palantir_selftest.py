@@ -668,13 +668,39 @@ def _selftest_impl():
     assert _ffh2[1] == ("media", "ffuf 80: 2 ruta(s) con pinta interesante — /admin, /.git/HEAD")
     # Barrido de copias de respaldo: SOLO para ficheros dinámicos hallados (no para rutas/directorios),
     # acotado, con el base_url real y las extensiones de respaldo.
-    _ffbk = _ffuf_hit_findings(80, [{"path": "login.php", "status": 200, "length": 1200},
-                                    {"path": "images", "status": 200, "length": 10}],
-                               base_url="http://web.htb:80/")
+    _bkhits = [{"path": "login.php", "status": 200, "length": 1200},
+               {"path": "images", "status": 200, "length": 10}]
+    _ffbk = _ffuf_hit_findings(80, _bkhits)
     _bk = next((t for s, t in _ffbk if "copias de respaldo" in t), None)
     assert _bk and "1 fichero(s) dinámico(s)" in _bk and "login.php" in _bk, _ffbk
-    assert ".bak" in _bk and ".swp" in _bk and "http://web.htb:80/" in _bk, _bk
-    assert "images" not in _bk   # un directorio no es un fichero dinámico → no entra al barrido
+    assert "curl" not in _bk and "for f in" not in _bk, _bk   # el comando no va en el texto del hallazgo
+    _bkc = _ffuf_backup_cmd(80, _bkhits, "http://web.htb:80/")
+    assert ".bak" in _bkc and ".swp" in _bkc and 'http://web.htb:80/"$f$e"' in _bkc and " '~' " in _bkc, _bkc
+    assert "images" not in _bkc and "images" not in _bk   # un directorio no es un fichero dinámico
+    _bkr = {"findings": list(_ffbk), "next": ["otro paso"]}
+    _set_ffuf_backup_step(_bkr, 80, _bkhits, "http://web.htb:80/")
+    _set_ffuf_backup_step(_bkr, 80, _bkhits + [{"path": "a.php"}], "http://web.htb:80/")
+    assert len(_bkr["next"]) == 2 and "a.php" in _bkr["next"][1] and list(_bkr["_cmd_for"]) == [_bk], _bkr
+    # --port amplio compactado en rangos
+    assert _ports_arg([443, 80, 8000, 8001, 8002, 81]) == "80,81,443,8000-8002"
+    assert _ports_arg(range(1, 65536)) == "1-65535"
+    # Revisión de distro con el parche → no es candidato; sin parche o sin distro → sí
+    def _rg(b):
+        return [h["name"] for h in _banner_cves(b) if h["name"] == "openssh-regresshion"]
+
+    assert not _rg("OpenSSH 8.9p1 Ubuntu 3ubuntu0.10") and not _rg("SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5")
+    assert not _rg("OpenSSH 9.2p1 Debian 2+deb12u3")
+    assert _rg("OpenSSH 8.9p1 Ubuntu 3ubuntu0.6") and _rg("OpenSSH 9.2p1 Debian 2") and _rg("OpenSSH 9.3")
+    # LSA: etiquetas con forma de cuenta sí; líneas sueltas no
+    _lsal = _parse_nxc_lsa("\n".join("SMB 10.0.0.1 445 DC01 " + x for x in (
+        "(Unknown User):Summer2024!", "NT AUTHORITY\\LocalService:Pa55w0rd", "CORP\\svc backup:Welcome1",
+        " | Question: nombre de tu mascota", " | --> Answer: Fluffy", "- Version : 1",
+        "0000   41 3A 42                                          A:B")))["creds"]
+    assert [u for u, _p in _lsal] == ["(Unknown User)", "NT AUTHORITY\\LocalService", "CORP\\svc backup"], _lsal
+    assert [_lsa_loginable(u) for u, _p in _lsal] == [False, False, True]
+    _ctl = _control_path(".git/HEAD")
+    assert _ctl.startswith(".pz") and _ctl.endswith("/HEAD") and _control_path("web.config").endswith(".config")
+    assert _ZK_REPLY_RE.search("Zookeeper version: 3.4.6") and not _ZK_REPLY_RE.search("HTTP/1.1 400 Bad Request")
     assert not any("copias de respaldo" in t for s, t in _ffuf_hit_findings(80, [{"path": "docs", "status": 200, "length": 5}]))
 
     # #23: catch-all collapse. Un server que devuelve el MISMO status (500 el típico) a casi
@@ -2128,7 +2154,7 @@ def _selftest_impl():
     assert _hashcat_roast_modes("$krb5tgs$18$*svc$DOM$x") == ["19700"]      # TGS AES256
     assert _hashcat_roast_modes("$krb5tgs$17$*svc$DOM$x") == ["19600"]      # TGS AES128
     assert _hashcat_roast_modes("$krb5asrep$23$u@DOM:x") == ["18200"]       # AS-REP RC4
-    assert _hashcat_roast_modes("$krb5asrep$18$u@DOM:x") == ["32100"]       # AS-REP AES
+    assert _hashcat_roast_modes("$krb5asrep$18$u@DOM:x") == ["32200"]       # AS-REP AES256
     # dump MIXTO (RC4 + AES) → lista ambos modos, en orden de aparición, sin repetir
     assert _hashcat_roast_modes("$krb5tgs$23$a\n$krb5tgs$18$b\n$krb5tgs$23$c") == ["13100", "19700"]
     assert _hashcat_roast_modes("sin hashes") == [] and _hashcat_roast_modes("") == []
@@ -4644,7 +4670,7 @@ def _selftest_impl():
     # _cred_use_cmd(use_krb=True, winrm): nxc winrm NO sabe hablar Kerberos (ver
     # _winrm_ntlm_only_indeterminate) — sugerir 'nxc winrm … -k' sería un next-step roto (SIEMPRE
     # falla con 'only support NTLM'). evil-winrm SÍ, vía ticket (confirmado en vivo, HTB Voleur):
-    # impacket-getTGT + KRB5CCNAME + evil-winrm -r REALM. OJO: evil-winrm NO tiene flag '-K'; lee el
+    # impacket-getTGT + KRB5CCNAME + evil-winrm -r REALM. OJO: se usa la variable, no '-K' (solo desde la 3.9); lee el
     # ticket del env var KRB5CCNAME (ya exportado) y el principal sale del ticket, así que tampoco
     # lleva '-u' (antes se emitían ambos → el one-liner moría con OptionParser InvalidOption).
     _wkrb = _cred_use_cmd("winrm", "10.129.232.130", "svc_winrm", "AFireInsidedeOzarctica980219afi",
@@ -7420,7 +7446,8 @@ def _selftest_impl():
     _v = _banner_cves("220 ProFTPD 1.3.5 Server (Debian) [::ffff:192.0.2.1]")
     assert _v and _v[0]["cve"] == "CVE-2015-3306" and _v[0]["severity"] == "critica"
     assert _banner_cves("220 ProFTPD 1.3.6 Server") == []     # 1.3.6 > 1.3.5 → fuera de rango
-    _vs = _banner_cves("SSH-2.0-OpenSSH_7.4p1 Debian-10+deb9u7")
+    assert _banner_cves("SSH-2.0-OpenSSH_7.4p1 Debian-10+deb9u7") == []   # ya parcheado (DSA-4280-1)
+    _vs = _banner_cves("SSH-2.0-OpenSSH_7.4p1 Debian-10+deb9u2")
     assert _vs and _vs[0]["cve"] == "CVE-2018-15473"          # OpenSSH <7.8 → userenum
     # OpenSSH 9.0p1 cae en el rango de regreSSHion (8.5p1-9.7p1) → CVE-2024-6387 (antes: nada)
     _vssh9 = [h["cve"] for h in _banner_cves("SSH-2.0-OpenSSH_9.0p1 Debian")]
