@@ -8361,6 +8361,35 @@ def _selftest_impl():
     assert _mirror_map(_wm, lambda p: "https://tgt:9443/" if p["port"] == 80 else "", ["tgt"]) == {}   # puerto no abierto
     _wm3 = [fake(name="http", port=80), fake(name="https", port=8443)]
     assert _mirror_map(_wm3, lambda p: "https://tgt:8443/" if p["port"] == 80 else "", ["tgt"]) == {80: 8443}
+    # TEMA 6/Prioridad 2: _redirect_hostnames — un redirect raíz a OTRO host de TLD de
+    # laboratorio es candidato a vhost (Fase 7); a un dominio de verdad ajeno (CDN/SSO externo),
+    # al propio objetivo o a una IP desnuda, NO (ruido/objetivo ya conocido, no un hallazgo).
+    assert _redirect_hostnames(_wm, lambda p: "https://login.corp.local/sso" if p["port"] == 80 else "",
+                               ["tgt"]) == ["login.corp.local"]
+    assert _redirect_hostnames(_wm, lambda p: "https://sso.vendor.com/login" if p["port"] == 80 else "",
+                               ["tgt"]) == []   # TLD real ajeno al objetivo — no se adivina
+    assert _redirect_hostnames(_wm, lambda p: "https://tgt.corp.local/" if p["port"] == 80 else "",
+                               ["tgt.corp.local"]) == []   # ya es el propio objetivo, no es nuevo
+    assert _redirect_hostnames(_wm, lambda p: "https://10.0.0.9/" if p["port"] == 80 else "", ["tgt"]) == []
+    assert _redirect_hostnames(_wm, lambda p: "", ["tgt"]) == []
+    assert _redirect_hostnames(_wm, lambda p: "/login", ["tgt"]) == []   # relativo, sin host
+    # dos puertos redirigiendo a hosts de laboratorio DISTINTOS → ambos, deduplicados y ordenados
+    _wm4 = [fake(name="http", port=80), fake(name="http-alt", port=8080)]
+    assert _redirect_hostnames(_wm4, lambda p: "https://b.lab.htb/" if p["port"] == 80
+                               else "https://a.lab.htb/", ["tgt"]) == ["a.lab.htb", "b.lab.htb"]
+    # primary_web_ports: devuelve también esos hostnames de redirect (3er elemento) —
+    # el único punto real donde se llama a _http_get, de ahí el monkeypatch.
+    _real_hget_pwp = _http_get
+    globals()["_http_get"] = lambda u, timeout=8, method="GET", **kw: (
+        (301, {"location": "https://admin.lab.htb/"}, "") if ":80/" in u else (200, {}, ""))
+    try:
+        _pwp_fp, _pwp_mirrors, _pwp_redirs = primary_web_ports(
+            "10.0.0.9", [fake(name="http", port=80), fake(name="https", port=443)], ["10.0.0.9"])
+    finally:
+        globals()["_http_get"] = _real_hget_pwp
+    assert _pwp_redirs == ["admin.lab.htb"], _pwp_redirs
+    assert _pwp_mirrors == {}, _pwp_mirrors   # admin.lab.htb != tgt → no es espejo, los 2 puertos siguen primarios
+    assert len(_pwp_fp) == 2
     # heurística de criticidad
     assert _exploit_severity("Remote Code Execution", "remote") == "critica"
     assert _exploit_severity("Local Privilege Escalation", "local") == "alta"

@@ -3250,15 +3250,52 @@ def _mirror_map(webs, root_redirect, targets=()):
     return mirrors
 
 
+def _redirect_hostnames(webs, root_redirect, targets=()):
+    """TEMA 6/Prioridad 2 (retroalimentación): hostnames que un redirect RAÍZ (30x de la
+    página de inicio) revela — p. ej. un SSO/portal interno ('http://10.0.0.5/' → 'Location:
+    https://login.corp.local/') — para que la Fase 7 (vhost fuzzing, ver run_one) los pruebe
+    como Host: además del diccionario genérico. Es justo el caso que _mirror_map ya detecta y
+    NO descarta como mirror ("redirige a OTRO host... hay que footprintearla/fuzzearla igual")
+    pero hasta ahora el nombre en sí se tiraba: solo servía para decidir que NO era un espejo.
+
+    Se queda SOLO con hosts de TLD de laboratorio (misma disciplina que `_DOM_RE`/
+    discover_domains): un redirect puede apuntar a cualquier sitio de verdad ajeno al objetivo
+    (CDN, SSO externo, tracking de terceros, 'login.microsoftonline.com'…) y tratarlo como
+    hostname del objetivo sería ruido (y, con --add-hosts, hasta un /etc/hosts erróneo). Se
+    descartan además el propio objetivo (`targets`: ip + hostnames ya conocidos — eso no es un
+    hallazgo nuevo) y los literales de IP. Puro (root_redirect ya trae el Location por puerto,
+    sin repetir la petición) → testable sin red."""
+    tset = {str(t).lower() for t in targets if t}
+    found = set()
+    for p in webs:
+        m = re.match(r"https?://([^/:\s]*)", (root_redirect(p) or "").strip(), re.I)
+        if not m:
+            continue
+        host = m.group(1).lower().rstrip(".")
+        if not host or host in tset or re.fullmatch(r"[0-9.]+|\[[0-9a-f:]+\]", host):
+            continue
+        dm = _DOM_RE.search(host)
+        if dm and dm.group(1) == host:
+            found.add(host)
+    return sorted(found)
+
+
 def primary_web_ports(ip, webs, hostnames=()):
     """Separa los puertos web a procesar a fondo (primarios) de los ESPEJO (un HTTP que
     solo redirige a su versión HTTPS del mismo sitio). Así el fuzzing/crawl del MISMO sitio no se
-    hace dos veces (80 y 443). Devuelve (primarios, {puerto_espejo: puerto_destino})."""
+    hace dos veces (80 y 443). Devuelve (primarios, {puerto_espejo: puerto_destino},
+    hostnames_de_redirect — ver _redirect_hostnames)."""
+    locs = {}
+
     def redir(p):
-        st, hdrs, _ = _http_get(f"{web_scheme(p)}://{ip}:{p['port']}/", follow=False)
-        return hdrs.get("location", "") if st in (301, 302, 307, 308) else ""
-    mirrors = _mirror_map(webs, redir, [ip] + list(hostnames))
-    return [p for p in webs if p["port"] not in mirrors], mirrors
+        if p["port"] not in locs:
+            st, hdrs, _ = _http_get(f"{web_scheme(p)}://{ip}:{p['port']}/", follow=False)
+            locs[p["port"]] = hdrs.get("location", "") if st in (301, 302, 307, 308) else ""
+        return locs[p["port"]]
+    targets = [ip] + list(hostnames)
+    mirrors = _mirror_map(webs, redir, targets)
+    redirect_hosts = _redirect_hostnames(webs, redir, targets)
+    return [p for p in webs if p["port"] not in mirrors], mirrors, redirect_hosts
 
 
 def _parse_hostnames(s):
@@ -26483,7 +26520,7 @@ def run_one(ip, name, args, folder=None):
     # a) CADA puerto espejo por separado — el mismo sitio, hasta 2-4 veces.
     webs = [p for p in services if is_web(p)]
     _web_targets = [h for h in (name, getattr(args, "vhost", None)) if h]
-    webs_fp, web_mirrors = primary_web_ports(ip, webs, _web_targets) if webs else (webs, {})
+    webs_fp, web_mirrors, _redirect_hosts = primary_web_ports(ip, webs, _web_targets) if webs else (webs, {}, [])
     for _mp, _tgt in web_mirrors.items():
         info(f":{_mp} redirige a :{_tgt} (mismo sitio) → footprint/fuzzing/vhost solo en :{_tgt}, no lo duplico")
     webs_fuzz = webs_fp   # mismo conjunto deduplicado; el fuzzing de más abajo lo reutiliza tal cual
@@ -26840,6 +26877,12 @@ def run_one(ip, name, args, folder=None):
     domains = discover_domains(services, host)
     if name and name not in domains:
         domains = sorted(set(domains) | {name})
+    # TEMA 6/Prioridad 2 (retroalimentación): hostname revelado por un redirect raíz de la
+    # Fase 5 web (ver primary_web_ports/_redirect_hostnames, calculado antes del footprint) —
+    # mismo tratamiento que los demás orígenes de esta lista: entra a /etc/hosts y a la Fase 7
+    # (vhost fuzzing lo prueba como Host:, además del diccionario genérico).
+    if _redirect_hosts:
+        domains = sorted(set(domains) | set(_redirect_hosts))
     # Identidad sacada de la salida de nxc del footprint (name:HOST / domain:DOM) — para hosts
     # sin 445/LDAP/DNS (p. ej. SQL01, solo 139) es la ÚNICA fuente de su hostname/dominio, que
     # si no sale resaltada por todo el informe pero nunca como identidad del objetivo. Se añade
