@@ -12506,7 +12506,11 @@ def _selftest_impl():
         _p80 = ["nmap", "-sS", "-p", "80", "1.2.3.4"]
         _wxml(a="nmap -sS -p- 1.2.3.4")
         assert _cached_scan_mismatch(_full, _x) is None and _cached_scan_mismatch(_top, _x) is None
-        assert _cached_scan_mismatch(_p80, _x)                     # --port explícito: su propia lista
+        assert _cached_scan_mismatch(_p80, _x) is None             # más amplio sirve: no tirar datos
+        assert _cached_scan_mismatch(["nmap", "-sV", "-p", "80", "1.2.3.4"], _x)   # enumeración: mismos puertos
+        assert _scanned_port_args(_x, ["-p", "80"]) == ["-p-"]
+        _wxml(a="nmap -sS -p 22,80 1.2.3.4")
+        assert _cached_scan_mismatch(_p80, _x) is None and _cached_scan_mismatch(_top, _x)
         _wxml(a="nmap -sS -p 80 1.2.3.4")
         assert _cached_scan_mismatch(_p80, _x) is None
         assert _cached_scan_mismatch(_full, _x) and _cached_scan_mismatch(_top, _x)
@@ -12852,5 +12856,14 @@ def _selftest_impl():
         _run_fake(_td, argv=["--default-creds", "--no-udp"],
                   over={"udp_scan": lambda *a, **k: _calls14.append(1) or [], "is_root": lambda: True})
         assert not _calls14, "UDP lanzado pese a --no-udp"
+
+    # --resume --port 80 tras un -p-: se reutiliza lo amplio y los metadatos no dicen «solo el 80»
+    with tempfile.TemporaryDirectory() as _td:
+        def _fast_full(ip_, nmapdir, *a, **k):
+            (nmapdir / "fast.xml").write_text('<nmaprun args="nmap -sS -p- 10.9.9.9"></nmaprun>')
+            return [80]
+        _run_fake(_td, over={"fast_ports": _fast_full})
+        _r, _b, _d = _run_fake(_td, argv=["--resume", "--port", "80"])
+        assert "-p- 10.9.9.9" in _meta(_d) and "--port" not in _cov(_d), (_meta(_d), _cov(_d))
 
     print("selftest OK")

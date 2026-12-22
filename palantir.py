@@ -1322,7 +1322,7 @@ def _creds_confirmed(footprints, protos=None):
 
 
 def _coverage_from_run(args, services, footprints, domains=(), vulns=None, udp_ok=False, udp_why="",
-                       ffuf_ran=False, creds_given=False, gaps=()):
+                       ffuf_ran=False, creds_given=False, gaps=(), port_args=("-p-",)):
     """Ledger de cobertura a partir de lo que de VERDAD corrió (pasos ejecutados, credenciales
     confirmadas, fases caídas), no de los flags. `gaps`: huecos concretos ya recogidos por run_one."""
     ran, texts, web_fps = set(), [], []
@@ -1356,9 +1356,9 @@ def _coverage_from_run(args, services, footprints, domains=(), vulns=None, udp_o
     for label in getattr(_TLS, "failed_phases", []):
         extra.append(("media", f"La fase «{label}» FALLÓ: NO se comprobó (traza en error.log). "
                                "Repite con --resume."))
-    if args.port:
+    if args.port and port_args[0] == "-p":
         extra.append(f"Solo se escanearon los puertos de --port ({args.port}): el resto sin mirar.")
-    elif args.top:
+    elif args.top and port_args[0] == "--top-ports":
         extra.append("Solo se escanearon los 1000 puertos TCP más comunes (--top): el resto sin mirar.")
     if args.no_scripts:
         extra.append("Sin scripts NSE (--no-scripts): enumeración y vulnerabilidades que detecta nmap "
@@ -1845,9 +1845,9 @@ def _scan_params(argv):
 def _cached_scan_mismatch(cmd, outfile):
     """¿Por qué NO puede --resume reutilizar `outfile` para el comando `cmd`? None si puede. Antes
     bastaba con que el XML parsease: un fast.xml de '--port 80' servía para siempre como barrido
-    completo y un deep.xml de '--no-scripts' pasaba por la enumeración NSE. Se reutiliza si el XML
-    cubre al menos lo pedido (un -p- previo sirve para --top); un --port explícito exige la misma
-    lista. Un XML sin atributo 'args' se da por bueno."""
+    completo y un deep.xml de '--no-scripts' pasaba por la enumeración NSE. Un barrido de puertos más
+    AMPLIO sirve para pedir menos (re-escanear solo lo pedido tiraría lo que ya había); la
+    enumeración (-sV) exige los mismos puertos. Un XML sin atributo 'args' se da por bueno."""
     try:
         root = ET.fromstring(_BAD_XML.sub("", Path(outfile).read_text(errors="replace")))
     except (OSError, ET.ParseError, ValueError):
@@ -1859,13 +1859,29 @@ def _cached_scan_mismatch(cmd, outfile):
         return None
     old_ports, old_scripts = _scan_params(root.get("args", "").split())
     new_ports, new_scripts = _scan_params(cmd)
-    ok = (old_ports == new_ports
-          or (isinstance(new_ports, tuple) and old_ports == "all"))
-    if not ok:
+    wider = "-sV" not in cmd and (
+        old_ports == "all"
+        or (isinstance(old_ports, frozenset) and isinstance(new_ports, frozenset) and new_ports <= old_ports))
+    if old_ports != new_ports and not wider:
         return "se hizo sobre otros puertos (--port/--top distintos)"
     if new_scripts - old_scripts - {"banner"}:
         return "se hizo sin los scripts NSE que ahora se piden"
     return None
+
+
+def _scanned_port_args(outfile, default):
+    """Puertos que de verdad cubre el XML usado (con --resume puede ser un barrido más amplio que el
+    pedido), en forma de argumentos de nmap."""
+    try:
+        root = ET.fromstring(_BAD_XML.sub("", Path(outfile).read_text(errors="replace")))
+    except (OSError, ET.ParseError, ValueError):
+        return default
+    ports, _scripts = _scan_params(root.get("args", "").split())
+    if ports == "all":
+        return ["-p-"]
+    if isinstance(ports, tuple):
+        return ["--top-ports", ports[1]]
+    return ["-p", ",".join(sorted(ports, key=lambda x: (len(x), x)))] if ports else default
 
 
 def _nmap_run(cmd, timeout, outfile):
@@ -25818,6 +25834,8 @@ def run_one(ip, name, args, folder=None):
         _mark_stale_report(base, "no se encontró ningún puerto abierto" if ports is not None
                            else "la Fase 1 de nmap falló")
         return False
+    if args.resume and port_args[:2] != ["-p", "80,443,8080,8443"]:
+        port_args = _scanned_port_args(nmapdir / "fast.xml", port_args)
     if len(ports) > 150:
         warn(f"{len(ports)} puertos abiertos: ¿tarpit/firewall? Revisa antes de confiar.")
 
@@ -26675,7 +26693,7 @@ def run_one(ip, name, args, folder=None):
                                          udp_ok=bool(want_udp and is_root() and not udp_problem),
                                          udp_why="el barrido UDP no terminó" if udp_problem else "",
                                          ffuf_ran=bool(port_live), creds_given=bool(pcreds_given),
-                                         gaps=scan_gaps)
+                                         gaps=scan_gaps, port_args=port_args)
             if _cov_fp:
                 footprints.append(_cov_fp)
                 render_footprint([_cov_fp])
