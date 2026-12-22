@@ -901,6 +901,28 @@ def _selftest_impl():
     # derechos de solo lectura normales → nada que flaggear (no falso positivo)
     assert _parse_daclread_rights("LDAP x 389 DC \tAccess mask : ReadProperties, ListChildObjects (0x14)") == []
 
+    # AllExtendedRights (TEMA 7, daclread): bit 0x100 (ADS_RIGHT_DS_CONTROL_ACCESS). En una ACE
+    # ESTÁNDAR nxc lo imprime literal por su nombre (parse_perms, enum ACCESS_MASK genérico).
+    _dacl_aer_std = ("LDAP x 389 DC ACE[0] info\n"
+                     "LDAP x 389 DC \tAccess mask               : GenericRead, AllExtendedRights (0x80000100)\n"
+                     "LDAP x 389 DC \tTrustee (SID)             : DOM\\CT059 (S-1-5-21-..-1130)")
+    assert _parse_daclread_rights(_dacl_aer_std) == ["AllExtendedRights"]
+    # En una ACE OBJETO-ESPECÍFICA el MISMO bit se imprime como 'ControlAccess'
+    # (ALLOWED_OBJECT_ACE_MASK_FLAGS) — SIN GUID concreto ('Object type (GUID)' ausente, porque
+    # ObjectTypeLen==0) significa "TODOS los extended rights", no uno específico: cuenta igual.
+    _dacl_ctl_noguid = ("LDAP x 389 DC ACE[9] info\n"
+                        "LDAP x 389 DC \tAccess mask               : ControlAccess\n"
+                        "LDAP x 389 DC \tTrustee (SID)             : DOM\\CT059 (S-1-5-21-..-1130)")
+    assert _parse_daclread_rights(_dacl_ctl_noguid) == ["AllExtendedRights"]
+    # CON un GUID concreto (DS-Replication-Get-Changes-All, WriteMembers, ResetPassword…) es un
+    # right MÁS ESPECÍFICO, no "todos" — NO debe marcarse como AllExtendedRights (ya lo cubre el
+    # check RIGHTS=DCSync/RIGHTS=WriteMembers/RIGHTS=ResetPassword dedicado, con su propio GUID).
+    _dacl_ctl_guid = ("LDAP x 389 DC ACE[0] info\n"
+                      "LDAP x 389 DC \tAccess mask               : ControlAccess\n"
+                      "LDAP x 389 DC \tObject type (GUID)        : DS-Replication-Get-Changes-All (1131f6ad-9c07-11d1-f79f-00c04fc2dcd2)\n"
+                      "LDAP x 389 DC \tTrustee (SID)             : DOM\\CT059 (S-1-5-21-..-1130)")
+    assert _parse_daclread_rights(_dacl_ctl_guid) == []
+
     # _acl_abuse_cmds: comando bloodyAD correcto según el derecho (contra IP, NTLM, '-p :hash' si PtH)
     _ga_cmds = _acl_abuse_cmds(["GenericAll"], "Domain Admins", "CT059", "charlie1", False, "inlanefreight.local", "172.16.7.3")
     assert len(_ga_cmds) == 1 and "bloodyAD --host 172.16.7.3 -d inlanefreight.local" in _ga_cmds[0]
@@ -973,6 +995,31 @@ def _selftest_impl():
     assert "bloodyAD --host 172.16.7.3 -d inlanefreight.local" in _acl_next
     assert "add groupMember 'Domain Admins' CT059" in _acl_next and "net rpc" not in _acl_next
     assert "set password Administrator 'NuevaPass123!'" in _acl_next   # cadena de abuso de la cuenta, 2 pasos (WriteDACL)
+
+    # _surface_acl_abuse + AllExtendedRights (TEMA 7): SIN el GUID DS-Replication-Get-Changes-All
+    # (la 1ª pasada RIGHTS=DCSync no ve nada), pero con ControlAccess SIN GUID concreto sobre el
+    # dominio raíz (2ª pasada, sin filtro) — AllExtendedRights incluye DS-Replication-Get-Changes-
+    # All, así que DCSync debe darse por viable IGUAL que con GenericAll/WriteDACL (antes solo esos
+    # 4 derechos activaban el "DCSync implícito"; AllExtendedRights se perdía).
+    def _fake_daclread_aer(cmd, timeout=None, quiet=False, **kw):
+        s = " ".join(cmd)
+        if "RIGHTS=DCSync" in s:
+            return 0, "LDAP x 389 DC [*] sin ACE para este principal"
+        if "TARGET_DN=dc=inlanefreight,dc=local" in s and "PRINCIPAL=CT059" in s:
+            return 0, ("LDAP x 389 DC ACE[0] info\nLDAP x 389 DC \tAccess mask               : ControlAccess\n"
+                       "LDAP x 389 DC \tTrustee (SID)             : DOM\\CT059 (S-1-5-21-1-2-3-1130)")
+        return 0, "LDAP x 389 DC [*] sin ACE para este principal"
+    globals()["_run_capture_retry"] = _fake_daclread_aer
+    _acl_aer_res = _fp("reuse-ldap", "x", [389])
+    try:
+        _surface_acl_abuse(_acl_aer_res, "FAKE_NXC", "172.16.7.3", "CT059", "charlie1", False,
+                           "inlanefreight.local", "dc=inlanefreight,dc=local",
+                           ["-u", "CT059", "-p", "/tmp/x.pw"], "-u CT059 -p '***'", set())
+    finally:
+        globals()["_run_capture_retry"] = _real_rcr_acl
+    _acl_aer_crit = [t for s, t in _acl_aer_res["findings"] if s == "critica"]
+    assert any("DCSync viable" in t and "CT059" in t for t in _acl_aer_crit), _acl_aer_crit
+    assert any("impacket-secretsdump -just-dc" in n for n in _acl_aer_res["next"]), _acl_aer_res["next"]
 
     # ── Slice acl-audit (bugs encontrados a mano, workflow failed) ─────────────────────────────
     # BUG: _parse_daclread_rights reconoce 'WriteProperty' singular (ALLOWED_OBJECT_ACE_MASK_FLAGS

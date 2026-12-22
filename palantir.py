@@ -17631,8 +17631,20 @@ _ACL_WRITEDACL_GROUPS = ("Exchange Windows Permissions",)
 # 'ReadProperty', etc. Un principal con solo WriteMembers (0x20 limitado al atributo 'member' por
 # el GUID) se imprime como 'Access mask : WriteProperty' → palantir perdía ese hallazgo buscando
 # el plural. Ambos nombres entran en la lista.
+# 'AllExtendedRights' (bit 0x100, ADS_RIGHT_DS_CONTROL_ACCESS): en una ACE ESTÁNDAR
+# (ACCESS_ALLOWED_ACE) nxc.parse_perms lo imprime literal por ese nombre (viene del enum genérico
+# ACCESS_MASK, no de SIMPLE_PERMISSIONS/ALLOWED_OBJECT_ACE_MASK_FLAGS) — ese caso ya lo cazaba un
+# simple \b en la máscara. Pero en una ACE OBJETO-ESPECÍFICA el MISMO bit se imprime como
+# 'ControlAccess' (nombre del enum ALLOWED_OBJECT_ACE_MASK_FLAGS) y SOLO cuando esa ACE no lleva
+# ObjectType (ObjectTypeLen==0 → nxc no imprime 'Object type (GUID)') significa "TODOS los
+# extended rights sin restringir a uno concreto" — con un GUID sí presente (DS-Replication-Get-
+# Changes-All, WriteMembers, ResetPassword…) es un right MÁS ESPECÍFICO, no "todos", y ya tiene su
+# propio nombre en esta lista o su propio check con RIGHTS=; ver _parse_daclread_rights, que por
+# eso NO puede tratar 'ControlAccess' como un simple sinónimo textual aquí (hace falta mirar si la
+# MISMA ACE trae o no 'Object type (GUID)').
 _ACL_DANGEROUS_RIGHTS = ("GenericAll", "FullControl", "WriteDACL", "WriteOwner",
-                         "GenericWrite", "WriteProperties", "WriteProperty", "Self")
+                         "GenericWrite", "WriteProperties", "WriteProperty", "Self",
+                         "AllExtendedRights")
 _DACLREAD_MASK_RE = re.compile(r"Access mask\s*:\s*(.+)", re.I)
 _DACLREAD_ACE_RE = re.compile(r"ACE\[\d+\] info")
 
@@ -17640,19 +17652,34 @@ _DACLREAD_ACE_RE = re.compile(r"ACE\[\d+\] info")
 def _parse_daclread_rights(out):
     """Derechos ABUSABLES que `nxc -M daclread` (con PRINCIPAL filtrado a una credencial) le
     atribuye sobre el objeto consultado. Devuelve la lista de derechos peligrosos
-    (GenericAll/FullControl/WriteDACL/WriteOwner/GenericWrite/WriteProperties/Self) hallados en
-    las líneas 'Access mask' de las ACEs impresas, en orden de aparición y sin repetir. Vacía si
-    el principal no tiene ninguna ACE peligrosa (los derechos de lectura normales —ReadProperties,
-    ListChildObjects…— no están en la lista, así que no dan falso positivo). Formato confirmado en
-    el código fuente real de nxc. Puro → testeable sin red."""
+    (GenericAll/FullControl/WriteDACL/WriteOwner/GenericWrite/WriteProperties/Self/
+    AllExtendedRights) hallados en las ACEs impresas, en orden de aparición y sin repetir. Vacía
+    si el principal no tiene ninguna ACE peligrosa (los derechos de lectura normales —
+    ReadProperties, ListChildObjects…— no están en la lista, así que no dan falso positivo).
+
+    Separa la salida en bloques por ACE (cada 'ACE[i] info' arranca uno — ver _DACLREAD_ACE_RE)
+    en vez de mirar línea a línea sin contexto: hace falta para 'AllExtendedRights', que en una
+    ACE objeto-específica se imprime como 'ControlAccess' y SOLO cuenta como 'todos los extended
+    rights' cuando esa MISMA ACE no lleva 'Object type (GUID)' (si lo lleva, es un right GUID-
+    específico — DCSync, WriteMembers, ResetPassword… — ya cubierto por otro check). Formato
+    confirmado en el código fuente real de nxc. Puro → testeable sin red."""
     found = []
-    for line in (out or "").splitlines():
-        m = _DACLREAD_MASK_RE.search(line)
+    for block in _DACLREAD_ACE_RE.split(out or "")[1:]:
+        m = _DACLREAD_MASK_RE.search(block)
         if not m:
             continue
+        mask = m.group(1)
         for r in _ACL_DANGEROUS_RIGHTS:
-            if re.search(rf"\b{re.escape(r)}\b", m.group(1)) and r not in found:
+            if r == "AllExtendedRights":
+                continue   # se decide abajo, con el contexto del bloque entero
+            if re.search(rf"\b{re.escape(r)}\b", mask) and r not in found:
                 found.append(r)
+        if "AllExtendedRights" in found:
+            continue
+        if re.search(r"\bAllExtendedRights\b", mask):           # ACE estándar
+            found.append("AllExtendedRights")
+        elif re.search(r"\bControlAccess\b", mask) and "Object type (GUID)" not in block:
+            found.append("AllExtendedRights")                   # ACE objeto SIN GUID concreto
     return found
 
 
@@ -17811,8 +17838,10 @@ def _surface_acl_abuse(res, nxc, ip, u, secret, is_hash, domain, base_dn, auth_a
     if dom_rights and not dcsync_viable:
         # GenericAll/FullControl/WriteDACL sobre el dominio IMPLICAN la capacidad de DCSync aunque
         # el ACE no lleve el GUID DS-Replication-Get-Changes-All (podrías darte el right primero, o
-        # resetearle la contraseña a krbtgt y falsificar tickets). El operador debe confirmarlo a mano.
-        if any(r in dom_rights for r in ("GenericAll", "FullControl", "WriteDACL", "WriteOwner")):
+        # resetearle la contraseña a krbtgt y falsificar tickets). AllExtendedRights (ControlAccess
+        # sin GUID concreto, ver _parse_daclread_rights) INCLUYE DS-Replication-Get-Changes-All —
+        # no hace falta "dártelo primero", DCSync ya es directo. El operador debe confirmarlo a mano.
+        if any(r in dom_rights for r in ("GenericAll", "FullControl", "WriteDACL", "WriteOwner", "AllExtendedRights")):
             dcsync_viable = True
     _dcsync_txt = (f"AD (cred {u}): DCSync viable — «{u}» tiene DS-Replication-Get-Changes-All sobre el dominio → "
                    "volcar TODOS los hashes del dominio (krbtgt incluido) sin ser Domain Admin")
@@ -17873,7 +17902,7 @@ def _surface_acl_abuse(res, nxc, ip, u, secret, is_hash, domain, base_dn, auth_a
                   bool(grp_dom_rights), _m(out_g),
                   note=f"¿'{grp}' tiene a su vez control abusable (WriteDACL/GenericAll/WriteOwner) sobre el dominio raíz? → "
                        f"si sí, unirte a '{grp}' te da esa ruta a DCSync en 2 saltos")
-            if any(r in grp_dom_rights for r in ("GenericAll", "FullControl", "WriteDACL", "WriteOwner")):
+            if any(r in grp_dom_rights for r in ("GenericAll", "FullControl", "WriteDACL", "WriteOwner", "AllExtendedRights")):
                 _chain_txt = (f"AD (cred {u}): «{u}» tiene {', '.join(rights)} sobre el grupo '{grp}', y '{grp}' tiene "
                               f"{', '.join(grp_dom_rights)} sobre el dominio → ruta de 2 saltos a DCSync (únete al grupo, "
                               "usa su WriteDacl para concederte DCSync)")
