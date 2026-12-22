@@ -22157,9 +22157,10 @@ width:min(86vw,300px);background:var(--bg);border-right:1px solid var(--border);
 transform:translateX(-102%);visibility:hidden;transition:transform .18s,visibility .18s;box-shadow:8px 0 30px rgba(0,0,0,.5)}
 .js body.nav-open .side{transform:none;visibility:visible}
 .js .navbtn{display:inline-flex}
-.controls{position:static}      /* en estrecho no se pegan dos barras: cabecera + cajón bastan */
+/* con .has-side delante: estas reglas van ANTES que las generales y sin él las pisarían */
+.has-side .controls{position:static}   /* en estrecho no se pega una segunda barra bajo la cabecera */
 .has-side header{flex-wrap:nowrap;gap:10px}.has-side .hexpo{display:none}
-.hmeta{font-size:11.5px;min-width:0;overflow-wrap:anywhere}
+.has-side .hmeta{font-size:11.5px;min-width:0;overflow-wrap:anywhere}
 }
 /* ---------- stat cards ---------- */
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:12px;margin:0 0 22px}
