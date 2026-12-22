@@ -15004,6 +15004,127 @@ def _numeric_args_error(args):
     return None
 
 
+def _loot_value(value):
+    """type= de --loot: MB si es un número; si no, se deja tal cual para _rescue_swallowed_target."""
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+_TARGETISH_RE = re.compile(r"(\d{1,3}(\.\d{1,3}){3}(/\d{1,2}|-\d{1,3})?|[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+)")
+
+
+def _looks_like_target(text):
+    """¿`text` es un objetivo (IP/CIDR/rango/hostname con dominio, o varios por comas) y no un fichero?"""
+    parts = [x for x in (text or "").split(",") if x]
+    return bool(parts) and not Path(text).exists() and all(
+        _TARGETISH_RE.fullmatch(x) and not x.lower().endswith((".txt", ".lst", ".list", ".dic", ".wordlist"))
+        for x in parts)
+
+
+def _rescue_swallowed_target(ap, args):
+    """`-w` (nargs="+") y `--loot` (nargs="?") se comen el objetivo si va detrás (`-w a.txt IP`, también
+    cuando el flag viene de ~/.palantirrc, que se antepone): se le devuelve."""
+    if isinstance(args.loot, str):
+        if args.target or not _looks_like_target(args.loot):
+            ap.error(f"--loot espera un tamaño en MB (recibido «{args.loot}»)")
+        args.target, args.loot = args.loot, None
+    elif (args.wordlist and len(args.wordlist) > 1 and not args.target and not args.targets
+          and _looks_like_target(args.wordlist[-1])):
+        args.target = args.wordlist.pop()
+
+
+def _arg_problems(args):
+    """(errores, avisos) de flags que harían que algo pedido se ignorase EN SILENCIO. Pura."""
+    errors, warns = [], []
+    has_user = args.user is not None or bool(args.user_list)
+    if not has_user and (args.password is not None or args.hash is not None or args.pass_list):
+        errors.append("-p/--pass, -H/--hash y -P/--pass-list necesitan un usuario (-u USER o -U FICHERO): "
+                      "sin él no se probaría ninguna credencial.")
+    if args.spray is not None and not [x for x in args.spray.split(",") if x]:
+        errors.append("--spray necesita una contraseña (varias, separadas por comas).")
+    warns = [msg for on, msg in (
+        (args.user is not None and args.user_list, "-u se ignora: con -U/--user-list manda la lista."),
+        (args.password is not None and args.pass_list, "-p se ignora: con -P/--pass-list manda la lista."),
+        (args.add_hosts and args.no_add_hosts, "--add-hosts se ignora: manda --no-add-hosts."),
+        (args.loot is not None and args.loot <= 0,
+         "--loot necesita un tamaño > 0 MB: se mantiene el de 2 MB (para apagar el botín, --no-loot)."),
+        (args.loot is not None and args.no_loot, "--loot no tiene efecto con --no-loot."),
+        (args.stealth and args.tunnel, "--stealth manda sobre el timing de --tunnel (-T2)."),
+        ((args.stealth or args.tunnel) and args.min_rate != 5000,
+         "--min-rate se ignora con --stealth/--tunnel."),
+        (args.nvd_key and not args.cve, "--nvd-key no hace nada sin --cve."),
+        (args.userenum_wordlist and args.no_userenum, "--userenum-wordlist se ignora con --no-userenum."),
+        (args.vhost_wordlist and args.no_vhost_fuzz, "--vhost-wordlist se ignora con --no-vhost-fuzz."),
+        (args.local_auth and not (has_user or args.creds_file),
+         "--local-auth no hace nada sin credenciales (-u/-U/--creds-file)."),
+    ) if on]
+    if args.no_fuzz or args.default_creds:
+        dead = [flag for flag, on in (("-w", args.wordlist), ("--ext", args.ext), ("--proxy", args.proxy),
+                                      ("--profile", args.profile != "big"),
+                                      ("--fuzz-budget", args.fuzz_budget is not None)) if on]
+        if dead:
+            warns.append(f"{', '.join(dead)}: sin efecto, el fuzzing está desactivado "
+                         f"({'--default-creds' if args.default_creds else '--no-fuzz'}).")
+    if args.default_creds or args.no_footprint:
+        dead = [flag for flag, on in (("--nikto", args.nikto), ("--nuclei", args.nuclei),
+                                      ("--cms-scan", args.cms_scan), ("--crawl", args.crawl)) if on]
+        if dead:
+            warns.append(f"{', '.join(dead)}: necesitan el footprint web, que "
+                         f"{'--default-creds' if args.default_creds else '--no-footprint'} omite (salvo que "
+                         "--resume reutilice uno anterior).")
+    return errors, warns
+
+
+_SECRET_FLAGS = ("--pass", "--hash", "--nvd-key", "--spray")
+
+
+def _mask_argv(tokens):
+    """Copia de `tokens` con los valores secretos (-p/--pass, -H/--hash, --nvd-key, --spray) tapados."""
+    out, hide = [], False
+    for tok in tokens:
+        flag, eq, _value = tok.partition("=")
+        # argparse admite abreviar las opciones largas (--has, --nvd)
+        secret = flag in ("-p", "-H", "--pass") or (
+            len(flag) > 4 and any(f.startswith(flag) for f in _SECRET_FLAGS))
+        if hide:
+            out.append("***")
+            hide = False
+        elif secret:
+            out.append(f"{flag}=***" if eq else tok)
+            hide = not eq
+        elif tok[:2] in ("-p", "-H") and len(tok) > 2:
+            out.append(tok[:2] + "***")
+        else:
+            out.append(tok)
+    return out
+
+
+def _active_phases(args, has_ffuf, root, has_creds):
+    """Fases que de verdad van a correr (resumen inicial)."""
+    footprint = not (args.no_footprint or args.default_creds)
+    phases = ["descubrimiento+enum"]
+    phases += [name for on, name in (
+        (args.aggressive, "scripts-vuln+footprint-profundo"),
+        (footprint, "footprint"),
+        (not args.no_creds, "credenciales-por-defecto"),
+        (has_creds, "credenciales-aportadas"),
+        (args.spray, "password-spraying"),
+        (not args.no_searchsploit, "searchsploit"),
+        (args.cve, "cve-nvd"),
+        (not args.no_fuzz and has_ffuf, "fuzz-web/vhost"),
+        (footprint and args.nikto, "nikto"),
+        (footprint and args.nuclei, "nuclei"),
+        (footprint and args.cms_scan, "cms-scan"),
+        (footprint and args.crawl, "crawl"),
+        (args.udp and root, "udp"),
+    ) if on]
+    if not args.no_fuzz and not has_ffuf:
+        phases.append("fuzz NO disponible (falta ffuf)")
+    return phases
+
+
 def _yes_answer(ans):
     """'s…'/'y…' (si/yes) = sí; igual que los demás prompts s/N."""
     return (ans or "").strip().lower()[:1] in ("s", "y")
@@ -15088,7 +15209,8 @@ def confirm_creds_spray(args, targets=None):
          "rondas) en vez de cruzar todas las combinaciones seguidas — "
          "'brutespray -f NMAP.gnmap -u USERS.txt -p PASS.txt -spray -spray-delay 15m' sobre el "
          ".gnmap/.xml que ya está guardado para este objetivo (Fase 1/2, arriba)")
-    if args.jobs > 1 or not sys.stdin.isatty():
+    parallel = args.jobs > 1 and (targets is None or len(targets) > 1)   # jobs EFECTIVOS
+    if parallel or not sys.stdin.isatty():
         return   # --jobs o entrada no interactiva: ya se avisó, se sigue (el operador ya eligió los flags)
     try:
         ans = input(f"{C_CYAN}[?]{C_RESET} ¿Seguir con las {n} combinaciones? [s/N] ").strip().lower()
@@ -26551,7 +26673,8 @@ def run_one(ip, name, args, folder=None):
     # tienes algo que mirar ya mismo en vez de esperar a que todo eso termine; cada
     # hallazgo de ahí en adelante refresca la página, y al terminar se regenera el
     # informe DEFINITIVO (sin banner ni auto-refresh).
-    will_slow_web = bool(webs_fp) and (NIKTO or NUCLEI or CMS_SCAN or CRAWL)
+    will_slow_web = bool(webs_fp) and (NIKTO or NUCLEI or CMS_SCAN or CRAWL) \
+        and any(f["proto"] == "web" for f in footprints)
     will_fuzz = (not args.no_fuzz) and bool(webs) and bool(shutil.which("ffuf"))
     if (will_slow_web or will_fuzz) and not args.no_html:
         info("Footprint rápido + exploits + credenciales completos → informe HTML preliminar")
@@ -26961,8 +27084,9 @@ def _run_one_guarded(ip, name, args, folder=None):
 # ───────────────────────── main ─────────────────────────
 def _load_rc_args(path=None):
     """Lee ~/.palantirrc (flags por defecto; varios por línea, '#' comenta) y los
-    devuelve como lista para anteponerlos a los de la CLI — así la línea de comandos
-    SIEMPRE gana. Bajo sudo lee el del usuario real (mismo home que los resultados)."""
+    devuelve como lista para anteponerlos a los de la CLI: un VALOR dado en la línea de
+    comandos gana, pero un interruptor puesto en el rc (--stealth, --resume…) no tiene
+    opuesto y solo se quita editando el fichero. Bajo sudo lee el del usuario real."""
     rc = Path(path) if path else default_outdir_home() / ".palantirrc"
     if not rc.is_file():
         return []
@@ -27137,12 +27261,13 @@ def _build_argparser():
                          "ligolo-ng. UDP por túnel poco fiable. Ideal en ~/.palantirrc si siempre pivotas.")
     g_escaneo.add_argument("--resume", action="store_true",
                     help="Reutiliza los XML de nmap ya existentes (no re-escanea), el fuzzing de "
-                         "directorios/vhosts (ffuf) de sus .json previos para el MISMO puerto/wordlist "
-                         "(sí, uno corrupto/truncado se relanza) y, si los puertos/servicios no "
-                         "cambiaron, el footprint/searchsploit/credenciales por defecto del "
-                         "findings.json anterior (no los repite): solo relanza informes y, sobre todo, "
-                         "las credenciales APORTADAS nuevas (-u/-p/-H/-U/-P), que nunca se saltan. Útil "
-                         "para iterar rápido, p. ej. probar una credencial recién encontrada.")
+                         "DIRECTORIOS (ffuf) de sus .json previos para el MISMO puerto/wordlist (uno "
+                         "corrupto/truncado se relanza) y, si los puertos/servicios no cambiaron, el "
+                         "footprint/searchsploit/credenciales por defecto del findings.json anterior. El "
+                         "fuzzing de VHOSTS no se cachea (usa --no-fuzz o --no-vhost-fuzz para no repetirlo) "
+                         "y --nikto/--nuclei/--cms-scan/--crawl obligan a rehacer el footprint. Las "
+                         "credenciales APORTADAS (-u/-p/-H/-U/-P) se prueban siempre. En un CIDR/rango se "
+                         "conservan los hosts ya escaneados aunque no respondan al ping-sweep.")
     g_escaneo.add_argument("--no-scripts", action="store_true",
                     help="No lanzar los scripts NSE de enumeración en la Fase 2 (solo -sV, más rápido/silencioso).")
     g_escaneo.add_argument("--no-banner", action="store_true",
@@ -27152,7 +27277,8 @@ def _build_argparser():
     g_creds.add_argument("--default-creds", "--creds", dest="default_creds", action="store_true",
                     help="Modo enfocado: SOLO prueba credenciales por defecto (verificadas) de cada servicio; "
                          "omite footprint, searchsploit, fuzzing Y los scripts vuln de --aggressive "
-                         "(equivale a sumarle --no-aggressive). Incompatible con --no-creds.")
+                         "(equivale a sumarle --no-aggressive). Lo que pidas expresamente (-u/-p, --cve, "
+                         "--spray) se ejecuta igual. Incompatible con --no-creds.")
     g_creds.add_argument("--no-creds", action="store_true", help="No probar credenciales por defecto (salta la Fase 5c).")
     g_creds.add_argument("--user", "-u", metavar="USER",
                     help="Fase 5d: usuario a reutilizar contra TODOS los servicios detectados con nxc "
@@ -27202,7 +27328,7 @@ def _build_argparser():
                          "greppear el contenido de los shares legibles. Úsalo si solo quieres recon rápido "
                          "o no quieres el tráfico/disco de las descargas. (Con --no-loot puedes activar el "
                          "antiguo spider de contenido vía nxc con --spider.)")
-    g_spider.add_argument("--loot", nargs="?", type=float, const=2.0, default=None, metavar="MB",
+    g_spider.add_argument("--loot", nargs="?", type=_loot_value, const=2.0, default=None, metavar="MB",
                     help="Cambia el cap de tamaño POR FICHERO del botín, en MB. El botín ya va ACTIVO por "
                          "defecto a 2 MB: NO hace falta --loot para activarlo. '--loot 10' sube el cap a "
                          "10 MB, '--loot 0.5' lo baja a 512 KB. (El botín descarga —solo lectura— los "
@@ -27321,6 +27447,7 @@ def main():
     ap = _build_argparser()
     rc_args = _load_rc_args()
     args = ap.parse_args(rc_args + sys.argv[1:])   # ~/.palantirrc primero → la CLI gana
+    _rescue_swallowed_target(ap, args)
     _bad = _numeric_args_error(args)
     if _bad:
         ap.error(_bad)
@@ -27343,6 +27470,11 @@ def main():
     if args.hash and (args.password is not None or args.pass_list or args.creds_file):
         ap.error("--hash/-H (pass-the-hash) no se combina con --pass/-p, --pass-list/-P ni --creds-file: "
                  "usa uno u otro (el hash va con --user/-u o --user-list/-U).")
+    _errors, _warnings = _arg_problems(args)
+    if _errors:
+        ap.error(" ".join(_errors))
+    for _w in _warnings:
+        warn(_w)
     # -D/--domain es alias de --vhost (mismo extra_dom); si se dan los dos y DISTINTOS, error.
     try:
         args.vhost = _reconcile_domain(args.vhost, args.domain)
@@ -27443,7 +27575,7 @@ def main():
 
     print(BANNER)
     if rc_args:
-        info(f"~/.palantirrc aplicado: {' '.join(rc_args)}")
+        info(f"~/.palantirrc aplicado: {' '.join(_mask_argv(rc_args) if args.hide_secrets else rc_args)}")
     if args.resume:
         warn("Modo --resume: reutilizo lo que YA haya en la carpeta de resultados (XML de nmap, footprint, "
              "credenciales por defecto); lo que falte o no exista se escanea/calcula de cero — si es un "
@@ -27505,7 +27637,8 @@ def main():
     elif args.connect:
         info("Modo --tcp-connect: connect scan (nmap -sT) aunque haya root.")
     if args.default_creds:
-        info("Modo --default-creds: SOLO credenciales por defecto (se omiten footprint, searchsploit, fuzzing y scripts vuln).")
+        info("Modo --default-creds: credenciales por defecto (se omiten footprint, searchsploit, fuzzing y "
+             "scripts vuln; -u/-p, --cve y --spray, si los pasas, se ejecutan igual).")
         args.no_fuzz = True
         args.no_searchsploit = True
         args.aggressive = False
@@ -27514,16 +27647,19 @@ def main():
     # = 200 escaneos tirados). Solo poda IPs que SALEN del rango; las IPs sueltas/hostnames
     # escritos a mano se escanean siempre (una box de HTB no responde a ping, por eso -Pn).
     sweep_specs = [s for s in specs if _is_multihost_spec(s)]
-    if args.sweep and sweep_specs and not args.resume and not args.tunnel:
+    if args.sweep and sweep_specs and not args.tunnel:
         live = host_discovery(sweep_specs, source_port=args.source_port)
         if live is not None:
             sweepable = _sweepable_ips(specs)
+            if args.resume:   # lo ya escaneado en un run anterior se conserva aunque hoy no conteste
+                live = set(live) | {ip for ip in sweepable if (Path(args.outdir) / ip).is_dir()}
             before = len(targets)
             targets = [(ip, name) for (ip, name) in targets
                        if name or ip not in sweepable or ip in live]
             pruned = before - len(targets)
             if pruned:
-                good(f"Fase 0: {len(live)} host(s) vivo(s); descarto {pruned} que no respondieron "
+                good(f"Fase 0: {len(live)} host(s) vivo(s){' o ya escaneados' if args.resume else ''}; "
+                     f"descarto {pruned} que no respondieron "
                      "(si bloquean ICMP y los quieres igual, reescanea con --no-sweep).")
             if not targets:
                 err("ningún host del rango respondió al ping-sweep (todos filtrados). "
@@ -27535,21 +27671,7 @@ def main():
         return 1
 
     # Resumen de fases activas (por defecto se hace TODO lo recomendado; desactiva con --no-*)
-    phases = ["descubrimiento+enum"]
-    if args.aggressive:
-        phases.append("scripts-vuln+footprint-profundo")
-    if not args.no_footprint and not args.default_creds:
-        phases.append("footprint")
-    if not args.no_creds:
-        phases.append("credenciales-por-defecto")
-    if parse_provided_creds(args):
-        phases.append("credenciales-aportadas")
-    if not args.no_searchsploit:
-        phases.append("searchsploit")
-    if not args.no_fuzz:
-        phases.append("fuzz-web/vhost")
-    if args.udp and is_root():
-        phases.append("udp")
+    phases = _active_phases(args, bool(shutil.which("ffuf")), is_root(), bool(parse_provided_creds(args)))
     good("Fases activas: " + ", ".join(phases))
     if not args.no_creds and not args.default_creds:
         info("(las credenciales por defecto van SIEMPRE salvo --no-creds; usa --default-creds para SOLO eso)")

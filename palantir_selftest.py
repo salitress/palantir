@@ -13035,4 +13035,111 @@ def _selftest_impl():
             _run_fake(_td, argv=["--resume"] + _a12, over={"provided_creds_check": _pcc})
         assert _seen12 == [False, _want], (_txt12, _seen12)
 
+    # ── Argumentos (A1–A11) ──
+    def _run_main(argv, rc=(), live=None):
+        seen, out = [], _ion.StringIO()
+
+        def _guarded(tip, tname, args, folder=None):
+            seen.append((tip, args))
+            return True
+        fakes = {"_load_rc_args": lambda *a: list(rc), "preflight": lambda *a, **k: True, "_run_one_guarded": _guarded,
+                 "write_index": lambda *a: None, "host_discovery": lambda *a, **k: live, "is_root": lambda: True}
+        saved = {n: globals()[n] for n in list(fakes) + [
+            "RESUME", "SNMP_WORDLIST", "NIKTO", "CMS_SCAN", "CRAWL", "CONNECT", "NUCLEI", "SPIDER", "SPIDER_PATTERN",
+            "TUNNEL", "USERENUM_WORDLIST", "NO_USERENUM", "SPRAY_PASSWORDS", "SHOW_SECRETS", "VERBOSE", "LOOT",
+            "LOOT_MAX_MB", "FUZZ_BUDGET_S"]}
+        secrets_before, real_argv, real_which = set(_INFLIGHT_SECRETS), sys.argv, shutil.which
+        globals().update(fakes)
+        sys.argv = ["palantir"] + list(argv)
+        shutil.which = lambda *a, **k: "/bin/true"
+        try:
+            with _ctxn.redirect_stdout(out), _ctxn.redirect_stderr(out):
+                try:
+                    code = main()
+                except SystemExit as e:
+                    code = e.code
+        finally:
+            globals().update(saved)
+            sys.argv, shutil.which = real_argv, real_which
+            _INFLIGHT_SECRETS.intersection_update(secrets_before)
+        return code, seen, out.getvalue()
+
+    with tempfile.TemporaryDirectory() as _td:
+        _o = ["-o", _td]
+        # A1: -w / --loot ya no se tragan el objetivo (tampoco desde ~/.palantirrc)
+        for _argv, _rc in ((["-w", "a.txt", "10.10.10.5"], ()), (["10.10.10.5"], ["-w", "a.txt"]),
+                           (["--loot", "10.10.10.5"], ()), (["10.10.10.5"], ["--loot"])):
+            _code, _seen, _txt = _run_main(_argv + _o if not _rc else _o + _argv, rc=_rc)
+            assert _code == 0 and [t for t, _ in _seen] == ["10.10.10.5"], (_argv, _rc, _code, _txt[-300:])
+        _code, _seen, _txt = _run_main(["10.10.10.5", "--loot", "10"] + _o)
+        assert _code == 0 and _seen[0][1].loot == 10.0, _txt
+        _code, _seen, _txt = _run_main(["10.10.10.5", "--loot", "mucho"] + _o)
+        assert _code == 2 and "tamaño en MB" in _txt, (_code, _txt[-200:])
+        _code, _seen, _txt = _run_main(["10.10.10.5", "-w", "a.txt", "b.txt"] + _o)
+        assert _code == 0 and _seen[0][1].wordlist == ["a.txt", "b.txt"], _txt[-200:]
+        # A3: una credencial que no se probaría es un error, no un silencio
+        for _bad in (["-p", "x"], ["-H", "aad3b435b51404eeaad3b435b51404ee"], ["--spray", ""], ["--spray", ","]):
+            _code, _seen, _txt = _run_main(["10.10.10.5"] + _bad + _o)
+            assert _code == 2 and not _seen, (_bad, _code, _txt[-200:])
+        # A7/A8: flags que se pisan o no hacen nada → aviso
+        for _argv, _word in ((["-u", "bob", "-U", __file__], "-u se ignora"),
+                             (["--add-hosts", "--no-add-hosts"], "--add-hosts se ignora"),
+                             (["--loot", "0"], "> 0 MB"), (["--stealth", "--min-rate", "100"], "--min-rate se ignora"),
+                             (["--nvd-key", "K"], "sin --cve"), (["--no-fuzz", "--fuzz-budget", "3"], "--fuzz-budget: sin efecto"),
+                             (["--local-auth"], "--local-auth no hace nada"),
+                             (["--no-footprint", "--nikto"], "--nikto: necesitan el footprint web"),
+                             (["--default-creds", "--nuclei"], "--nuclei: necesitan")):
+            _code, _seen, _txt = _run_main(["10.10.10.5"] + _argv + _o)
+            assert _code == 0 and _word in _txt, (_argv, _code, _txt[-600:])
+        assert "sin efecto" not in _run_main(["10.10.10.5"] + _o)[2]
+        # A6: con --hide-secrets el eco del rc no enseña secretos
+        _code, _seen, _txt = _run_main(["10.10.10.5", "--hide-secrets", "-u", "a"] + _o, rc=["-p", "S3creta!"])
+        assert _code == 0 and "palantirrc aplicado" in _txt and "S3creta!" not in _txt, _txt[:600]
+        # A4: --resume sobre un rango conserva lo ya escaneado aunque hoy no conteste al ping
+        (Path(_td) / "10.0.0.2").mkdir()
+        for _extra, _want in ((["--resume"], ["10.0.0.1", "10.0.0.2"]), ([], ["10.0.0.1"])):
+            _code, _seen, _txt = _run_main(["10.0.0.0/29"] + _extra + _o, live={"10.0.0.1"})
+            assert sorted(t for t, _ in _seen) == _want, (_extra, _seen, _txt[-300:])
+    assert _mask_argv(["--pass", "s", "-ps", "--hash=abc", "--nvd-k", "K", "--spray", "W", "--pass-list", "f",
+                       "--port", "80", "-P", "g"]) == \
+        ["--pass", "***", "-p***", "--hash=***", "--nvd-k", "***", "--spray", "***", "--pass-list", "f",
+         "--port", "80", "-P", "g"]
+    # A9: «Fases activas» dice lo que de verdad corre
+    _a9 = _build_argparser().parse_args(["h", "--nikto", "--cve", "--spray", "x"])
+    _ph9 = _active_phases(_a9, False, False, False)
+    assert {"nikto", "cve-nvd", "password-spraying", "fuzz NO disponible (falta ffuf)"} <= set(_ph9), _ph9
+    assert "fuzz-web/vhost" not in _ph9 and "udp" not in _ph9
+    _ph9 = _active_phases(_build_argparser().parse_args(["h", "--no-footprint", "--nikto"]), True, True, True)
+    assert "nikto" not in _ph9 and {"fuzz-web/vhost", "udp", "credenciales-aportadas"} <= set(_ph9), _ph9
+
+    # A5: sin footprint web no se anuncia una Fase 5e que no hará nada
+    for _extra, _want in ((["--no-footprint", "--nikto"], False), (["--nikto"], True)):
+        _phs = []
+        with tempfile.TemporaryDirectory() as _td:
+            _run_fake(_td, argv=_extra, over={"phase": lambda *a, _p=_phs, **k: _p.append(a[0]),
+                                              "footprint_web_slow": lambda *a, **k: None})
+        assert any("Fase 5e" in x for x in _phs) is _want, (_extra, _phs)
+
+    # A11: la confirmación usa los jobs EFECTIVOS (--jobs 4 con un solo objetivo sí pregunta)
+    _asked = []
+
+    def _no_answer(prompt):
+        _asked.append(prompt)
+        return "n"
+    _real_isatty11, _real_nxc11 = sys.stdin.isatty, nxc_bin
+    sys.stdin.isatty = lambda: True
+    globals()["input"], globals()["nxc_bin"] = _no_answer, lambda: None
+    try:
+        _u11 = _tmpfile("\n".join(f"u{i}" for i in range(40)))
+        with _ctxn.redirect_stdout(_ion.StringIO()):
+            for _targets11 in ([("10.0.0.1", "")], [("10.0.0.1", ""), ("10.0.0.2", "")]):
+                _a11 = _build_argparser().parse_args(["h", "-U", _u11, "-P", _u11, "--jobs", "4"])
+                confirm_creds_spray(_a11, targets=_targets11)
+        os.unlink(_u11)
+    finally:
+        sys.stdin.isatty = _real_isatty11
+        del globals()["input"]
+        globals()["nxc_bin"] = _real_nxc11
+    assert len(_asked) == 1, _asked
+
     print("selftest OK")
