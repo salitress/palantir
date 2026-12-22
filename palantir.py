@@ -22326,11 +22326,31 @@ document.execCommand('copy');document.body.removeChild(ta);done();}catch(_){}}
 document.querySelectorAll('button.copy').forEach(b=>{b.addEventListener('click',()=>{
 palCopy(b.dataset.cmd||'',()=>{const o=b.textContent;b.textContent='✓';b.classList.add('ok');
 setTimeout(()=>{b.textContent=o;b.classList.remove('ok');},1200);});});});
-// Filtro de texto: oculta secciones por protocolo que no casen.
 const q=document.getElementById('filter');
-if(q){q.addEventListener('input',()=>{const v=q.value.toLowerCase();
-document.querySelectorAll('details.proto').forEach(d=>{
-d.style.display=d.innerText.toLowerCase().includes(v)?'':'none';});});}
+const sevbar=document.getElementById('sevbar');
+const chips=sevbar?[...sevbar.querySelectorAll('.sevchip')]:[];
+const active=new Set();   // severidades marcadas (OR entre ellas)
+const side=document.getElementById('side');
+const links=side?[...side.querySelectorAll('a[href^="#"]')]:[];
+const target=a=>document.getElementById(a.getAttribute('href').slice(1));
+function openUp(el){for(let n=el;n;n=n.parentElement){if(n.tagName==='DETAILS')n.open=true;}}
+// Filtro: texto y severidad a la vez. textContent y no innerText: innerText no ve lo que está
+// dentro de un <details> cerrado, así que buscar una salida plegada no daba nada.
+function palFilter(){const v=q?q.value.trim().toLowerCase():'';const on=active.size>0;
+const has=el=>!v||el.textContent.toLowerCase().includes(v);
+chips.forEach(c=>{c.classList.toggle('off',on&&!active.has(c.dataset.sev));
+c.setAttribute('aria-pressed',active.has(c.dataset.sev));});
+document.querySelectorAll('details.proto').forEach(d=>{d.style.display=has(d)?'':'none';
+if(v&&d.classList.contains('group')&&has(d))d.open=true;});
+// tarjetas .f: por severidad en todas partes; por texto, las de arriba (fuera de un protocolo)
+document.querySelectorAll('.f[data-sev]').forEach(f=>{const card=!f.closest('details.proto');
+const show=(!on||active.has(f.dataset.sev))&&(!card||has(f));
+f.style.display=show?'':'none';
+if(show&&(on||(v&&card)))openUp(f.parentElement);});
+links.forEach(a=>{const t=target(a);a.style.display=(t&&t.style.display==='none')?'none':'';});}
+if(q)q.addEventListener('input',palFilter);
+chips.forEach(c=>c.addEventListener('click',()=>{const s=c.dataset.sev;
+if(active.has(s))active.delete(s);else active.add(s);palFilter();}));
 // «Por qué» de cada paso: oculto por defecto.
 const wb=document.getElementById('whybtn');
 function palWhy(on){document.body.classList.toggle('show-why',on);if(!wb)return;
@@ -22349,18 +22369,6 @@ document.querySelectorAll('button.copy[data-sug]').forEach(b=>{const c=(b.datase
 if(c&&!seen.has(c)){seen.add(c);cmds.push(c);}});
 palCopy(cmds.join('\\n'),()=>{const o=ca.textContent;ca.textContent='✓ '+cmds.length+' copiados';
 ca.classList.add('ok');setTimeout(()=>{ca.textContent=o;ca.classList.remove('ok');},1400);});};
-// Filtro por severidad: los chips de severidad muestran/ocultan filas .f por
-// data-sev (OR entre chips activos). Al activar un filtro se despliegan los <details> que
-// contienen filas que casan, para no esconder resultados tras secciones plegadas.
-const sevbar=document.getElementById('sevbar');
-if(sevbar){const chips=[...sevbar.querySelectorAll('.sevchip')];const active=new Set();
-function applySev(){const on=active.size>0;
-chips.forEach(c=>c.classList.toggle('off',on&&!active.has(c.dataset.sev)));
-document.querySelectorAll('.f[data-sev]').forEach(f=>{
-const show=!on||active.has(f.dataset.sev);f.style.display=show?'':'none';
-if(show&&on){let n=f.parentElement;while(n){if(n.tagName==='DETAILS')n.open=true;n=n.parentElement;}}});}
-chips.forEach(c=>c.addEventListener('click',()=>{const s=c.dataset.sev;
-if(active.has(s))active.delete(s);else active.add(s);applySev();}));}
 // Altura REAL de la cabecera (en móvil ocupa el triple) → --hh: la usan la barra, .controls y
 // el margen de scroll de las anclas.
 const hd=document.querySelector('header');
@@ -22370,12 +22378,36 @@ setHH();if(window.ResizeObserver)new ResizeObserver(setHH).observe(hd);}
 function palOpen(id){const el=document.getElementById(id);if(!el)return;
 let n=el;while(n){if(n.tagName==='DETAILS'){n.open=true;}n=n.parentElement;}
 el.scrollIntoView({behavior:'smooth',block:'start'});}
-if(location.hash.length>1){palOpen(location.hash.slice(1));}
-// Barra lateral: clic (abre la sección y cierra el cajón), sección actual marcada y filtro.
-const side=document.getElementById('side');
-if(side){const links=[...side.querySelectorAll('a[href^="#"]')];
-const target=a=>document.getElementById(a.getAttribute('href').slice(1));
-const nb=document.getElementById('navbtn');
+// Imprimir / guardar como PDF: todo desplegado, y después como estaba.
+let printed=null;
+window.addEventListener('beforeprint',()=>{if(printed)return;
+printed=[...document.querySelectorAll('details:not([open])')];printed.forEach(d=>d.open=true);});
+window.addEventListener('afterprint',()=>{(printed||[]).forEach(d=>d.open=false);printed=null;});
+// Estado entre recargas (el informe preliminar se recarga solo cada 60 s y lo perdías todo):
+// secciones abiertas o cerradas a mano, filtros, «porqués» y scroll. sessionStorage: muere con
+// la pestaña; si el navegador lo bloquea, el informe funciona igual.
+const SKEY='palantir:'+location.pathname;
+const dets=[...document.querySelectorAll('details')];
+const dkey=d=>{if(d.id)return d.id;const p=d.parentElement&&d.parentElement.closest('details[id]');
+return (p?p.id:'')+'>'+[...(p||document).querySelectorAll('details:not([id])')].indexOf(d);};
+const dflt=new Map(dets.map(d=>[d,d.open]));
+function palSave(){if(printed)return;try{const o={};
+dets.forEach(d=>{if(d.open!==dflt.get(d))o[dkey(d)]=d.open;});
+sessionStorage.setItem(SKEY,JSON.stringify({o,q:q?q.value:'',s:[...active],
+w:document.body.classList.contains('show-why'),y:window.scrollY,h:location.hash}));}catch(_){}}
+function palRestore(){let st=null;try{st=JSON.parse(sessionStorage.getItem(SKEY));}catch(_){}
+if(!st)return false;
+if(q&&typeof st.q==='string')q.value=st.q;
+(st.s||[]).forEach(s=>{if(chips.some(c=>c.dataset.sev===s))active.add(s);});
+palWhy(!!st.w);palFilter();
+dets.forEach(d=>{const k=dkey(d);if(st.o&&k in st.o)d.open=!!st.o[k];});
+if(st.h!==location.hash)return false;   // viene a otra ancla: manda el enlace, no el scroll viejo
+window.scrollTo({top:st.y||0,behavior:'instant'});return true;}
+try{history.scrollRestoration='manual';}catch(_){}
+window.addEventListener('pagehide',palSave);
+if(!palRestore()&&location.hash.length>1){palOpen(location.hash.slice(1));}
+// Barra lateral: clic (abre la sección y cierra el cajón) y sección actual marcada.
+if(side){const nb=document.getElementById('navbtn');
 const drawer=open=>{document.body.classList.toggle('nav-open',open);if(nb)nb.setAttribute('aria-expanded',open);};
 if(nb)nb.onclick=()=>drawer(!document.body.classList.contains('nav-open'));
 document.addEventListener('keydown',e=>{if(e.key==='Escape')drawer(false);});
@@ -22391,9 +22423,7 @@ links.forEach(a=>a.classList.toggle('on',!!cur&&a.getAttribute('href')==='#'+cur
 const on=side.querySelector('a.on');if(on&&side.scrollHeight>side.clientHeight){
 const r=on.getBoundingClientRect(),s=side.getBoundingClientRect();
 if(r.top<s.top+40||r.bottom>s.bottom-40)side.scrollTop+=r.top-s.top-s.height/2;}};
-window.addEventListener('scroll',()=>{if(!tick)tick=requestAnimationFrame(spy);},{passive:true});spy();
-if(q)q.addEventListener('input',()=>links.forEach(a=>{const t=target(a);
-a.style.display=(t&&t.style.display==='none')?'none':'';}));}
+window.addEventListener('scroll',()=>{if(!tick)tick=requestAnimationFrame(spy);},{passive:true});spy();}
 // Botón «subir»: aparece al bajar, vuelve arriba con scroll suave.
 const toTop=document.getElementById('toTop');
 if(toTop){const onsc=()=>toTop.classList.toggle('on',window.scrollY>400);
@@ -22494,7 +22524,11 @@ def _split_cmd(step):
 
 # El paso es MANUAL si su nota lo dice; es una PLANTILLA si aún lleva huecos que rellenar (TU_IP,
 # <pass>, users.txt…). Ninguno de los dos se puede pegar y lanzar tal cual.
-_MANUAL_STEP_RE = re.compile(r"\bMANUAL\b|\(manual\b|\bNO se lanza solo\b|\bno se ejecuta solo\b")
+# También cuenta como manual lo que la nota avisa que no se lance a ciegas: puede tumbar el equipo
+# (BSOD), bloquear cuentas, hay que editarlo antes, o no va tal cual desde aquí.
+_MANUAL_STEP_RE = re.compile(
+    r"\bMANUAL\b|\(manual\b|\bNO se lanza solo\b|\bno se ejecuta solo\b|\bBSOD\b|→ lockout\b"
+    r"|\brellena [A-Z]+_[A-Z_]+|\bhace falta Kerberos\b|\ben un host del dominio\b")
 _TEMPLATE_STEP_RE = re.compile(
     r"<[A-Za-z_áéíóúñ](?:[^<>\n]{0,60}[A-Za-z0-9_}áéíóúñ.])?>"                   # <pass>, <DC>…
     r"|…"                                                                          # 'bloodyAD … add'

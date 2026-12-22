@@ -8613,6 +8613,10 @@ def _selftest_impl():
         assert _cmd_badges(_ok, "") == [], _ok
     assert _cmd_badges("x", "confirma antes; paso MANUAL") == ["manual"]
     assert _cmd_badges("x", "validar credenciales (manual)") == ["manual"]
+    for _risky in ("PoC: 'a veces hace BSOD', nada fiable", "pre-auth fallida cuenta → lockout; --safe aborta",
+                   "rellena USER_PAYLOAD en exploit.py", "OJO: el DC no acepta NTLM, hace falta Kerberos"):
+        assert _cmd_badges("x", _risky) == ["manual"], _risky
+    assert _cmd_badges("x", "USER:PASS se rellena con la credencial válida") == []
     _bd_fp = [{"proto": "smb", "title": "SMB", "ports": [445], "steps": [], "missing": [], "findings": [],
                "next": ["nxc smb h --shares   # lista", "python3 s.py h   # paso MANUAL", "coercer -l TU_IP"]}]
     _bd_h = build_html("10.0.0.6", [], {}, _bd_fp, [], [], {}, [], None, "2026-01-01 00:00")
@@ -8659,6 +8663,12 @@ def _selftest_impl():
     _em_i = _em_h.index('id="sec-empty"')
     assert _em_h.index('id="sec-fp-ssh"') < _em_i < _em_h.index('id="sec-fp-ftp"') < _em_h.index('id="sec-fp-ntp"')
     assert '<span class="tag">FTP, NTP</span><span class="pill">2</span>' in _em_h
+
+    # JS del informe: el filtro lee textContent (innerText ignora los <details> cerrados), al imprimir
+    # se despliega todo y el estado sobrevive a la recarga (sessionStorage, siempre en try).
+    assert "innerText" not in HTML_JS.replace("textContent y no innerText: innerText", "") and "textContent" in HTML_JS
+    assert "beforeprint" in HTML_JS and "sessionStorage" in HTML_JS and "localStorage" not in HTML_JS
+    assert HTML_JS.count("const side=") == 1 and HTML_JS.count("const q=") == 1
 
     # El «por qué» va detrás de un botón y, en un paso fallido, solo como tooltip.
     _why_h = _html_steps_raw([{"cmd": "a", "ok": True, "output": "", "note": "motivo <ok>"},
