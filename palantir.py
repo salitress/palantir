@@ -17710,8 +17710,16 @@ def _try_clock_sync(res, ip):
     _step(res, " ".join(cmd), rc == 0, out,
           note="sincroniza el reloj LOCAL con el del DC (sin '-u': rompe en el ntpdate de ntpsec) — prerrequisito silencioso de todo lo Kerberos de abajo")
     if rc == 0:
+        # P3 (TEMA 3): a partir de aquí el reloj LOCAL es el del DC, no necesariamente la hora
+        # real — si el DC del lab está mal puesto (adelantado/atrasado), cualquier HTTPS real que
+        # el run siga haciendo DESPUÉS de esto (NVD con --cve es el caso conocido; también
+        # descargas puntuales fijadas por fecha) puede fallar por validez de certificado
+        # (NotBefore/NotAfter), no por la red. Aviso explícito en vez de dejarlo como un fallo de
+        # red más — _http_get ya distingue error de red (None) de HTTP real, pero no esta causa.
         res["findings"].append(("info",
-            "Reloj local sincronizado automáticamente con el DC (ntpdate) — prerrequisito de Kerberos ya cubierto"))
+            "Reloj local sincronizado automáticamente con el DC (ntpdate) — prerrequisito de Kerberos ya cubierto "
+            "(aviso: si de aquí en adelante falla una petición HTTPS real como NVD/--cve, puede ser por "
+            "validez de certificado tras este cambio de reloj, no por la red)"))
         return True
     res["next"].append(
         f"sudo ntpdate {ip}   # la sincronización automática falló (sin sudo cacheado o sin red NTP) — "

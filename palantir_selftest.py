@@ -9297,6 +9297,9 @@ def _selftest_impl():
     finally:
         globals()["have"], globals()["run_capture"], globals()["is_root"] = _real_have_kb, _real_rc_kb, _real_isroot_kb
     assert any("sincronizado automáticamente" in t for _s, t in _kb_sync_ok["findings"]), _kb_sync_ok["findings"]
+    # P3 (TEMA 3): el aviso advierte de que una HTTPS real posterior (NVD/--cve) puede fallar por
+    # validez de certificado tras este cambio de reloj — no deja la causa como un fallo de red más.
+    assert any("NVD" in t and "certificado" in t for _s, t in _kb_sync_ok["findings"]), _kb_sync_ok["findings"]
     assert not any(n.startswith("sudo ntpdate") for n in _kb_sync_ok["next"]), _kb_sync_ok["next"]
     assert any(c["cmd"] == "sudo -n ntpdate 10.0.0.1" for c in _kb_sync_ok["steps"]), _kb_sync_ok["steps"]
     # ntpdate instalado pero la sincronización falla (sin sudo cacheado/sin red NTP): se deja
