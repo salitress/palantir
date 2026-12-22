@@ -3035,6 +3035,14 @@ def _selftest_impl():
         globals()["_kerbrute_bin"], globals()["run_capture"] = _real_kbbin_s, _real_rc_s
         globals()["SPRAY_PASSWORDS"], globals()["RESUME"] = _real_spray_pw, _real_resume_s
 
+    # Login fallido con rc 0: ni datos ni paso ✓ (salida real de un DC con NTLM desactivado)
+    _nontlm = ("                    hostname=10.0.0.1, kerberos=False,                    \n"
+               "                    baseDN                                                      \n"
+               "                    None                                                        \n"
+               "SMB  10.0.0.1  445  DC  [*]  x64 (name:DC) (domain:x.htb) (signing:True) (NTLM:False)\n"
+               "SMB  10.0.0.1  445  DC  [-] x.htb\\: STATUS_NOT_SUPPORTED\n")
+    assert not _nxc_has_data(_nontlm) and not _nxc_ok(_nontlm)
+
     # _parse_nxc_signing: banner de nxc smb, formato real confirmado contra un run (ver
     # fixtures de arriba, línea con '(signing:False) (SMBv1:None)'). True/False/None.
     assert _parse_nxc_signing(

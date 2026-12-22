@@ -4568,7 +4568,7 @@ def _nxc_has_data(out):
     de la librería ('           INFO     Creating SMBv1 connection…  smb.py:555', reprs de objetos…)
     NO empiezan por '[' y contaban como datos, dejando la compuerta siempre abierta — se quitan
     antes de mirar (mismo filtro que _strip_nxc_noise)."""
-    for line in out.splitlines():
+    for line in _strip_nxc_noise("nxc", out or "").splitlines():
         if _NXC_NOISE_RE.search(line) or _NXC_OBJREPR_RE.search(line):
             continue
         s = line.strip()
@@ -6263,7 +6263,8 @@ def fp_smb(ip, ports, services, host, deep, base=None):
         smbv1 = None     # SMBv1 habilitado: mismo banner, misma lógica de "leerlo una vez".
         for user, lbl in NXC_ANON_IDS:
             rc, out = run_capture([nxc, "smb", ip, "-u", user, "-p", "", "--shares"], timeout=60)
-            _step(res, f"{nxc} smb {ip} -u '{user}' -p '' --shares", rc == 0, out,
+            # nxc termina con 0 aunque el login falle (NTLM desactivado, STATUS_NOT_SUPPORTED…).
+            _step(res, f"{nxc} smb {ip} -u '{user}' -p '' --shares", rc == 0 and _nxc_ok(out), out,
                   note=f"listar comparticiones y permisos como {lbl} (muchos SMB dejan abierta la sesión nula/invitado)")
             if rc is None or not re.search(r"\[[-+*]\]", out or ""):
                 _probe_inconclusive = True
@@ -22448,7 +22449,7 @@ def print_run_summary(ip, name, base, services, host, footprints, vulns, elapsed
     _pt = _posture_score(findings)
     _pcol = {"buena": C_GREEN, "media": C_YELLOW, "alta": C_RED,
              "critica": C_RED + C_BOLD}.get(_pt["band"], C_GREY)
-    lines.append(f"Exposición: {_pcol}{_pt['score']}/100 ({_pt['band']}){C_RESET}   "
+    lines.append(f"Exposición: {_pcol}{_expo_label(_pt['band'])} · postura {_pt['score']}/100{C_RESET}   "
                  f"{C_GREY}· heurística de triage, no compromiso confirmado{C_RESET}")
     wins = quick_wins(footprints, vulns)
     if wins:
@@ -24574,7 +24575,7 @@ def _run_diff(path_prev, path_cur):
             dcol, dtxt = C_RED, f"{delta} (más expuesto)"
         else:
             dcol, dtxt = C_GREY, "sin cambio"
-        print(f"{C_BOLD}Exposición{C_RESET}  {sp} → {sc}  {dcol}{dtxt}{C_RESET}  "
+        print(f"{C_BOLD}Postura{C_RESET}  {sp} → {sc}  {dcol}{dtxt}{C_RESET}  "
               f"{C_GREY}(100 = menos expuesto){C_RESET}")
 
     print()
