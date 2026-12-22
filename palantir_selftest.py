@@ -8660,6 +8660,16 @@ def _selftest_impl():
     assert _em_h.index('id="sec-fp-ssh"') < _em_i < _em_h.index('id="sec-fp-ftp"') < _em_h.index('id="sec-fp-ntp"')
     assert '<span class="tag">FTP, NTP</span><span class="pill">2</span>' in _em_h
 
+    # El «por qué» va detrás de un botón y, en un paso fallido, solo como tooltip.
+    _why_h = _html_steps_raw([{"cmd": "a", "ok": True, "output": "", "note": "motivo <ok>"},
+                              {"cmd": "b", "ok": False, "output": "", "note": "motivo ko"}])
+    assert '<div class="why">↳ por qué: motivo &lt;ok&gt;</div>' in _why_h and "↳ por qué: motivo ko" not in _why_h
+    assert 'title="por qué: motivo ko"' in _why_h
+    _why_fp = [{"proto": "smb", "title": "SMB", "ports": [445], "findings": [], "next": [], "missing": [],
+                "steps": [{"cmd": "a", "ok": True, "output": "", "note": "n"}]}]
+    assert 'id="whybtn"' in build_html("10.0.0.6", [], {}, _why_fp, [], [], {}, [], None, "x")
+    assert 'id="whybtn"' not in build_html("10.0.0.6", [], {}, [], [], [], {}, [], None, "x")
+
     # _html_steps: los fallidos se pliegan SIEMPRE (haya o no éxitos); los que funcionaron quedan fuera
     _st_mix = _html_steps(
         [{"cmd": "cmd-ko", "ok": False, "output": "", "note": ""}, {"cmd": "cmd-ok", "ok": True, "output": "", "note": ""}],

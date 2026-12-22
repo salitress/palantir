@@ -22260,7 +22260,8 @@ font-family:var(--mono);font-size:10px;font-weight:700;text-transform:uppercase;
 .kind-plantilla{background:var(--low-bg);color:var(--low);border:1px dashed var(--low-bd)}
 /* la nota de un comando va FUERA de la caja: texto apagado, no se copia */
 .cnote{color:var(--muted);font-size:12px;line-height:1.5;margin:4px 0 0;max-width:100ch;overflow-wrap:anywhere}
-.why{color:var(--faint);font-size:12px;margin:4px 0 0;padding-left:14px;border-left:2px solid var(--border2)}
+.why{display:none;color:var(--faint);font-size:12px;margin:4px 0 0;padding-left:14px;border-left:2px solid var(--border2)}
+.show-why .why{display:block}
 /* ---------- tables ---------- */
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{text-align:left;padding:8px 11px;border-bottom:1px solid var(--border);vertical-align:top}
@@ -22330,6 +22331,11 @@ const q=document.getElementById('filter');
 if(q){q.addEventListener('input',()=>{const v=q.value.toLowerCase();
 document.querySelectorAll('details.proto').forEach(d=>{
 d.style.display=d.innerText.toLowerCase().includes(v)?'':'none';});});}
+// «Por qué» de cada paso: oculto por defecto.
+const wb=document.getElementById('whybtn');
+function palWhy(on){document.body.classList.toggle('show-why',on);if(!wb)return;
+wb.setAttribute('aria-pressed',on);wb.textContent=on?'Ocultar porqués':'Mostrar porqués';}
+if(wb)wb.onclick=()=>palWhy(!document.body.classList.contains('show-why'));
 const be=document.getElementById('expand');
 if(be)be.onclick=()=>document.querySelectorAll('details').forEach(d=>d.open=true);
 const bc=document.getElementById('collapse');
@@ -22583,8 +22589,11 @@ def _html_steps_raw(steps):
     out = []
     for st in steps:
         mark = '<span class="ok">✓</span>' if st["ok"] else '<span class="no">·</span>'
-        out.append(f'<div class="cmd">{mark} $ {_h(st["cmd"])}{_copy_btn(st["cmd"])}</div>')
-        if st.get("note"):                            # modo educativo: el porqué de cada comando
+        # Modo educativo, el porqué de cada comando: oculto hasta pulsar «Mostrar porqués» (eran
+        # cientos de líneas) y, en un paso fallido, solo al pasar el ratón.
+        why = f' title="por qué: {_h(st["note"])}"' if st.get("note") else ""
+        out.append(f'<div class="cmd"{why}>{mark} $ {_h(st["cmd"])}{_copy_btn(st["cmd"])}</div>')
+        if st.get("note") and st["ok"]:
             out.append(f'<div class="why">↳ por qué: {_h(st["note"])}</div>')
         # También al PINTAR, no solo en _step: un --resume recarga pasos de un findings.json antiguo.
         output = _strip_nxc_noise(st["cmd"], st["output"])
@@ -23206,6 +23215,8 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     cve_html, n_c = _html_cve_block(cves)
     hostbar, title_extra, sub_domain = _html_header_meta(ip, domains, extra_domain)
     refresh_meta, prelim_banner, _prelim_txt = _html_prelim_banner(preliminary, no_fuzz)
+    why_btn = ('<button class="btn" id="whybtn" type="button" aria-pressed="false">Mostrar porqués</button>'
+               if 'class="why"' in fp_html else "")
     mitre_html, method_html, adcs_html, aclref_html = _html_appendices(all_findings)
     nav_html = _html_toc(
         n_cards, sum(1 for f in all_findings if f[0] not in ("critica", "alta")),
@@ -23244,6 +23255,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     <input id="filter" placeholder="filtrar protocolos / texto…">
     <button class="btn" id="expand">Expandir todo</button>
     <button class="btn" id="collapse">Colapsar todo</button>
+    {why_btn}
     <button class="btn" id="copyall" title="copia los comandos sugeridos ejecutables, sin repetir (ni plantillas, ni manuales, ni lo ya ejecutado)">Copiar comandos</button>
   </div></div>
   <details open id="sec-ports"><summary>Puertos y servicios <span class="pill">{len(services)}</span></summary>
