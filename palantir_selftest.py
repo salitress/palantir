@@ -3055,7 +3055,9 @@ def _selftest_impl():
         return 0, "SMB 10.0.0.1 445 DC01 [*] Windows 10 (name:DC01) (domain:X) (signing:True) (SMBv1:None)"
     globals()["nxc_bin"], globals()["run_capture"] = (lambda: "FAKE_NXC"), _fake_vuln_rc
     try:
-        _vres = fp_smb("10.0.0.1", [{"port": 445}], [{"port": 445, "name": "smb", "scripts": {}}], {}, False)
+        _vres = fp_smb("10.0.0.1", [{"port": 445}], [{"port": 445, "name": "smb", "scripts": {}}],
+                       {"smb-os-discovery": "OS: Windows 10 Pro 18362"}, False)
+        _vres_nobuild = fp_smb("10.0.0.1", [{"port": 445}], [{"port": 445, "name": "smb", "scripts": {}}], {}, False)
     finally:
         globals()["nxc_bin"], globals()["run_capture"] = _real_nxcbin_v, _real_rc_v
     assert any(s == "critica" and "EternalBlue" in t and "DoublePulsar" in t for s, t in _vres["findings"]), _vres["findings"]
@@ -3068,6 +3070,9 @@ def _selftest_impl():
     assert any("chompie1337/SMBGhost_RCE_Poc" in n and "exploit.py -ip 10.0.0.1" in n for n in _vres["next"]), _vres["next"]
     assert any("danigargu/CVE-2020-0796" in n for n in _vres["next"]), _vres["next"]
     assert not any("checker.py" in n for n in _vres["next"]), _vres["next"]   # afirmación falsa, ya quitada
+    # Sin build conocido (p.ej. NTLM desactivado): solo la precondición → nunca 'critica'.
+    assert not any(s == "critica" and "SMBGhost" in t for s, t in _vres_nobuild["findings"]), _vres_nobuild["findings"]
+    assert any(s == "media" and "no se pudo determinar el build" in t for s, t in _vres_nobuild["findings"])
     # WebClient (WebDAV) activo: ahora 'alta' (antes 'media') — abre relay HTTP→LDAPS (salta firma SMB) →
     # RBCD/Shadow Credentials, con los ntlmrelayx -t ldaps vinculados como quick-win.
     _wd_t = next((t for s, t in _vres["findings"] if s == "alta" and "WebClient" in t), None)
