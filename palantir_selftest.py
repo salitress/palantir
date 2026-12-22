@@ -8541,6 +8541,7 @@ def _selftest_impl():
     assert "Web http://:80" in _webmd and "Web http://:50000" in _webmd, _webmd   # LAS DOS, no solo el último
     _gdoc = build_html("10.0.0.5", [], {}, _grp_fprs, [], [], {}, [], None, "2026-01-01 00:00")
     assert _gdoc.count('id="sec-fp-') == 1               # un solo <details> de protocolo, no 3
+    assert 'id="sec-fp-wmi"' in _gdoc and 'href="#sec-fp-wmi"' in _gdoc   # id estable por protocolo + en la barra
     assert "MSRPC / WMI" in _gdoc
     assert 'class="subhead"' in _gdoc and "Credenciales por defecto" in _gdoc and "Credenciales aportadas" in _gdoc
     assert 'details class="attempts"' in _gdoc            # "por defecto" (solo falló) va colapsado…
@@ -8635,6 +8636,20 @@ def _selftest_impl():
     assert _rep_h.count("-u guest -p") == 0 and "-u admin -p admin" in _rep_h, _rep_h.count("guest")
     assert "1 comando ya ejecutado arriba" in _rep_h
     assert _step_key({"cmd": "a 'b c'", "ok": True}) == _step_key({"cmd": 'a "b c"', "ok": True})
+
+    # Barra lateral: ids estables por protocolo/puerto, todos los enlaces con destino, chips de
+    # severidad dentro y sin la tira de chips antigua.
+    _sb_fps = [{"proto": "web", "title": "Web <b>:80", "ports": [80], "steps": [], "next": [], "missing": [],
+                "findings": [("critica", "x")]},
+               {"proto": "whois", "title": "WHOIS", "ports": [], "steps": [], "next": [], "missing": [], "findings": []}]
+    _sb_h = build_html("10.0.0.6", [], {}, _sb_fps, [], [], {}, [], None, "2026-01-01 00:00")
+    _sb_side = _sb_h[_sb_h.index('<aside class="side"'):_sb_h.index("</aside>")]
+    assert 'id="sec-fp-web-80"' in _sb_h and 'id="sec-fp-whois"' in _sb_h and 'class="toc"' not in _sb_h
+    assert "Web &lt;b&gt;:80" in _sb_side and "<b>:80" not in _sb_side        # título escapado también aquí
+    assert '<span class="n critica">1</span>' in _sb_side and "Sin hallazgos (1)" in _sb_side
+    assert 'id="sevbar"' in _sb_side and 'id="navbtn"' in _sb_h
+    for _href in re.findall(r'href="#([^"]+)"', _sb_side):
+        assert f'id="{_href}"' in _sb_h, _href                                # ningún enlace roto
 
     # _html_steps: solo colapsa si TODOS los pasos fallaron; con al menos 1 éxito, se ve entero
     assert "attempts" not in _html_steps(

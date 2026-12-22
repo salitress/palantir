@@ -22081,7 +22081,8 @@ HTML_CSS = """
 --info:#5aa9ff;--info-bg:#0f2133;--info-bd:#1d3e5e;
 --low:#8793a1;--low-bg:#181d24;--low-bd:#2b323d;
 --red:#ff5b6b;--yel:#ecc14a;--blue:#5aa9ff;
---radius:12px;--shadow:0 1px 2px rgba(0,0,0,.4),0 6px 20px rgba(0,0,0,.22)}
+--radius:12px;--shadow:0 1px 2px rgba(0,0,0,.4),0 6px 20px rgba(0,0,0,.22);
+--hh:61px;--ch:63px;--sw:250px}
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{margin:0;background:var(--bg);color:var(--fg);
@@ -22114,6 +22115,43 @@ color:var(--muted);margin:32px 0 13px;display:flex;align-items:center;gap:9px}
 h2.sec .star{color:var(--amber);font-size:14px}
 h2.sec .ct{color:var(--faint);font-weight:600}
 h2.sec:first-of-type{margin-top:4px}
+/* ---------- barra lateral ---------- */
+.shell{display:grid;grid-template-columns:var(--sw) minmax(0,1fr);max-width:1500px;margin:0 auto}
+.shell>.wrap{margin:0;width:100%;min-width:0}
+.side{position:sticky;top:var(--hh);align-self:start;height:calc(100vh - var(--hh));overflow-y:auto;
+padding:18px 10px 28px 16px;border-right:1px solid var(--border);font-size:12.5px;scrollbar-width:thin}
+.side h5{margin:17px 8px 6px;font-size:10px;letter-spacing:.8px;text-transform:uppercase;color:var(--faint);font-weight:700}
+.side h5:first-child{margin-top:0}
+.side a{display:flex;align-items:center;gap:8px;padding:5px 8px;border-radius:7px;color:var(--muted);
+border-left:2px solid transparent;line-height:1.35}
+.side a:hover{background:var(--panel);color:var(--fg);text-decoration:none}
+.side a.on{background:var(--panel);color:var(--fg);border-left-color:var(--amber)}
+.side a .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.side a .n{font-family:var(--mono);font-size:10.5px;padding:0 7px;border-radius:999px;background:var(--panel3);color:var(--muted)}
+.side a .n.critica{background:var(--crit-bg);color:var(--crit)}.side a .n.alta{background:var(--high-bg);color:var(--high)}
+.side a .n.media{background:var(--med-bg);color:var(--med)}.side a .n.info{background:var(--info-bg);color:var(--info)}
+.side .sevbar{gap:5px;margin:0 8px 4px}
+.side .sevchip{padding:3px 9px;font-size:10.5px}
+.side details{background:none;border:none;margin:0;box-shadow:none;border-radius:0}
+.side details>summary{padding:5px 8px;font-weight:500;font-size:12px;color:var(--faint)}
+.side details>summary::before{color:var(--faint)}
+.navbtn{display:none;background:var(--panel);border:1px solid var(--border2);color:var(--amber);border-radius:8px;
+padding:4px 11px;font-size:17px;cursor:pointer;flex:none}
+details[id],h2.sec[id]{scroll-margin-top:calc(var(--hh) + var(--ch) + 8px)}
+@media(max-width:1100px){
+:root{--ch:0px}
+.shell{display:block}
+/* sin JS la barra queda como un bloque de enlaces arriba; con JS es un cajón lateral */
+.side{position:static;height:auto;max-height:45vh;border-right:none;border-bottom:1px solid var(--border)}
+.js .side{position:fixed;left:0;top:var(--hh);height:calc(100vh - var(--hh));max-height:none;z-index:35;
+width:min(86vw,300px);background:var(--bg);border-right:1px solid var(--border);border-bottom:none;
+transform:translateX(-102%);visibility:hidden;transition:transform .18s,visibility .18s;box-shadow:8px 0 30px rgba(0,0,0,.5)}
+.js body.nav-open .side{transform:none;visibility:visible}
+.js .navbtn{display:inline-flex}
+.controls{position:static}      /* en estrecho no se pegan dos barras: cabecera + cajón bastan */
+.has-side header{flex-wrap:nowrap;gap:10px}.has-side .hexpo{display:none}
+.hmeta{font-size:11.5px;min-width:0;overflow-wrap:anywhere}
+}
 /* ---------- stat cards ---------- */
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:12px;margin:0 0 22px}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
@@ -22240,8 +22278,8 @@ border:1px solid var(--high-bd);color:var(--amber2);border-radius:var(--radius);
 padding:12px 16px;margin:0 0 18px;font-size:12.5px}
 .prelim .spin{animation:pal-spin 1.2s linear infinite;display:inline-block}
 @keyframes pal-spin{to{transform:rotate(360deg)}}
-/* ---------- controls + toc ---------- */
-.controls{position:sticky;top:57px;z-index:15;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
+/* ---------- controls ---------- */
+.controls{position:sticky;top:var(--hh);z-index:15;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
 margin:0 0 16px;padding:11px 0;background:linear-gradient(180deg,var(--bg) 80%,transparent)}
 .toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;flex:1}
 .toolbar input{flex:1;min-width:190px;background:var(--panel);border:1px solid var(--border);
@@ -22250,13 +22288,6 @@ color:var(--fg);border-radius:8px;padding:9px 13px;font:inherit;font-size:13px}
 .btn{background:var(--panel2);border:1px solid var(--border2);color:var(--fg);
 border-radius:8px;padding:9px 13px;cursor:pointer;font-family:var(--sans);font-size:12.5px}
 .btn:hover{border-color:var(--amber);color:var(--amber2)}
-.toc{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:0 0 18px}
-.toc .lbl{color:var(--faint);font-size:11px;text-transform:uppercase;letter-spacing:.5px;margin-right:2px}
-.toc a{display:inline-flex;align-items:center;gap:7px;background:var(--panel);
-border:1px solid var(--border);border-radius:999px;padding:5px 12px;font-size:12px;color:var(--fg)}
-.toc a:hover{border-color:var(--amber);text-decoration:none}
-.toc a .n{font-family:var(--mono);background:var(--panel3);color:var(--muted);border-radius:999px;
-padding:0 7px;font-size:10.5px}
 .copy{margin-left:8px;padding:1px 7px;font-family:var(--mono);font-size:11px;line-height:1.7;
 color:var(--muted);background:var(--panel2);border:1px solid var(--border2);
 border-radius:6px;cursor:pointer;vertical-align:middle}
@@ -22270,13 +22301,14 @@ cursor:pointer;opacity:0;pointer-events:none;transition:opacity .2s;box-shadow:v
 #toTop.on{opacity:1;pointer-events:auto}
 #toTop:hover{border-color:var(--amber)}
 /* ---------- impresión / export a PDF ---------- */
-@media print{header,.controls{position:static;backdrop-filter:none}
+@media print{.side,.navbtn{display:none}.shell{display:block}header,.controls{position:static;backdrop-filter:none}
 #toTop,.copy,.btn,.toolbar input,.sevbar{display:none}
 .card,.f,.cmd,.tip,pre,details{break-inside:avoid}
 pre{max-height:none}a{color:inherit}}
 @media(max-width:620px){.wrap{padding:18px 15px 8px}header{padding:11px 15px}.hexpo{margin-left:0}
 .cards{grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:9px}
 .card .n{font-size:23px}
+.f{grid-template-columns:minmax(0,1fr)}   /* etiquetas encima: si no, el texto queda en media columna */
 /* tablas anchas (banners, exploits): desplazan dentro de su caja, no empujan la página */
 table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
 td.banner{max-width:240px}}
@@ -22322,14 +22354,39 @@ const show=!on||active.has(f.dataset.sev);f.style.display=show?'':'none';
 if(show&&on){let n=f.parentElement;while(n){if(n.tagName==='DETAILS')n.open=true;n=n.parentElement;}}});}
 chips.forEach(c=>c.addEventListener('click',()=>{const s=c.dataset.sev;
 if(active.has(s))active.delete(s);else active.add(s);applySev();}));}
+// Altura REAL de la cabecera (en móvil ocupa el triple) → --hh: la usan la barra, .controls y
+// el margen de scroll de las anclas.
+const hd=document.querySelector('header');
+if(hd){const setHH=()=>document.documentElement.style.setProperty('--hh',hd.getBoundingClientRect().height+'px');
+setHH();if(window.ResizeObserver)new ResizeObserver(setHH).observe(hd);}
 // Índice: abre el <details> destino (y sus ancestros) antes de hacer scroll.
 function palOpen(id){const el=document.getElementById(id);if(!el)return;
 let n=el;while(n){if(n.tagName==='DETAILS'){n.open=true;}n=n.parentElement;}
 el.scrollIntoView({behavior:'smooth',block:'start'});}
-document.querySelectorAll('nav.toc a[href^="#"]').forEach(a=>{a.addEventListener('click',e=>{
-e.preventDefault();const id=a.getAttribute('href').slice(1);palOpen(id);
-try{history.replaceState(null,'','#'+id);}catch(_){}});});
 if(location.hash.length>1){palOpen(location.hash.slice(1));}
+// Barra lateral: clic (abre la sección y cierra el cajón), sección actual marcada y filtro.
+const side=document.getElementById('side');
+if(side){const links=[...side.querySelectorAll('a[href^="#"]')];
+const target=a=>document.getElementById(a.getAttribute('href').slice(1));
+const nb=document.getElementById('navbtn');
+const drawer=open=>{document.body.classList.toggle('nav-open',open);if(nb)nb.setAttribute('aria-expanded',open);};
+if(nb)nb.onclick=()=>drawer(!document.body.classList.contains('nav-open'));
+document.addEventListener('keydown',e=>{if(e.key==='Escape')drawer(false);});
+document.addEventListener('click',e=>{if(!side.contains(e.target)&&e.target!==nb)drawer(false);});
+links.forEach(a=>a.addEventListener('click',e=>{e.preventDefault();const id=a.getAttribute('href').slice(1);
+drawer(false);palOpen(id);try{history.replaceState(null,'','#'+id);}catch(_){}}));
+// scroll-spy: la última sección visible cuyo borde superior ya pasó bajo la cabecera (+ filtro)
+const byPos=links.map(target).filter(Boolean).sort((a,b)=>a.compareDocumentPosition(b)&4?-1:1);
+let tick=0;const spy=()=>{tick=0;const ch=parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ch'))||0;
+const y=hd.getBoundingClientRect().height+ch+24;let cur=null;
+for(const t of byPos){const r=t.getClientRects();if(!r.length||!r[0].height)continue;if(r[0].top<=y)cur=t;else break;}
+links.forEach(a=>a.classList.toggle('on',!!cur&&a.getAttribute('href')==='#'+cur.id));
+const on=side.querySelector('a.on');if(on&&side.scrollHeight>side.clientHeight){
+const r=on.getBoundingClientRect(),s=side.getBoundingClientRect();
+if(r.top<s.top+40||r.bottom>s.bottom-40)side.scrollTop+=r.top-s.top-s.height/2;}};
+window.addEventListener('scroll',()=>{if(!tick)tick=requestAnimationFrame(spy);},{passive:true});spy();
+if(q)q.addEventListener('input',()=>links.forEach(a=>{const t=target(a);
+a.style.display=(t&&t.style.display==='none')?'none':'';}));}
 // Botón «subir»: aparece al bajar, vuelve arriba con scroll suave.
 const toTop=document.getElementById('toTop');
 if(toTop){const onsc=()=>toTop.classList.toggle('on',window.scrollY>400);
@@ -22615,7 +22672,7 @@ def _group_footprints_by_protocol(footprints):
                     title = m.group(1) if m else g[kind]["title"]
                     break
         ports = sorted({p for kind in ("anon", "default", "provided") if g[kind] for p in g[kind]["ports"]})
-        out.append({"title": title or base.upper(), "ports": ports, **g})
+        out.append({"key": base, "title": title or base.upper(), "ports": ports, **g})
     return out
 
 
@@ -22798,17 +22855,18 @@ def _step_key(st):
 
 
 def _html_footprint_sections(footprints):
-    fp_html, fp_toc = [], []
+    fp_html, fp_toc, used_ids = [], [], set()
     _seen_next = set()   # #37: colapsa next-steps casi-duplicados en TODO el cuerpo (1ª aparición gana)
-    for i, g in enumerate(_group_footprints_by_protocol(footprints)):
+    for g in _group_footprints_by_protocol(footprints):
         pstr = ",".join(map(str, g["ports"]))
-        sub_blocks, nf = [], 0
+        sub_blocks, nf, sevs = [], 0, []
         for kind, label in (("anon", None), ("default", "Credenciales por defecto"),
                             ("provided", "Credenciales aportadas")):
             fpr = g[kind]
             if not fpr:
                 continue
             nf += len(fpr["findings"])
+            sevs += [f[0] for f in fpr["findings"]]
             steps, repeated = fpr["steps"], 0
             if kind == "default" and g["anon"]:
                 # La sesión nula/invitado de «credenciales por defecto» repite comandos que el
@@ -22843,8 +22901,13 @@ def _html_footprint_sections(footprints):
             heading = f'<h4 class="subhead">{_h(label)}</h4>' if label else ""
             sub_blocks.append(heading + inner)
         pill = f'{nf} hallazgo{"s" if nf != 1 else ""}' if nf else "sin hallazgos"
-        sec_id = f"sec-fp-{i}"
-        fp_toc.append((sec_id, g["title"], nf))
+        # id por protocolo (y puerto en web), NO por posición: en modo preliminar el informe se
+        # recarga solo y aparecen protocolos nuevos; el estado guardado debe seguir apuntando igual.
+        sec_id = "sec-fp-" + (re.sub(r"[^a-z0-9]+", "-", g["key"].lower()).strip("-") or "x")
+        while sec_id in used_ids:
+            sec_id += "-bis"
+        used_ids.add(sec_id)
+        fp_toc.append((sec_id, g["title"], nf, min(sevs, key=lambda v: SEV_ORDER.get(v, 9)) if sevs else ""))
         fp_html.append(
             f'<details class="proto" id="{sec_id}"{" open" if nf else ""}>'
             f'<summary>{_h(g["title"])} <span class="tag">{pstr}</span>'
@@ -23028,25 +23091,32 @@ def _html_prelim_banner(preliminary, no_fuzz):
     return refresh_meta, prelim_banner, _prelim_txt
 
 
-def _html_toc(n_ports, fp_toc, vuln_html, n_edb, cve_html, n_c, web_html, host_html, n_host):
-    # Índice (#9): enlaces de salto a cada sección. Orden visual: puertos → protocolos
-    # footprinted → exploits → fuzzing → scripts de host. El JS abre el <details> destino
-    # (esté colapsado o no) y hace scroll suave hasta él.
-    toc = [("sec-ports", "Puertos", n_ports)] + fp_toc
-    if vuln_html:
-        toc.append(("sec-vulns", "Exploits (EDB)", n_edb))
-    if cve_html:
-        toc.append(("sec-cves", "CVEs (NVD)", n_c))
-    if web_html:
-        toc.append(("sec-web", "Fuzzing web/vhosts", None))
-    if host_html:
-        toc.append(("sec-host", "Scripts NSE host", n_host))
-    toc_links = "".join(
-        f'<a href="#{sid}">{_h(label)}'
-        + (f'<span class="n">{cnt}</span>' if cnt else "")
-        + "</a>"
-        for sid, label, cnt in toc)
-    return f'<nav class="toc"><span class="lbl">Ir a:</span>{toc_links}</nav>' if len(toc) > 1 else ""
+def _html_toc(n_cards, n_ctx, worst, sev_bar_html, n_ports, fp_toc, extras, appendices):
+    """Barra lateral con el índice de TODO el informe (antes era una tira de chips a ~3.600 px, que
+    no seguía el scroll). Son enlaces #ancla normales: sin JS siguen funcionando. `extras` y
+    `appendices` = [(id, etiqueta, contador)] de las secciones que de verdad se han pintado."""
+    def link(sid, label, count=None, sev=""):
+        num = f'<span class="n {_h(sev)}">{count}</span>' if count else ""
+        return f'<a href="#{sid}" title="{_h(label)}"><span class="t">{_h(label)}</span>{num}</a>'
+
+    out = ["<h5>Resumen</h5>",
+           link("sec-qw", "★ Quick wins" if n_cards else "Hallazgos accionables", n_cards, worst)]
+    if n_ctx:
+        out.append(link("sec-context", "Contexto e informativo", n_ctx))
+    if sev_bar_html:
+        out += ["<h5>Severidad</h5>", sev_bar_html]
+    out += ["<h5>Servicios</h5>", link("sec-ports", "Puertos y servicios", n_ports)]
+    if fp_toc:
+        out.append("<h5>Protocolos</h5>")
+        out += [link(sid, title, nf, sev) for sid, title, nf, sev in fp_toc if nf]
+        empty = [link(sid, title) for sid, title, nf, _sev in fp_toc if not nf]
+        if empty:
+            out.append(f'<details><summary>Sin hallazgos ({len(empty)})</summary>{"".join(empty)}</details>')
+    for heading, entries in (("Exploits y extra", extras), ("Apéndices", appendices)):
+        if entries:
+            out.append(f"<h5>{heading}</h5>")
+            out += [link(*e) for e in entries]
+    return f'<aside class="side" id="side"><nav aria-label="Índice">{"".join(out)}</nav></aside>'
 
 
 def _html_appendices(all_findings):
@@ -23103,7 +23173,7 @@ def _html_appendices(all_findings):
 def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts, extra_domain, when,
                preliminary=False, no_fuzz=False, cves=None):
     all_findings = _all_findings(services, host, footprints, vulns)
-    sev_bar_html, _n_cards, actionable_html, context_html = _html_actionable_block(
+    sev_bar_html, n_cards, actionable_html, context_html = _html_actionable_block(
         all_findings, quick_wins(footprints, vulns))
     cards_html, _bandcol, _pt = _html_cards(services, footprints, all_findings)
     ports_tbl = _html_ports_table(services)
@@ -23114,27 +23184,40 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     cve_html, n_c = _html_cve_block(cves)
     hostbar, title_extra, sub_domain = _html_header_meta(ip, domains, extra_domain)
     refresh_meta, prelim_banner, _prelim_txt = _html_prelim_banner(preliminary, no_fuzz)
-    nav_html = _html_toc(len(services), fp_toc, vuln_html, n_edb, cve_html, n_c, web_html, host_html, len(host))
     mitre_html, method_html, adcs_html, aclref_html = _html_appendices(all_findings)
+    nav_html = _html_toc(
+        n_cards, sum(1 for f in all_findings if f[0] not in ("critica", "alta")),
+        min((f[0] for f in all_findings), key=lambda v: SEV_ORDER.get(v, 9), default=""), sev_bar_html,
+        len(services), fp_toc,
+        [e for e, present in ((("sec-vulns", "Exploits (EDB)", n_edb), vuln_html),
+                              (("sec-cves", "CVEs (NVD)", n_c), cve_html),
+                              (("sec-web", "Fuzzing web/vhosts", None), web_html),
+                              (("sec-host", "Scripts NSE de host", len(host)), host_html)) if present],
+        [e for e, present in ((("sec-mitre", "MITRE ATT&CK", None), mitre_html),
+                              (("sec-adcs", "AD CS · ESC1-16", None), adcs_html),
+                              (("sec-aclref", "Abuso de ACL/DACL", None), aclref_html),
+                              (("sec-method", "Metodología", None), method_html)) if present])
     return f"""<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{refresh_meta}
-<title>palantir · {_h(ip)}{" · preliminar" if preliminary else ""}</title><style>{HTML_CSS}</style></head>
-<body>
+<title>palantir · {_h(ip)}{" · preliminar" if preliminary else ""}</title><style>{HTML_CSS}</style>
+<script>document.documentElement.classList.add('js')</script></head>
+<body class="has-side">
 <header>
+  <button class="navbtn" id="navbtn" type="button" aria-label="Abrir índice" aria-expanded="false">☰</button>
   <div class="brand"><span class="dot"></span>palantir</div>
   <div class="hmeta">recon de <b>{_h(ip)}{title_extra}</b>{sub_domain}<br>generado {_h(when)}{_prelim_txt}</div>
   <div class="hexpo"><span class="expo-chip"{f' title="{_h(_posture_breakdown(_pt))}"' if _posture_breakdown(_pt) else ''}><span class="dotc" style="background:{_bandcol}"></span>Exposición {_pt['score']}/100 · {_h(_pt['band'])}</span></div>
 </header>
+<div class="shell">
+{nav_html}
 <div class="wrap">
   <div class="cards">{cards_html}</div>
   {hostbar}
   {HTML_LEGEND}
   {prelim_banner}
-  {sev_bar_html}
   {actionable_html}
   {context_html}
-  {nav_html}
   <div class="controls"><div class="toolbar">
     <input id="filter" placeholder="filtrar protocolos / texto…">
     <button class="btn" id="expand">Expandir todo</button>
@@ -23153,6 +23236,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
   {aclref_html}
   {method_html}
   <footer>palantir.py v{__version__} · recon guiado por Nmap · uso solo en objetivos autorizados (labs HTB/CPTS)</footer>
+</div>
 </div>
 <button id="toTop" title="Subir" aria-label="Subir">↑</button>
 <script>{HTML_JS}</script>
