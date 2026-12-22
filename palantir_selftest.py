@@ -4559,6 +4559,29 @@ def _selftest_impl():
     # sin '[OPSEC]' en este fixture → sin el hallazgo de artefacto dejado atrás
     assert not any(s == "media" and "artefacto" in t for s, t in _dres_real["findings"])
 
+    # PrintNightmare (TEMA 7): con esta credencial YA Pwn3d! (admin), el módulo SIEMPRE dice
+    # 'Vulnerable' (RPC_E_ACCESS_DENIED → 'Not vulnerable' solo lo da un usuario SIN privilegios,
+    # confirmado en el código fuente real de nxc/modules/printnightmare.py) — NO debe marcarse
+    # 'critica' ni sugerir el exploit automáticamente (falso positivo sistemático con cualquier
+    # admin), sino 'info' + next-step para repetir SIN privilegios.
+    _real_nxcbin_pn, _real_rc_pn = nxc_bin, run_capture
+
+    def _fake_pn(cmd, timeout=None, quiet=False, **kw):
+        if "printnightmare" in cmd:
+            return 0, _nxl("printnightmare", "Vulnerable, next step https://github.com/ly4k/PrintNightmare")
+        return 0, ""   # --sam/--lsa/lsassy/iis/lote 1: vacío, sin hallazgos de por medio
+    globals()["nxc_bin"], globals()["run_capture"] = (lambda: "FAKE_NXC"), _fake_pn
+    _pn_res = _fp("reuse", "t", [445])
+    try:
+        _dump_sam_lsa(_pn_res, "FAKE_NXC", "10.0.0.9", "jdoe", "Adm1nPass!")
+    finally:
+        globals()["nxc_bin"], globals()["run_capture"] = _real_nxcbin_pn, _real_rc_pn
+    assert not any(s == "critica" and "PrintNightmare" in t for s, t in _pn_res["findings"]), _pn_res["findings"]
+    assert any(s == "info" and "PrintNightmare" in t and "NO CONCLUYENTE" in t and "jdoe" in t
+               for s, t in _pn_res["findings"]), _pn_res["findings"]
+    assert any("SIN_privilegios" in n and "-M printnightmare" in n for n in _pn_res["next"]), _pn_res["next"]
+    assert not any("ly4k/PrintNightmare" in n for n in _pn_res["next"]), _pn_res["next"]   # sin sugerir el exploit automático
+
     # _pool_add deduplica
     _pp = []
     _pool_add(_pp, "a", "b", False); _pool_add(_pp, "a", "b", False); _pool_add(_pp, "a", "b", True)
