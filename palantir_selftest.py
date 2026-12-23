@@ -196,6 +196,39 @@ def _selftest_nucleo():
         d, _out = _run(td / "udp", have=lambda n: False, is_root=lambda: True, udp_scan=_udp_cut)
         assert any("UDP" in x for x in d.get("incomplete", [])), d.get("incomplete")
 
+        # un NVD que rechaza la consulta no deja la fase por hecha ni callada; --resume la repite
+        real_args = _build_argparser
+        def _cve_args():
+            ap = real_args()
+            ap.set_defaults(cve=True)
+            return ap
+        with _patched(_build_argparser=_cve_args):
+            d, out = _run(td / "nvd", have=lambda n: False, _http_get=lambda *a, **k: (403, {}, ""))
+            assert "cve" not in d["phases_done"] and "NVD NO contestó" in out, (d["phases_done"], out)
+            assert any("NVD" in x and "HTTP 403" in x for x in _incomplete_reasons(d)), _incomplete_reasons(d)
+            d, _out = _run(td / "nvd", have=lambda n: False, _http_get=lambda *a, **k: (200, {}, '{"vulnerabilities": []}'))
+            assert "cve" in d["phases_done"] and not any("NVD" in x for x in _incomplete_reasons(d)), d
+        # el JSON de NVD pasa de los 64 KiB por defecto; cortado no es «sin CVEs»
+        caps = []
+        with _patched(_http_get=lambda *a, **k: caps.append(k.get("max_bytes", 0)) or (200, {}, '{"vulnerabilities": [')):
+            assert _nvd_query_one("x", "1", _NvdThrottle()) == (None, []) and caps[0] > 10 ** 6, caps
+
+        # una web muda o que redirige fuera queda en el ledger, y --diff no da por resuelto lo de antes
+        dead = dict(_fp("web", "Web", [80]), failed=True)
+        away = _fp("web", "Web", [81])
+        _add_gap(away, "Web 81: ese sitio NO está comprobado.")
+        d, _out = _run(td / "web", have=lambda n: False, footprint_services=lambda *a, **k: ([dead, away], {}))
+        assert "footprint" not in d["phases_done"] and "footprint:parcial" in d["phases_done"], d["phases_done"]
+        why = _incomplete_reasons(d)
+        assert any("Web 81" in x for x in why) and any("NO se comprobó" in x for x in why), why
+        assert any(f.get("gaps") for f in d["footprints"]), "--resume perdería el hueco"
+
+        # los ★ de NSE no llevan bytes de control del objetivo a la terminal
+        nse = [dict(svc, port=21, name="ftp", extrainfo="", banner="", tunnel="", state="open",
+                    scripts={"ftp-anon": "Anonymous FTP login allowed a\x9b2Jb\u202e.txt"})]
+        _d, out = _run(td / "nse", have=lambda n: False, deep_scan=lambda *a, **k: {"ports": nse, "host": {}})
+        assert "★" in out and "\x9b" not in out and "\u202e" not in out, out
+
         # nucleo-3 / informe-2: un run incompleto no «resuelve» nada
         full = {"target": "10.0.0.1", "phases_done": ["footprint", "searchsploit"], "posture": {"score": 59},
                 "ports": [{"port": 22, "proto": "tcp", "name": "ssh"}, {"port": 80, "proto": "tcp", "name": "http"}],
@@ -245,6 +278,18 @@ def _selftest_nucleo():
         _TLS.on_interrupt = None
         _rc, out = _quiet(_save_partial, base, None, "interrumpido con Ctrl-C")
         assert "--resume" in out, out
+
+    # --cve con dos versiones del mismo producto: cada una con SU rango, no el de la primera consultada
+    _q_real = globals()["_nvd_query_one"]
+    globals()["_nvd_query_one"] = lambda term, ver, thr, api_key=None: (200, [{"id": "CVE-1", "sev": "alta", "desc": "",
+                                                                             "status": f"para {ver}"}])
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            _cv = nvd_cve_search([{"port": n, "name": "http", "product": "Apache httpd", "version": v}
+                                  for n, v in ((80, "2.4.49"), (8080, "2.4.62"))], throttle=object())
+    finally:
+        globals()["_nvd_query_one"] = _q_real
+    assert [c["cves"][0]["status"] for c in _cv] == ["para 2.4.49", "para 2.4.62"], _cv
 
 
 def _selftest_web():
@@ -342,7 +387,7 @@ def _selftest_web():
     _names = ("_http_get", "have", "run_capture", "_nse_for", "_host_ips", "run_ffuf", "_vhost_sig")
     _saved = {n: globals()[n] for n in _names}
     _web = {"port": 80, "name": "http", "tunnel": "", "product": "", "version": "", "extrainfo": "", "scripts": {}}
-    _calls = []
+    _calls, _last_fp, _tcp0 = [], [], socket.create_connection
 
     def _fake_web(root, other=(404, {}, "")):
         def _f(url, *a, **k):
@@ -358,11 +403,14 @@ def _selftest_web():
         def _findings(fake):
             globals()["_http_get"] = fake
             _calls.clear()
-            return fp_web_fast("10.0.0.1", _web, [], {}, False)[0]["findings"]
+            _last_fp[:] = [fp_web_fast("10.0.0.1", _web, [], {}, False)[0]]
+            return _last_fp[0]["findings"]
         _fd = _findings(_fake_web((None, {}, ""), (None, {}, "")))
         assert [s for s, t in _fd if "NO comprobados" in t] == ["media"] and len(_calls) == 2, (_fd, _calls)
+        assert _last_fp[0].get("failed"), "un puerto web mudo debe repetirse con --resume"
         _fd = _findings(_fake_web((302, {"location": "http://caja.invalid/"}, "")))
         assert any("caja.invalid" in t and "/etc/hosts" in t for _s, t in _fd), _fd
+        assert any("caja.invalid" in g for g in _last_fp[0].get("gaps", [])) and not _last_fp[0].get("failed")
         assert not any("falta la cabecera" in t or "no respondió" in t for _s, t in _fd), _fd
         # soft-404 / SPA: HTML servido como favicon.ico no da hash
         _fd = _findings(_fake_web((200, {}, ""), (200, {}, "<!DOCTYPE html><p>Page not found")))
@@ -386,6 +434,13 @@ def _selftest_web():
             kw["info"].update(rc=0, elapsed=1.0, maxtime=600)
             return []
         globals()["run_ffuf"] = _ffuf_ok
+        _tcp_up = [False]
+
+        def _fake_tcp(addr, timeout=None):
+            if not _tcp_up[0]:
+                raise ConnectionRefusedError
+            return io.BytesIO()                      # solo se usa su close()
+        socket.create_connection = _fake_tcp
         with tempfile.TemporaryDirectory() as _td, contextlib.redirect_stdout(io.StringIO()):
             _out = Path(_td) / "ffuf_80_root_a.json"
             for _code, _needle, _runs in ((200, "", 2), (429, "429", 2), (None, "dejó de responder", 1)):
@@ -396,6 +451,21 @@ def _selftest_web():
                 assert len(_calls) == _runs and _ffuf_done_path(_out).exists() == (_code == 200), (_code, _calls)
                 assert (len(_pl) == 2 and _needle in _pl[0]) if _needle else not _pl, (_code, _pl)
                 assert not any("cortada" in x or "presupuesto" in x for x in _pl)
+            # raíz lenta o en 503 en un sitio sano: el control no la mira y no se pierde ninguna lista
+            for _root in (None, 503):
+                globals()["_http_get"] = lambda url, *a, _r=_root, **k: (_r if url.endswith("/") else 404, {}, "")
+                _calls.clear()
+                _pl = []
+                fuzz_dirs("10.0.0.1", _web, ["/x/a.txt", "/x/b.txt"], None, Path(_td), partial=_pl)
+                assert len(_calls) == 2 and not _pl and _ffuf_done_path(_out).exists(), (_root, _calls, _pl)
+            # sin respuesta HTTP pero con el puerto abierto: se avisa, y las demás listas SÍ se lanzan
+            globals()["_http_get"] = lambda *a, **k: (None, {}, "")
+            _tcp_up[0] = True
+            _calls.clear()
+            _pl = []
+            fuzz_dirs("10.0.0.1", _web, ["/x/a.txt", "/x/b.txt"], None, Path(_td), partial=_pl)
+            assert len(_calls) == 2 and len(_pl) == 2 and "no contesta" in _pl[0], (_calls, _pl)
+            _tcp_up[0] = False
             _vp = []
             assert fuzz_vhost("10.0.0.1", _web, "x.htb", "/x/a.txt", Path(_td), problems=_vp) == []
             assert _vp and "dejó de responder" in _vp[0], _vp
@@ -407,8 +477,56 @@ def _selftest_web():
             _vp = []
             assert fuzz_vhost("10.0.0.1", _web, "x.htb", str(_wl), Path(_td), problems=_vp) == []
             assert _vp and "comodín" in _vp[0], _vp
+
+        # robots.txt de un vhost: rutas y Sitemap son del objetivo, un solo argumento cada uno
+        globals()["have"] = lambda t: True
+        globals()["run_capture"] = lambda *a, **k: (0, "")
+        globals()["_http_get"] = lambda url, **k: (
+            (200, {}, "Disallow: /x;id\nDisallow: /$(id)\nSitemap: http://v.htb/s.xml;id\n")
+            if url.endswith("robots.txt") else (403, {}, ""))
+        _next = fp_vhost_web("10.0.0.1", [_web], [("x", [{"host": "v.htb"}])])["next"]
+        for _c, _u in zip(_next, ("http://10.0.0.1:80/x;id", "http://10.0.0.1:80/$(id)", "http://v.htb/s.xml;id"), strict=True):
+            assert shlex.split(_c, comments=True) == ["curl", "-s", "-H", "Host: v.htb", _u] and shlex.quote(_u) in _c, _c
     finally:
         globals().update(_saved)
+        socket.create_connection = _tcp0
+
+    # 64 KiB de líneas en blanco o un Location enorme: antes, decenas de segundos cada uno
+    _t0 = time.monotonic()
+    assert _robots_paths("\n" * 65536) == [] and _robots_sitemaps("\n" * 65536) == []
+    assert _parse_snmp_loot("\n" * 65536) is not None
+    _redirect_hostnames([{"port": 80, "name": "http", "tunnel": ""}], lambda p: "http://" + "a." * 32000 + "zz/", [])
+    assert time.monotonic() - _t0 < 1.5
+    assert _robots_paths(" Disallow : /a\r\n\nallow:/b") == ["/a", "/b"]
+
+    # Basic auth: no se sigue el redirect, así que ni la credencial ni la página cambian de host
+    _seen = []
+
+    class _Redir(socketserver.StreamRequestHandler):
+        def handle(self):
+            _seen.append(self.rfile.readline())
+            while self.rfile.readline().strip():
+                pass
+            self.wfile.write(b"HTTP/1.1 302 Found\r\nLocation: http://localhost:%d/x\r\nContent-Length: 0\r\n"
+                             b"Connection: close\r\n\r\n" % self.server.server_address[1])
+    with socketserver.TCPServer(("127.0.0.1", 0), _Redir) as _srv:
+        threading.Thread(target=_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        try:
+            _st, _body = _http_get_auth(f"http://127.0.0.1:{_srv.server_address[1]}/manager/html", "tomcat", "s3cret")
+        finally:
+            _srv.shutdown()
+    assert (_st, _body, len(_seen)) == (302, "", 1), (_st, _body, _seen)
+
+    # cewl/hydra/verbos: ni la URL ni los campos crawleados se evalúan al pegar el comando
+    _evil = "http://10.0.0.1/a';id;'$(id)`id`\"/"
+    _form = {"method": "POST", "action": _evil, "parameters": ["username", "password", "x\"$(id)\n"]}
+    _cmds = [c for fd in ([_form], []) for c in _wordlist_recos(_evil, [_evil], form_details=fd) if c.startswith(("cewl", "hydra"))]
+    assert sum(c.startswith("hydra") for c in _cmds) == 2, _cmds
+    for _c in _cmds:
+        assert "\n" not in _c and any(a == _evil or "/a';id;'$(id)`id`\"/:" in a for a in shlex.split(_c, comments=True)), _c
+    for _c in _verb_tamper_tips(_evil, 403, "PUT,TRACE,PROPFIND"):
+        if _evil[:20] in _c and not _c.lstrip().startswith("#"):
+            assert any(a.startswith(_evil) for a in shlex.split(_c, comments=True)), _c
 
     # sqlmap/dalfox: URLs y nombres de campo del objetivo nunca se evalúan al pegar el comando
     _u1 = "http://10.0.0.1/s?q=$(touch${IFS}PWNED)"
@@ -502,6 +620,21 @@ def _selftest_servicios():
         assert shlex.split(cmds[1], comments=True) == ["wget", "-r", url + "backup/"], cmds[1]
         assert shlex.split(cmds[2], comments=True)[-1] == "./-secret", cmds[2]
 
+        # FTP: un listado o un saludo en latin-1 no tumba el footprint, y la URL lleva los bytes del servidor
+        ftplib.FTP = _Ftp
+        for enc, quoted in (("latin-1", "contrase%F1a-backup.txt"), ("utf-8", "contrase%C3%B1a-backup.txt")):
+            listing[:] = ["-rw-r--r-- 1 f f 5 Jan 1 10:00 contraseña-backup.txt".encode(enc).decode("latin-1")]
+            res = fp_ftp("10.0.0.1", [{"port": 21}], [], {}, False)
+            assert any("contraseña-backup.txt" in t for _s, t in res["findings"]), res["findings"]
+            assert any(quoted in c for cs in res["_cmd_for"].values() for c in cs), res["_cmd_for"]
+        assert _ftp_text("a\u20ac") == ("a\u20ac", "utf-8")
+
+        # finger: una fila con tty/hora es un usuario aunque acabe en punto; una frase no
+        assert _parse_finger_users(
+            "Login Name TTY Idle When Where\nbob Bob B pts/0 Jan 1 10:00 (10.0.0.2)\n"
+            "alice Alice A pts/1 Jan 1 10:00 Room 4.\nroot Super-User pts/1 1 Mon 10:00 host.corp.\n"
+            "Access is denied.\n") == ["bob", "alice", "root"]
+
         # SMTP: AUTH sin STARTTLS (quit() vacía las features), VRFY 550 y saludo que no es 220
         smtplib.SMTP = _Smtp
 
@@ -524,9 +657,11 @@ def _selftest_servicios():
             r = _fp("snmp", "SNMP", [161])
             _snmp_walk_juicy(r, "10.0.0.1", "public")
             return bool(r["findings"])
-        for benign in ("-LOw -u Debian-snmp -f -p /run/snmpd.pid", "-k netsvcs -p -s Schedule", "-p 8080"):
+        for benign in ("-LOw -u Debian-snmp -f -p /run/snmpd.pid", "-k netsvcs -p -s Schedule", "-p 8080",
+                       "-u memcache -p 11211"):
             assert not _creds(benign), benign
-        for leak in ("-u daniel -p HotelBabylon23", "-u svc -p S3cr3t", "--password=x", "-u a -p 1qaz"):
+        for leak in ("-u daniel -p HotelBabylon23", "-u svc -p S3cr3t", "--password=x", "-u a -p 1qaz",
+                     "-u admin -p 123456 -h 10.0.0.5", "-x -p 0123"):
             assert _creds(leak), leak
 
         # Cobertura: herramienta ausente ≠ limpio (ledger y HTML)
@@ -784,6 +919,15 @@ def _selftest_parsers():
         assert any("binario" in t and "find" in t for _, t in _sr["findings"]) is _bin, _sr["findings"]
         assert any("TODOS" in t for _, t in _sr["findings"])
 
+    # sudo/polkit: un searchsploit que falla no es «sin exploits»; uno que contesta vacío, sí
+    for _hits, _said in ((None, True), ([], False)):
+        _sr = _fp("ssh", "x", [22])
+        with _patched(_sshpass_bin=lambda: "sshpass", have=lambda n: True, searchsploit_one=lambda t, _h=_hits: _h,
+                      run_capture=lambda cmd, **kw: (0, "__PALANTIR_OS__\nSudo version 1.8.31\n")):
+            _ssh_post_enum(_sr, "10.0.0.1", 22, "bob", "pw")
+        assert any("searchsploit FALLÓ" in t and "Sudo 1.8.31" in t for _, t in _sr["findings"]) is _said, _sr["findings"]
+        assert any(n.startswith("searchsploit ") for n in _sr["next"]) is _said, _sr["next"]
+
     # parsers-2: la etiqueta NOPASSWD:/PASSWD: de sudoers no es un secreto ni agota el cupo.
     assert _loot_grep("    (root) NOPASSWD: /usr/bin/find\n    (ALL) NOPASSWD: ALL\n"
                       "    (root) NOPASSWD: SETENV: /usr/bin/env\n    (ALL) PASSWD: ALL\n") == []
@@ -927,6 +1071,50 @@ def _selftest_parsers():
         + _sh + f"{'Archive':<15} {'':<22} READ ONLY docs\n"
         + _sh + f"{'Department Shares':<15} {'READ':<22} x\n"
         + _sh + f"{'Public':<15} {'READ,WRITE':<22}\n") == ["Department Shares", "Public"]
+    # …ni 'WRITE' en el comentario lo marca escribible
+    assert _smb_writable_shares(
+        _sh + f"{'Docs':<15} {'READ':<22} NO WRITE aqui\n" + _sh + f"{'C$':<15} {'READ,WRITE':<22}\n"
+        + _sh + f"{'Drop Box':<15} {'WRITE':<22}\n") == ["Drop Box", "C$"]
+
+    # Nombres con espacios en PASSWD_NOTREQD, LAPS y sesiones; y entrecomillados en el comando
+    assert _parse_pwd_not_required("LDAP User: John Smith Status: enabled\nLDAP User: José García   Status: disabled\n"
+                                   "User: svc Status: enabled") == [
+        ("John Smith", "enabled"), ("José García", "disabled"), ("svc", "enabled")]
+    assert _parse_laps_hits("LDAP Computer:WS01$ User: Local Admin     Password:abc def\r\n"
+                            "LDAP Computer:WS02$ User:                Password:x") == [
+        ("WS01$", "Local Admin", "abc def"), ("WS02$", "Administrator", "x")]
+    assert _parse_loggedon_users("SMB x 445 H CORP\\John Smith             logon_server: DC01\n"
+                                 "SMB x 445 H CORP\\bob logon_server: DC01") == ["CORP\\John Smith", "CORP\\bob"]
+    _res = _fp("ldap", "LDAP", [389])
+    _surface_ad_enum(_res, "u", "--password-not-required", "LDAP x 389 DC User: a';id;' Status: enabled", seen=set(), ip="10.0.0.1")
+    assert shlex.split(_res["next"][0], comments=True) == ["nxc", "smb", "10.0.0.1", "-u", "a';id;'", "-p", ""], _res["next"]
+    _b64 = base64.b64encode("PEÑA01$".encode()).decode()
+    assert [n for n, _d in _parse_stale_computers(
+        f"dn: CN=x\nsAMAccountName:: {_b64}\npwdLastSet: 131000000000000000\n", time.time())] == ["PEÑA01$"]
+
+    # Lista de usuarios cortada: hueco de cobertura, --diff avisa, y la completa lo retira
+    def _enum(names, rc):
+        r = _fp("reuse-ldap", "LDAP", [389])
+        out = "SMB 10.0.0.1 445 DC -Username- -Last PW Set- -BadPW- -Description-\n" + "".join(
+            f"SMB 10.0.0.1 445 DC {n} 2024-01-01 10:00:00 0 x\n" for n in names)
+        with _patched():
+            _surface_ad_enum(r, "bob", "--users", out, seen=set(), rc=rc)
+        return r
+    _cut, _full = _enum(["ana", "leo"], None), _enum(["ana", "leo", "eva"], 0)
+    assert any("lista PARCIAL" in g for g in _cut["gaps"]) and not _full.get("gaps"), (_cut, _full)
+    _args = _build_argparser().parse_args(["10.0.0.1"])
+    assert ("media", _cut["gaps"][0]) in _coverage_from_run(_args, [], [_cut])["findings"]
+    _m = _merge_creds_provided_footprint(_cut, _full)
+    assert not any("PARCIAL" in t for _s, t in _m["findings"]) and not _m.get("gaps"), _m
+    _m = _merge_creds_provided_footprint(_cut, _enum(["ana"], None))
+    assert _m["gaps"] == _cut["gaps"] and any("PARCIAL" in t for _s, t in _m["findings"]), _m
+
+    # …y el kerbrute aplazado no dice que la credencial ya sacó los usuarios si la lista está cortada
+    for _other, _needle in ((_cut, "es PARCIAL"), (_full, "no hizo falta")):
+        _krb = dict(_fp("kerberos", "Kerberos", [88]), _pending_kerbrute={"base": Path("."), "ip": "10.0.0.1"})
+        with _patched(_read_ad_users_ad_only=lambda b: ["ana"]):
+            _run_deferred_kerbrute_fallback([_krb, _other])
+        assert any(_needle in t for _s, t in _krb["findings"]), (_needle, _krb["findings"])
 
 
 def _selftest_impl():
@@ -3754,7 +3942,7 @@ def _selftest_impl():
     assert any(s == "alta" and "PASSWD_NOTREQD" in t and "svc-legacy" in t and "1 habilitado" in t
                for s, t in _ad_pnr["findings"]), _ad_pnr["findings"]
     assert not any("WS01$" in t for _s, t in _ad_pnr["findings"])   # el equipo no cuenta
-    assert any("nxc smb 10.0.0.1 -u 'svc-legacy' -p ''" in n and "PASSWD_NOTREQD" in n
+    assert any("nxc smb 10.0.0.1 -u svc-legacy -p ''" in n and "PASSWD_NOTREQD" in n
                for n in _ad_pnr["next"]), _ad_pnr["next"]
     # solo deshabilitados → 'media', sin test de login (no hay cuenta viva que probar)
     _ad_pnr2 = _fp("reuse", "x", [445])
@@ -8525,7 +8713,7 @@ def _selftest_impl():
                for r in _wr)  # url al final del comando (canónico: cewl [opciones] url)
     assert any("username-anarchy" in r for r in _wr) and any(r.startswith("cupp -i") for r in _wr)
     _hy = [r for r in _wr if r.startswith("hydra ")][0]
-    assert "x.com -s 8443 -S http-post-form" in _hy and '"/login:username=^USER^' in _hy
+    assert "x.com -s 8443 -S http-post-form" in _hy and "'/login:username=^USER^" in _hy
     assert "a@b.com" in [r for r in _wr if "username-anarchy" in r][0]   # usa el email crawleado
     # sin formularios ni emails: tres recomendaciones, ninguna de hydra, hint genérico de usuario
     _wr0 = _wordlist_recos("http://x.com/")

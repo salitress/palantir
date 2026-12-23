@@ -1395,6 +1395,7 @@ def _coverage_from_run(args, services, footprints, domains=(), vulns=None, udp_o
     for f in footprints:
         if f.get("failed"):
             extra.append(("media", f"{f['title']}: NO se comprobó (ver su sección)."))
+    extra += [("media", g) for g in dict.fromkeys(g for f in footprints for g in f.get("gaps", []))]
     # una sola línea agregada: 'missing' trae también auxiliares y una por footprint sería ruido
     lacking = [f for f in footprints if f.get("missing")]
     if lacking:
@@ -2579,17 +2580,29 @@ def _ffuf_rc_problem(rc):
     return f"ffuf FALLÓ, código {rc}"
 
 
+_FFUF_DOWN = "el objetivo dejó de responder"
+
+
 def _ffuf_target_problem(url, host=None, stealth=False):
     """ffuf sale con rc=0 aunque fallen TODAS las peticiones (VPN caída, máquina reiniciando) o las
-    rechacen con 429: la lista vacía se daba por completa. GET de control a la misma raíz; '' si
-    contesta. Un reintento para no marcar parcial por un fallo suelto."""
+    rechacen con 429: la lista vacía se daba por completa. GET de control a una ruta INVENTADA, que es lo
+    que pide ffuf: la raíz de un sitio sano puede ser lenta o dar 503. '' si contesta. Un reintento para
+    no marcar parcial por un fallo suelto, y _FFUF_DOWN solo si tampoco acepta conexiones TCP."""
+    import urllib.parse
     hdrs = {"User-Agent": _STEALTH_UA} if stealth else None
+    probe = f"{url.rstrip('/')}/pz{os.urandom(4).hex()}"
     for _ in range(2):
-        st = _http_get(url, host=host, follow=False, extra_headers=hdrs)[0]
+        # más que los 10 s por petición de ffuf: si ffuf pudo leerla, el control también
+        st = _http_get(probe, timeout=12, host=host, follow=False, extra_headers=hdrs)[0]
         if st is not None:
             break
     if st is None:
-        return "el objetivo dejó de responder"
+        u = urllib.parse.urlsplit(url)
+        try:
+            socket.create_connection((u.hostname or "", u.port or (443 if u.scheme == "https" else 80)), timeout=5).close()
+        except OSError:
+            return _FFUF_DOWN
+        return "el objetivo acepta conexiones pero no contesta"
     if st in (429, 503):
         return f"el objetivo limita peticiones o no está disponible, HTTP {st}"
     return ""
@@ -2854,7 +2867,7 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
                     warn(f"ffuf: {Path(wl).name} — {_down}: la lista NO cuenta como recorrida")
                     if partial is not None:
                         partial.append(f"{Path(wl).name} ({_down})")
-                    down_stop = _down == "el objetivo dejó de responder"
+                    down_stop = _down == _FFUF_DOWN
                     try:                         # un '.done' de antes avalaría el JSON vacío de ahora
                         _ffuf_done_path(outfile).unlink(missing_ok=True)
                     except OSError as _swallowed:
@@ -3378,6 +3391,8 @@ def _redirect_hostnames(webs, root_redirect, targets=()):
         host = m.group(1).lower().rstrip(".")
         if not host or host in tset or re.fullmatch(r"[0-9.]+|\[[0-9a-f:]+\]", host):
             continue
+        if len(host) > 253:               # imposible en DNS, y _DOM_RE es cuadrática con él
+            continue
         dm = _DOM_RE.search(host)
         if dm and dm.group(1) == host:
             found.add(host)
@@ -3462,10 +3477,10 @@ def fp_vhost_web(ip, webs, vhosts):
                                      f"{sanitize(pbody.strip())[:200]}"))
                     elif pst:
                         res["next"].append(
-                            f"curl -s -H 'Host: {host}' {purl}  # robots.txt la marca, status {pst}")
+                            f"curl -s -H {_shq('Host: ' + host)} {_shq(purl)}  # robots.txt la marca, status {pst}")
                 for sm in _robots_sitemaps(rbody):   # #0: los Sitemap listan URLs reales del sitio
                     res["next"].append(
-                        f"curl -s -H 'Host: {host}' {sm}  # sitemap de robots.txt ({host}): lista de URLs reales del sitio")
+                        f"curl -s -H {_shq('Host: ' + host)} {_shq(sm)}  # sitemap de robots.txt ({host}): lista de URLs reales del sitio")
     return res
 
 
@@ -3826,6 +3841,14 @@ def _step(res, cmd, ok, output, note=""):
                          "output": sanitize(output or "")[:8000], "note": note})
 
 
+def _add_gap(res, text):
+    """Algo que este footprint NO llegó a comprobar aunque el resto sí corriera (si no corrió nada, es
+    `failed`). Lo lista el ledger de cobertura y, a través de él, --diff no da por resuelto lo que falta."""
+    gaps = res.setdefault("gaps", [])
+    if text not in gaps:
+        gaps.append(text)
+
+
 def _attach_cmd(res, finding_text, cmds):
     """Vincula EXPLÍCITAMENTE el/los next-step(s) que explotan ESTE hallazgo, para que
     quick_wins enseñe el comando correcto y no "los primeros N del pool" — que mezcla pasos de
@@ -3984,6 +4007,17 @@ def _nse_for(services, host, ids):
     return out
 
 
+def _ftp_text(s):
+    """(texto, codificación) de una cadena leída por ftplib en latin-1: si los bytes eran UTF-8, bien
+    decodificada. Con la codificación se recuperan los bytes EXACTOS del nombre para la URL. Puro."""
+    try:
+        return s.encode("latin-1").decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        return s, "latin-1"
+    except UnicodeEncodeError:
+        return s, "utf-8"
+
+
 def _ftp_modcopy(ip, port):
     """Prueba de SOLO LECTURA si ProFTPD tiene mod_copy activo (CVE-2015-3306): el comando
     'SITE CPFR <ruta>' devuelve 350 si el módulo está cargado (prepara una copia), y ahí nos
@@ -3994,6 +4028,7 @@ def _ftp_modcopy(ip, port):
     import ftplib
     try:
         f = ftplib.FTP()
+        f.encoding = "latin-1"                          # ver fp_ftp
         f.connect(ip, port, timeout=10)
         try:
             f.login("anonymous", "anonymous@palantir")   # algunos exigen login; otros aceptan SITE sin él
@@ -4054,8 +4089,9 @@ def fp_ftp(ip, ports, services, host, deep):
         for _attempt in (1, 2):                   # el saludo 220 a veces tarda → un reintento
             try:
                 f = ftplib.FTP()
+                f.encoding = "latin-1"            # no falla con ningún byte: un nombre no UTF-8 reventaba todo el footprint
                 f.connect(ip, port, timeout=12)
-                welcome = f.getwelcome() or ""
+                welcome = _ftp_text(f.getwelcome() or "")[0]
                 f.login("anonymous", "anonymous@palantir")   # login anónimo estándar
                 try:
                     f.set_pasv(True)              # pasivo por defecto: evita cuelgues del canal de datos
@@ -4073,7 +4109,8 @@ def fp_ftp(ip, ports, services, host, deep):
                     f.quit()
                 except (ftplib.Error, OSError, EOFError):
                     f.close()
-                body = (welcome + "\n" + "\n".join(listing)).strip()
+                rows = [_ftp_text(ln) for ln in listing]
+                body = (welcome + "\n" + "\n".join(ln for ln, _enc in rows)).strip()
                 _step(res, f"ftplib: login anonymous@{ip}:{port} + LIST", True, body)
                 res["findings"].append(("alta", f"FTP {port}: login anónimo permitido " +
                                         ("(el LIST falló: canal de datos no disponible, listado no comprobado)"
@@ -4083,7 +4120,7 @@ def fp_ftp(ip, ports, services, host, deep):
                     res["findings"].append((_hit["severity"],
                         f"FTP {port}: {_hit['desc']} — {_hit['cve']} (versión {_hit['version']}){_hit['cvss']}"))
                     res["next"].append(f"{_hit['cmd']}   # CVE {_hit['cve']}")
-                for ln in listing:                # botín en el listado anónimo
+                for ln, enc in rows:              # botín en el listado anónimo
                     name, is_dir = _ftp_list_entry(ln)
                     base = name.rstrip("/").rsplit("/", 1)[-1]
                     if base in ("", ".", "..") or not _SMB_LOOT_RE.search(name):
@@ -4091,7 +4128,7 @@ def fp_ftp(ip, ports, services, host, deep):
                     _ftpf_f = f"FTP {port}: {'directorio' if is_dir else 'fichero'} interesante — {sanitize(name)}"
                     res["findings"].append(("alta", _ftpf_f))
                     # el nombre lo pone el SERVIDOR: URL codificada y citada; './' evita que un '-x' sea opción
-                    url = f"ftp://anonymous:anonymous@{ip}:{port}/{urllib.parse.quote(name)}"
+                    url = f"ftp://anonymous:anonymous@{ip}:{port}/{urllib.parse.quote(name, encoding=enc)}"
                     local = shlex.quote("./" + sanitize(base))
                     _attach_cmd(res, _ftpf_f, [
                         f"wget -r {shlex.quote(url + '/')}   # descarga este directorio interesante" if is_dir else
@@ -4103,7 +4140,7 @@ def fp_ftp(ip, ports, services, host, deep):
                 last_err = None
                 break
             except ftplib.error_perm as e:
-                _step(res, f"ftplib: login anonymous@{ip}:{port}", False, f"anónimo denegado: {e}")
+                _step(res, f"ftplib: login anonymous@{ip}:{port}", False, f"anónimo denegado: {_ftp_text(str(e))[0]}")
                 res["next"].append(f"hydra -L users.txt -P /usr/share/wordlists/rockyou.txt ftp://{ip}:{port}")
                 last_err = None
                 break                             # anónimo denegado: no tiene sentido reintentar
@@ -5496,7 +5533,7 @@ def _parse_stale_computers(out, now_epoch, max_age_days=365):
     [(nombre$, edad_días)] ordenado por edad descendente. [] si ninguna. Puro."""
     results = []
     for block in re.split(r"\n\s*\n", out or ""):
-        name = _ldif_first(block, "sAMAccountName")
+        name = _ldif_sam(block)
         pls = _ldif_first(block, "pwdLastSet")
         if not name or not pls:
             continue
@@ -5667,6 +5704,8 @@ def _smb_ad_enum(res, nxc, ip, auth_user=None, anon_readable=False, base=None):
     users = [u for u in _all_sidusers if not u.endswith("$")]
     _rid_cut = rc is not None and rc < 0   # cortado por estancamiento/techo: lo visto no es todo
     if _rid_cut:
+        _add_gap(res, "Enumeración de usuarios cortada (anónima, SMB «--rid-brute»): usuarios, equipos y grupos por "
+                      "RID incompletos.")
         res["findings"].append(("info", "AD: el RID cycling se cortó antes de terminar → usuarios, equipos y "
                                         "grupos por RID son una lista PARCIAL (repite --rid-brute a mano)"))
     if users:
@@ -5716,6 +5755,7 @@ def _smb_ad_enum(res, nxc, ip, auth_user=None, anon_readable=False, base=None):
                 if pol.get("lockout_threshold") in ("None", "0"):
                     res["findings"].append(("alta", "AD: sin bloqueo de cuentas (lockout = None/0) — password spraying sin riesgo de bloquear a nadie contra la lista de usuarios ya enumerada"))
     elif rc is None or not (out or "").strip():
+        _add_gap(res, "SMB: la lectura anónima (RID cycling) NO se pudo comprobar.")
         res["findings"].append(("info",
             f"SMB: {ident} aceptada, pero el RID cycling no respondió (timeout o salida vacía): NO se pudo comprobar "
             "la lectura anónima → repite --rid-brute/--users/--pass-pol a mano"))
@@ -5749,9 +5789,11 @@ _NXC_SHARE_RE = re.compile(
     r"^SMB\s+\S+\s+\d+\s+\S+\s+(?P<name>\S+(?: \S+)*?)\s+(?P<perm>(?:READ|WRITE)(?:,(?:READ|WRITE))*)(?:\s|$)")
 
 
-def _smb_readable_shares(out):
-    """De la salida de `nxc smb --shares`, nombres de shares con permiso READ, saltando los
-    administrativos/IPC que no sirven para botín.
+_ADMIN_SHARES = {"ADMIN$", "C$", "IPC$", "print$"}
+
+
+def _smb_share_perms(out):
+    """[(share, permisos)] de la tabla de `nxc smb --shares`, en orden; el comentario del share no cuenta.
 
     BUG real arreglado (visto contra INLANEFREIGHT): antes se hacía line.split() y se tomaba el
     token ANTERIOR a 'READ', pero el nombre del share puede llevar espacios — 'Department Shares
@@ -5760,18 +5802,28 @@ def _smb_readable_shares(out):
     claro en 'Department Shares\\IT\\...'). Ahora se captura el nombre ENTERO entre el prefijo
     'SMB ip puerto host' y la columna de permisos (ver _NXC_SHARE_RE, formato confirmado en el
     código fuente de nxc)."""
-    skip = {"ADMIN$", "C$", "IPC$", "print$"}
     shares = []
-    for line in out.splitlines():
+    for line in (out or "").splitlines():
         m = _NXC_SHARE_RE.match(line)
         # La columna de permisos empieza tras el nombre rellenado a 15 + un espacio: más allá es el
         # comentario ('Solo READ para auditoria' creaba un share legible inexistente).
         if not m or m.start("perm") - m.start("name") > max(15, len(m.group("name"))) + 1:
             continue
         name = m.group("name").strip()
-        if "READ" in m.group("perm") and name not in skip and not name.startswith("-"):
-            shares.append(name)
+        if not name.startswith("-"):
+            shares.append((name, m.group("perm")))
     return list(dict.fromkeys(shares))
+
+
+def _smb_readable_shares(out):
+    """De la salida de `nxc smb --shares`, nombres de shares con permiso READ, saltando los
+    administrativos/IPC que no sirven para botín."""
+    return [n for n, perm in _smb_share_perms(out) if "READ" in perm and n not in _ADMIN_SHARES]
+
+
+def _smb_writable_shares(out):
+    """Shares con permiso WRITE, los administrativos (ADMIN$/C$: ya eres admin) al final."""
+    return sorted((n for n, perm in _smb_share_perms(out) if "WRITE" in perm), key=lambda n: n in _ADMIN_SHARES)
 
 
 # Shares de despliegue (WDS / MDT / SCCM): guardan credenciales de unión al dominio en claro o en
@@ -6563,17 +6615,16 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                     _attach_cmd(res, _read_f, [
                         f"smbclient {_rauth} //{ip}/{shlex.quote(_rshares[0])} -c 'recurse ON;prompt OFF;ls'"
                         "   # navega el share a mano (NETLOGON/SYSVOL/Users primero) antes de automatizar nada"])
-            if re.search(r"\bWRITE\b", out):
+            _wshares = _smb_writable_shares(out)
+            if _wshares:
                 anon_readable = True
                 _write_f = f"SMB: al menos un share escribible (WRITE) vía {lbl}"
                 res["findings"].append(("alta", _write_f))
                 # Mismo motivo que arriba (READ): sin esto cae al mismo fallback de pool mezclado.
-                _wshares = _smb_readable_shares(out)   # WRITE casi siempre viene junto con READ
-                if _wshares:
-                    _wauth = "-N" if not user else f"-U {shlex.quote(user + '%')}"
-                    _attach_cmd(res, _write_f, [
-                        f"smbclient {_wauth} //{ip}/{shlex.quote(_wshares[0])} -c 'put test.txt test.txt'"
-                        "   # prueba de escritura real antes de plantar nada: confirma el share y si algo lo ejecuta (wwwroot/cron/script de login)"])
+                _wauth = "-N" if not user else f"-U {shlex.quote(user + '%')}"
+                _attach_cmd(res, _write_f, [
+                    f"smbclient {_wauth} //{ip}/{shlex.quote(_wshares[0])} -c 'put test.txt test.txt'"
+                    "   # prueba de escritura real antes de plantar nada: confirma el share y si algo lo ejecuta (wwwroot/cron/script de login)"])
             if user == "" and re.search(r"Null Auth:\s*True", out, re.I):
                 # OJO: 'Null Auth:True' solo significa que el DC ACEPTA un bind nulo (lo hace casi
                 # TODO DC, incluso endurecidos), NO que autorice lectura anónima. Ponía
@@ -7789,15 +7840,16 @@ def _snmp_walk_juicy(res, ip, comm, ver="-v2c"):
         vb = [l for l in o2.splitlines() if "=" in l]
         _step(res, f"snmpwalk {ver} -On -c {comm} {ip} {oid}", bool(vb), o2, note=desc)
         # '-p' solo cuenta si le sigue algo que parezca una clave: no una ruta (pidfile de snmpd), otra
-        # opción (svchost '-p -s') ni un número (puerto)
+        # opción (svchost '-p -s') ni un puerto. Un número que NO puede ser puerto sí es clave; con '-u'
+        # al lado no basta para saberlo ('memcached -u memcache -p 11211')
         if "parámetros" in desc and any(
-                re.search(r'(?i)(pass|pwd|secret|/user:|\s-p\s+(?![-/"]|\d+(?:[\s"]|$))\S)', l)
+                re.search(r'(?i)(pass|pwd|secret|/user:|\s-p\s+(?![-/"]|(?!0\d|\d{6}|[7-9]\d{4})\d+(?:[\s"]|$))\S)', l)
                 for l in o2.splitlines()):
             _spc_f = f"SNMP: posibles credenciales en los parámetros de procesos (community '{comm}', OID …25.4.2.1.5)"
             res["findings"].append(("alta", _spc_f))
             _bulk = "snmpbulkwalk -v2c" if ver == "-v2c" else "snmpwalk -v1"   # GETBULK no existe en SNMPv1
             _attach_cmd(res, _spc_f, [
-                f"{_bulk} -c {comm} {ip} 1.3.6.1.2.1.25.4.2.1.5 | grep -iE 'pass|pwd|secret|/user:|/P:| -p +([^-/\" 0-9]|[0-9]+[^0-9\" ])'"
+                f"{_bulk} -c {comm} {ip} 1.3.6.1.2.1.25.4.2.1.5 | grep -iE 'pass|pwd|secret|/user:|/P:| -p +([^-/\" 0-9]|[0-9]+[^0-9\" ]|0[0-9]|[0-9]{{6}}|[7-9][0-9]{{4}})'"
                 "   # lee los argumentos completos de los procesos: a veces traen user/pass en claro en la línea de comandos"])
 
 
@@ -8025,6 +8077,7 @@ def fp_ldap(ip, ports, services, host, deep, base=None):
             if _nxc_has_data(users_out):
                 ldap_users = _parse_nxc_userlist(users_out)
                 if rc is not None and rc < 0:
+                    _add_gap(res, "Enumeración de usuarios cortada (anónima, LDAP «--users»): lista incompleta.")
                     res["findings"].append(("info", "AD (anónimo): la enumeración LDAP --users se cortó antes de "
                         f"terminar → {len(ldap_users)} usuario(s) es una lista PARCIAL (repite a mano)"))
                 if ldap_users and base:
@@ -9864,7 +9917,7 @@ def _upload_bypass_tips(action):
     """Matriz de bypass para un upload form: double-ext, alt-PHP, Content-Type swap, magic bytes,
     null-byte, polyglot. Devuelve lista de strings — solo texto, nada se sube. El llamante los
     inyecta como next-steps del hallazgo. Puro."""
-    a = action or "<accion-del-form>"
+    a = _no_ctrl(action or "<accion-del-form>")
     return [
         f"# upload bypass (contra {a}):",
         "  1) doble-extensión: shell.php.jpg / shell.jpg.php ; Content-Type: image/jpeg",
@@ -9892,28 +9945,30 @@ def _verb_tamper_tips(url, status, allow_header):
     tips = []
     if not url:
         return tips
+    url = _no_ctrl(url)
+    u = _shq(url)
     dm = _dangerous_methods(allow_header or "")
     if status in (401, 403):
         tips.append(
             f"# verb tampering en {url} (status {status}): el filtro puede ser por VERBO, no por path/auth")
         for m in ("HEAD", "POST", "PUT", "PATCH"):
-            tips.append(f"  curl -sIX {m} '{url}'   # ¿{m} esquiva el filtro de GET? (301/302/200 = bypass)")
-        tips.append(f"  curl -s '{url}' -X POST -d 'x=y'   # GET→POST por $_REQUEST o Apache <Limit GET>")
+            tips.append(f"  curl -sIX {m} {u}   # ¿{m} esquiva el filtro de GET? (301/302/200 = bypass)")
+        tips.append(f"  curl -s {u} -X POST -d 'x=y'   # GET→POST por $_REQUEST o Apache <Limit GET>")
         # El verb-tampering es solo LA MITAD del bypass de ACL 40x. La otra mitad: normalización de
         # ruta (el proxy filtra /admin pero el backend sirve /admin/. , /admin//, /admin/..;/ , /%2e/…)
         # y cabeceras de reescritura/allow-list por IP que algunos front-ends respetan.
         tips.append(f"  # normalización de ruta: {url}.  ·  {url}//  ·  {url}..;/  ·  {url}%2e/  (+ mayús/minús y sufijos ;.css /.json)")
-        tips.append(f"  curl -s '{url}' -H 'X-Original-URL: /<ruta>' ; curl -s '{url}' -H 'X-Rewrite-URL: /<ruta>'   # reescritura de proxy (IIS/nginx)")
-        tips.append(f"  curl -s '{url}' -H 'X-Forwarded-For: 127.0.0.1' -H 'X-Custom-IP-Authorization: 127.0.0.1'   # allow-list por IP de confianza")
-        tips.append(f"  nomore403 -u '{url}'   # automatiza toda la matriz de bypass 40x (path + cabeceras); alternativa: byp4xx")
+        tips.append(f"  curl -s {u} -H 'X-Original-URL: /<ruta>' ; curl -s {u} -H 'X-Rewrite-URL: /<ruta>'   # reescritura de proxy (IIS/nginx)")
+        tips.append(f"  curl -s {u} -H 'X-Forwarded-For: 127.0.0.1' -H 'X-Custom-IP-Authorization: 127.0.0.1'   # allow-list por IP de confianza")
+        tips.append(f"  nomore403 -u {u}   # automatiza toda la matriz de bypass 40x (path + cabeceras); alternativa: byp4xx")
     if dm:
         tips.append(f"# métodos peligrosos activos en {url}: {', '.join(dm)}")
         if "PUT" in dm:
-            tips.append(f"  curl -X PUT '{url}shell.jsp' --data-binary '@shell.jsp'   # ¡PUT habilitado → sube webshell!")
+            tips.append(f"  curl -X PUT {_shq(url + 'shell.jsp')} --data-binary '@shell.jsp'   # ¡PUT habilitado → sube webshell!")
         if "PROPFIND" in dm:
-            tips.append(f"  cadaver {url}   # WebDAV activo (PROPFIND) → navegar/subir con creds por defecto")
+            tips.append(f"  cadaver {u}   # WebDAV activo (PROPFIND) → navegar/subir con creds por defecto")
         if "TRACE" in dm:
-            tips.append(f"  curl -X TRACE '{url}'   # Cross-Site Tracing (si hay XSS reflejado → robo de cookie HttpOnly)")
+            tips.append(f"  curl -X TRACE {u}   # Cross-Site Tracing (si hay XSS reflejado → robo de cookie HttpOnly)")
     return tips
 
 
@@ -10924,7 +10979,7 @@ def _php_filter_uri_for(payload):
 # searchsploit_one; y (3) cruzar contra _VERSION_CVES.
 _SNMP_VB_RX = re.compile(r"=\s*(?:STRING|OCTETSTR|OID|INTEGER|Counter32|Gauge32|Hex-STRING|Timeticks|IpAddress):\s*(.+)$", re.M | re.I)
 _SNMP_EMAIL_RX = re.compile(r"\b([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b")
-_SNMP_LANMGR_USER_RX = re.compile(r"^\s*\S*(?:lanMgr|lanmanager|userName|LanmanUser)\S*\s*=\s*STRING:\s*\"?([A-Za-z0-9._\-$]+)\"?", re.I | re.M)
+_SNMP_LANMGR_USER_RX = re.compile(r"^[ \t]*\S*(?:lanMgr|lanmanager|userName|LanmanUser)\S*[ \t]*=[ \t]*STRING:[ \t]*\"?([A-Za-z0-9._\-$]+)\"?", re.I | re.M)
 # Un line genérico 'OID.N = STRING: "nombreUsuario"' en 1.3.6.1.4.1.77.1.2.25.* también vale:
 _SNMP_LANMGR_FALLBACK_RX = re.compile(r"1\.3\.6\.1\.4\.1\.77\.1\.2\.25[.\d]*\s*=\s*STRING:\s*\"?([A-Za-z0-9._\-$]+)\"?", re.I)
 # Software instalado: OID 1.3.6.1.2.1.25.6.3.1.2.N = STRING: "name-version" o "name_version"
@@ -11059,7 +11114,8 @@ def _hydra_form_string(form_detail, failure_probe=None):
     """A#5b: construye la cadena 'http-post-form' REAL para hydra a partir del form_detail
     (campos + CSRF token real) y, si lo tenemos, el substring de fallo probado (failure_probe).
     Devuelve (host, port, ssl_flag, path, form_string) o None si no se puede construir.
-    Puro. El llamante compone 'hydra -L … -P … host -s port[-S] http-post-form "<form_string>"'."""
+    Puro. El llamante compone 'hydra -L … -P … host -s port[-S] http-post-form <form_string>' y lo
+    entrecomilla ENTERO (_shq): la ruta y los nombres de campo los pone el objetivo."""
     if not form_detail or not isinstance(form_detail, dict):
         return None
     import urllib.parse as _up
@@ -11097,7 +11153,7 @@ def _hydra_form_string(form_detail, failure_probe=None):
         else:
             body_parts.append(f"{p}=1")
     body = "&".join(body_parts)
-    fail = (failure_probe or "credenciales inválidas").replace('"', r'\"')
+    fail = failure_probe or "credenciales inválidas"
     form_string = f"{path}:{body}:F={fail}"
     return {"host": pu.hostname or "", "port": port, "ssl": ssl,
             "path": path, "body": body, "fail": fail,
@@ -11121,7 +11177,7 @@ def _wordlist_recos(url, forms=None, emails=None, policy=None, form_details=None
     # CeWL: el acompañante natural de katana — crawlea el MISMO sitio y saca un diccionario con las
     # palabras que de verdad aparecen en él, mucho más certero que una lista genérica para brute-force.
     recos.append(
-        f"cewl -d 3 -m 5 -e -w cewl.txt {url}   # wordlist A MEDIDA con las palabras reales del sitio "
+        f"cewl -d 3 -m 5 -e -w cewl.txt {_shq(url)}   # wordlist A MEDIDA con las palabras reales del sitio "
         f"(-e además extrae emails) — pega mucho más que rockyou genérica para brute-force del login")
     # Username Anarchy: nombre real → candidatos de usuario (jsmith/j.smith/smithj/…) cuando no conoces
     # el formato de cuenta del objetivo. Si el crawl sacó emails, la parte local ya te da el nombre.
@@ -11151,16 +11207,16 @@ def _wordlist_recos(url, forms=None, emails=None, policy=None, form_details=None
     if best:
         h = _hydra_form_string(best, failure_probe)
         if h:
-            host_arg = h["host"] or url
+            host_arg = _shq(h["host"] or url)
             ssl_arg = " -S" if h["ssl"] else ""
             note_csrf = " + token CSRF detectado (hydra necesitará el valor dinámico — captura con -w o módulo propio)" if "<CSRF-del-GET-previo>" in h["body"] else ""
             if failure_probe:
-                fail_src = f" (fallo PROBADO: '{failure_probe[:50]}')"
+                fail_src = f" (fallo PROBADO: '{_no_ctrl(failure_probe[:50])}')"
             else:
                 fail_src = " (fallo por defecto: ajusta a mano al mensaje real de la app)"
             recos.append(
                 f"hydra -L users.txt -P cewl.txt {host_arg} -s {h['port']}{ssl_arg} http-post-form "
-                f"\"{h['form_string']}\"   # campos REALES del form crawleado: {', '.join(h['fields'][:6])}"
+                f"{_shq(h['form_string'])}   # campos REALES del form crawleado: {_no_ctrl(', '.join(h['fields'][:6]))}"
                 f"{fail_src}{note_csrf}")
             return recos
     # Fallback (sin form_details): mismo string que antes, basado en 'forms' (URL de página).
@@ -11175,8 +11231,8 @@ def _wordlist_recos(url, forms=None, emails=None, policy=None, form_details=None
         _fport = _port or (443 if pu.scheme == "https" else 80)
         _ssl = " -S" if pu.scheme == "https" else ""
         recos.append(
-            f"hydra -L users.txt -P cewl.txt {pu.hostname or url} -s {_fport}{_ssl} http-post-form "
-            f"\"{_fpath}:username=^USER^&password=^PASS^:F=credenciales inválidas\"   # brute del login que "
+            f"hydra -L users.txt -P cewl.txt {_shq(pu.hostname or url)} -s {_fport}{_ssl} http-post-form "
+            f"{_shq(_fpath + ':username=^USER^&password=^PASS^:F=credenciales inválidas')}   # brute del login que "
             "vio katana, con la wordlist a medida (ajusta ruta/campos/mensaje de error al formulario real)")
     return recos
 
@@ -11198,6 +11254,11 @@ _UNIQ_NAME_RX = re.compile(
 def _no_ctrl(s):
     """`s` sin caracteres de control (para valores del objetivo que acaban en un comando sugerido)."""
     return re.sub(r"[\x00-\x1f\x7f]", "", str(s))
+
+
+def _shq(s):
+    """Un valor del objetivo (URL, ruta, nombre) como UN argumento de shell en un comando sugerido."""
+    return shlex.quote(_no_ctrl(s))
 
 
 def _sqli_recos(param_urls=None, form_details=None, forms=None, base_url=None, limit=5):
@@ -11737,8 +11798,9 @@ def _wafw00f_waf(out):
     return m.group(1).strip() if m else None
 
 
-_ROBOTS_PATH_RE = re.compile(r"(?mi)^\s*(?:Disallow|Allow)\s*:\s*(/\S*)")
-_ROBOTS_SITEMAP_RE = re.compile(r"(?mi)^\s*Sitemap\s*:\s*(\S+)")
+# [ \t] y no \s: \s cruza líneas y 64 KiB de líneas en blanco costaban medio minuto
+_ROBOTS_PATH_RE = re.compile(r"(?mi)^[ \t]*(?:Disallow|Allow)[ \t]*:[ \t]*(/\S*)")
+_ROBOTS_SITEMAP_RE = re.compile(r"(?mi)^[ \t]*Sitemap[ \t]*:[ \t]*(\S+)")
 
 
 def _robots_sitemaps(body):
@@ -12018,15 +12080,17 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
             import urllib.parse
             _away = urllib.parse.urlsplit(urllib.parse.urljoin(url, _loc)).hostname or _loc
     if _dead:
+        res["failed"] = True                         # --resume lo reintenta y --diff no lo da por limpio
         res["findings"].append(("media", f"Web {port}: no respondió; ficheros sensibles, cabeceras, etc. NO comprobados"))
     elif _away:
         _away = sanitize(_away)
+        _add_gap(res, f"Web {port}: la raíz redirige a {_away} (otro host) y ese sitio NO está comprobado.")
         if _host_ips(_away):
             res["findings"].append(("info", f"Web {port}: la raíz redirige a {_away} (otro host): no se ha "
                                             "seguido, ese sitio NO está comprobado"))
         else:
             res["findings"].append(("media", f"Web {port}: la raíz redirige a {_away}, que no resuelve: añade "
-                                             f"{_away} a /etc/hosts y repite; la aplicación NO está comprobada"))
+                                             f"{_away} a /etc/hosts y repite sin --resume; la aplicación NO está comprobada"))
     elif status_root:
         missing_hdrs = _missing_security_headers(scheme, hdrs_root)
         _step(res, f"GET {url} (cabeceras de seguridad)", bool(missing_hdrs),
@@ -13413,7 +13477,8 @@ def _run_deferred_kerbrute_fallback(footprints):
     en su propio footprint-dict (ip/domain/base) en vez de ejecutarlo — ver fp_kerberos. Aquí,
     ya con la Fase 5d terminada, se decide de verdad:
       - si esa credencial SÍ sacó usuarios del dominio (ad_users.txt ya no está vacío) → nada
-        más que hacer, kerbrute habría sido redundante.
+        más que hacer, kerbrute habría sido redundante. Si la lista quedó cortada se dice así: no
+        se añade un userenum de varios minutos contra un DC que acaba de estancarse.
       - si NO (credencial inválida, cuenta sin permisos de lectura, ACL restrictiva…) → se
         lanza kerbrute AHORA, exactamente el mismo papel de fallback que ya tenía antes de
         aportar credenciales, solo que después de dejar correr primero el camino autoritativo.
@@ -13425,6 +13490,12 @@ def _run_deferred_kerbrute_fallback(footprints):
         if not pending:
             continue
         if _read_ad_users_ad_only(pending["base"]):
+            if (any("usuarios cortada" in g and "cuentas locales" not in g for x in footprints for g in x.get("gaps", []))
+                    and not any(_AD_USERLIST_RE.match(str(t)) for x in footprints for _s, t in x.get("findings", []))):
+                f["findings"].append(("info",
+                    "Kerberos: la lista de usuarios del dominio (ad_users.txt) es PARCIAL —su enumeración se cortó— y "
+                    "kerbrute userenum NO se ha lanzado: complétala a mano antes de darla por buena."))
+                continue
             f["findings"].append(("info",
                 "Kerberos: la Fase 5d ya sacó usuarios del dominio con la credencial aportada → "
                 "no hizo falta kerbrute userenum."))
@@ -13546,7 +13617,9 @@ def _parse_finger_users(out):
         w = tok[0]
         if re.match(r"\s*Line\s+User\b", line):   # Cisco: esa tabla va por línea/tty, no es de logins
             break
-        if len(line.split()) >= 2 and line.rstrip().endswith("."):   # una frase ('Access denied.')
+        # una frase ('Access denied.'); con columna de tty u hora es una fila cuyo host/despacho acaba en '.'
+        if (len(line.split()) >= 2 and line.rstrip().endswith(".")
+                and not re.search(r"\b(?:pts|tty|console)|\d:\d\d\b", line)):
             continue
         if w.lower() in ("login", "no", "finger:", "finger") or w.startswith("["):
             continue
@@ -14131,7 +14204,8 @@ def _is_tomcat(p):
 
 def _http_get_auth(url, u, p, timeout=8):
     """GET con cabecera Basic auth. Devuelve (status, primeros 4 KiB del cuerpo).
-    (status, '') ante error de red/URL. Ignora el certificado TLS (labs)."""
+    (status, '') ante error de red/URL. Ignora el certificado TLS (labs). NO sigue redirects: urllib
+    reenviaba la credencial al otro host y la página de ESE se daba por la de este."""
     import http.client
     import ssl
     import urllib.error
@@ -14139,11 +14213,17 @@ def _http_get_auth(url, u, p, timeout=8):
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None                                    # el 30x sube como HTTPError
+
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect)
     req = urllib.request.Request(url, headers={"Authorization": _basic_auth_header(u, p),
                                                "User-Agent": "palantir"})
     _log(f"GET {url}  (Authorization: Basic {u}:{p})")
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+        with opener.open(req, timeout=timeout) as r:
             return getattr(r, "status", r.getcode()), _http_body(r, {}, 4096, timeout).decode("latin-1", "replace")
     except urllib.error.HTTPError as e:
         return e.code, ""
@@ -14619,10 +14699,12 @@ def _ssh_post_enum(res, ip, port, user, password):
             for prod, ver in (("Sudo", sudo_ver), ("Polkit", polkit_ver)):
                 if not ver:
                     continue
-                ss_hits, ss_term = [], ""
+                ss_hits, ss_term, ss_failed = [], "", False
                 for term in _ss_terms(prod, ver):
                     ss_term = term
-                    ss_hits = searchsploit_one(term) or []
+                    found = searchsploit_one(term)
+                    ss_failed = ss_failed or found is None
+                    ss_hits = found or []
                     if ss_hits:
                         break
                 if ss_hits:
@@ -14630,6 +14712,10 @@ def _ssh_post_enum(res, ip, port, user, password):
                     res["findings"].append(("media", f"SSH ({user}): {prod} {ver} — {len(ss_hits)} exploit(s) "
                         f"en exploit-db (p.ej. {shown}) — verifica con 'searchsploit -x EDB-ID' antes de usar"))
                     res["next"].append(f"searchsploit {ss_term}   # {len(ss_hits)} resultado(s) para {prod} {ver}")
+                elif ss_failed:
+                    res["findings"].append(("info", f"SSH ({user}): searchsploit FALLÓ al buscar {prod} {ver}: NO se "
+                        "comprobó, no significa que no haya exploits"))
+                    res["next"].append(f"searchsploit {ss_term}   # la búsqueda automática de {prod} {ver} falló: repítela a mano")
         else:
             res["missing"].append("searchsploit")
 
@@ -18565,7 +18651,7 @@ def _parse_nxc_userlist(out):
 # disabled>' (nxc/protocols/ldap.py::password_not_required). OJO: el filtro LDAP es
 # (userAccountControl:1.2.840.113556.1.4.803:=32) SIN (objectClass=user) → también devuelve cuentas
 # de EQUIPO ($), pero nxc las etiqueta igual con 'User:'. El llamante separa usuarios de equipos.
-_PWD_NOTREQD_RE = re.compile(r"User:\s*(\S+)\s+Status:\s*(\w+)")
+_PWD_NOTREQD_RE = re.compile(r"User:[ \t]*(\S.*?)[ \t]+Status:[ \t]*(\w+)")   # el nombre puede llevar espacios
 
 
 def _parse_pwd_not_required(out):
@@ -18599,7 +18685,7 @@ def _parse_nxc_group_members(out):
     return list(dict.fromkeys(members))
 
 
-_LOGGEDON_RE = re.compile(r"(\S+)\\(\S+)\s+logon_server:", re.I)
+_LOGGEDON_RE = re.compile(r"([^\s\\]+)\\(\S.*?)[ \t]+logon_server:", re.I)
 
 
 def _parse_loggedon_users(out):
@@ -18650,6 +18736,7 @@ def _surface_ad_enum(res, u, mod, out, base=None, seen=None, is_dc=True, ip=None
     names = ", ".join(users[:20]) + (" …" if len(users) > 20 else "")
     if cut and mod in ("--users", "--rid-brute"):
         what = "usuarios de dominio" if is_dc else "cuentas locales"
+        _add_gap(res, f"Enumeración de usuarios cortada (con credencial, «{mod}»): lista PARCIAL de {what}.")
         _add_once(res, "alta" if users else "info",
                   f"{'AD' if is_dc else 'SAM'} (cred {u}): lista PARCIAL de {what} — «{mod}» se cortó antes de "
                   f"terminar (estancamiento o techo de tiempo); {len(users)} visto(s){tip if users else ''}"
@@ -18702,7 +18789,7 @@ def _surface_ad_enum(res, u, mod, out, base=None, seen=None, is_dc=True, ip=None
             if _add_once(res, "alta" if enabled else "media", _pnr_txt, "passwd-notreqd-users", seen) and enabled:
                 _tgt = enabled[0]
                 res["next"].append(
-                    f"nxc smb {ip or '<DC_IP>'} -u '{_tgt}' -p ''   # PASSWD_NOTREQD: prueba login con contraseña VACÍA "
+                    f"nxc smb {ip or '<DC_IP>'} -u {_shq(_tgt)} -p ''   # PASSWD_NOTREQD: prueba login con contraseña VACÍA "
                     f"(cuentas: {', '.join(enabled[:10])}) — 1 intento/cuenta, paso MANUAL (adivina una credencial, no "
                     "se ejecuta solo); repite por cada usuario habilitado de la lista")
 
@@ -18710,13 +18797,13 @@ def _surface_ad_enum(res, u, mod, out, base=None, seen=None, is_dc=True, ip=None
 # nxc/modules/laps.py imprime por equipo legible:
 #   'Computer:<nombre> User:<usuario relleno a 15> Password:<contraseña>'
 # El campo User va justificado a 15 (':<15'): en LAPSv1 (ms-Mcs-AdmPwd) el usuario va VACÍO → 15
-# espacios antes de 'Password:'. '(\S*)\s*' (en vez de 'User:\S+', que exige ≥1 no-espacio y se
-# COMÍA las entradas LAPSv1 con usuario vacío, bug real) captura el nombre de la cuenta gestionada
+# espacios antes de 'Password:'. El usuario admite ir vacío (exigir ≥1 no-espacio se COMÍA las
+# entradas LAPSv1, bug real) y, como la contraseña, llevar espacios: captura el nombre de la cuenta gestionada
 # en LAPSv2 (msLAPS-Password: viene del JSON 'n', normalmente 'Administrator' pero configurable) y
 # queda vacío en LAPSv1 (_parse_laps_hits rellena 'Administrator' ahí — v1/ms-Mcs-AdmPwd SIEMPRE
 # rota la cuenta Administrator local, nunca lleva el nombre en el atributo). Confirmado contra
 # nxc/modules/laps.py real: 'for sAMAccountName, user, password in laps_computers: …highlight(…)'.
-_LAPS_HIT_RE = re.compile(r"Computer:(\S+)\s+User:(\S*)\s*Password:(\S+)")
+_LAPS_HIT_RE = re.compile(r"Computer:(\S+)[ \t]+User:[ \t]*(.*?)[ \t]*Password:(\S.*?)[ \t\r]*$", re.M)
 
 
 def _parse_laps_hits(out):
@@ -18812,7 +18899,7 @@ def _creds_enum_smb(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, doma
     readable = _smb_readable_shares(out)
     if readable:
         res["findings"].append(("alta", f"SMB (cred {u}): share(s) legible(s) — {', '.join(readable[:8])}"))
-    if re.search(r"\bWRITE\b", out):
+    if _smb_writable_shares(out):
         res["findings"].append(("alta", f"SMB (cred {u}): al menos un share ESCRIBIBLE (WRITE)"))
     # --users/--pass-pol/--rid-brute son SAMR/LSA sobre el SAM → funcionan TAMBIÉN contra un
     # SMB/Samba SUELTO (no-DC): ahí enumeran las cuentas LOCALES (el "dominio" SAMR de una
@@ -19505,7 +19592,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                          + ", ".join(cd["targets"][:6] or ["(sin SPN legible)"]))
                 if _add_once(res, "critica" if _pt else "alta", _cd_f, f"constrained-deleg {_cdname}", seen):
                     res["next"].append(
-                        f"{_impacket_suggest_bin('getST')} -spn '{_tgt}' -impersonate administrator "
+                        f"{_impacket_suggest_bin('getST')} -spn {_shq(_tgt)} -impersonate administrator "
                         f"-dc-ip {ip} {shlex.quote(f'{domain}/{_cdname}:CONTRASEÑA_O_HASH_DE_{_cdname}')}"
                         "   # PASO MANUAL: necesitas el secreto/hash de ESA cuenta (no el tuyo); pide un "
                         "ticket a nombre de 'administrator' contra el SPN delegado → psexec -k con el .ccache")
@@ -22586,17 +22673,31 @@ def _nvd_parse(body, version=""):
 def _nvd_query_one(term, version, throttle, api_key=None, timeout=20):
     """Una consulta a NVD por `term` — respeta el rate-limit (`throttle.wait()`) ANTES de
     disparar la petición, incluso la primera. Devuelve (status_http, lista de _nvd_parse).
-    Error de red o HTTP != 200 (incl. 403/429 por rate-limit o clave inválida) → (status, [])
+    Error de red o HTTP != 200 (incl. 403/429 por rate-limit o clave inválida) → (status, []); un 200
+    con el JSON cortado → (None, []): ninguno de los dos es «sin CVEs» (ver _nvd_unchecked). Todo
     sin lanzar — el resto del run sigue normal, igual que cualquier otra fuente externa que
     falle (mismo criterio que fp_wayback/fp_subdomains)."""
     import urllib.parse
     throttle.wait()
     url = f"{NVD_API_URL}?keywordSearch={urllib.parse.quote(term)}&resultsPerPage=20"
     headers = {"apiKey": api_key} if api_key else None
-    status, _hdrs, body = _http_get(url, timeout=timeout, extra_headers=headers)
+    # 20 CVEs con sus CPE pasan de largo de los 64 KiB por defecto: el JSON llegaba cortado y salían 0 CVEs
+    status, _hdrs, body = _http_get(url, timeout=timeout, extra_headers=headers, max_bytes=20_000_000)
     if status != 200:
         return status, []
+    try:
+        json.loads(body)
+    except ValueError:
+        return None, []
     return status, _nvd_parse(body, version)
+
+
+def _nvd_unchecked(cves):
+    """'producto versión (motivo)' de cada consulta a NVD que falló sin dar ningún CVE: no comprobado,
+    que no es lo mismo que «sin CVEs». Puro."""
+    return [f"{v['product']} {v['version']}".strip()
+            + (f" (HTTP {v['http_status']})" if v.get("http_status") else " (sin respuesta válida)")
+            for v in cves or [] if v.get("term") and not v["cves"] and v.get("http_status") != 200]
 
 
 def nvd_cve_search(services, host=None, api_key=None, throttle=None):
@@ -22624,14 +22725,18 @@ def nvd_cve_search(services, host=None, api_key=None, throttle=None):
     throttle = throttle or _NvdThrottle(has_key=bool(api_key))
     out, cache = [], {}
     for (prod, ver), ps in uniq.items():
-        cves, term_used, status = [], "", None
+        cves, term_used, codes = [], "", []
         for term in _ss_terms(prod, ""):
             term_used = term
-            if term not in cache:
-                cache[term] = _nvd_query_one(term, ver, throttle, api_key=api_key)
-            status, cves = cache[term]
+            # con la versión en la clave: 'en rango'/'fuera de rango' se calcula para ESA versión
+            if (term, ver) not in cache:
+                cache[(term, ver)] = _nvd_query_one(term, ver, throttle, api_key=api_key)
+            code, cves = cache[(term, ver)]
+            codes.append(code)
             if cves:
                 break
+        # sin CVEs, un término que falló pesa más que otro que contestó vacío
+        status = 200 if cves else next((c for c in codes if c != 200), codes[-1] if codes else None)
         out.append({"ports": sorted({p["port"] for p in ps}),
                     "service": ps[0]["name"] or "?", "product": prod, "version": ver,
                     "term": term_used, "http_status": status, "cves": cves})
@@ -22644,8 +22749,12 @@ def render_cves(cves):
     pero no se listan uno a uno — son ruido ya descartado, no algo que verificar a mano."""
     rows = [c for c in cves if c["cves"]]
     print(f"{C_BOLD}══ CVEs conocidos (NVD) ══{C_RESET}")
+    unchecked = _nvd_unchecked(cves)
+    if unchecked:
+        warn(f"NVD NO contestó para {', '.join(unchecked)}: NO significa que no haya CVEs.")
     if not rows:
-        info("NVD: sin coincidencias para las versiones detectadas (o rate-limit/red falló).")
+        if not unchecked:
+            info("NVD: sin coincidencias para las versiones detectadas.")
         print(); return
     sevcol = {"critica": C_RED, "alta": C_YELLOW, "media": C_BLUE, "baja": C_GREY}
     statuslbl = {"en_rango": "en rango", "sin_verificar": "sin verificar", "fuera_de_rango": "fuera de rango"}
@@ -26807,6 +26916,20 @@ def _norm_fp(f):
 _CRED_TAG_RE = re.compile(r"\(cred [^)]+\)")
 # El hallazgo de la lista REAL de usuarios del dominio (no los avisos que solo la mencionan)
 _AD_USERLIST_RE = re.compile(r"AD \(cred [^)]+\): \d+ usuarios del dominio")
+_SAM_USERLIST_RE = re.compile(r"SAM \(cred [^)]+\): \d+ cuentas locales \(SAM\)")
+
+
+def _drop_partial_user_lists(footprints):
+    """Con la lista COMPLETA ya obtenida (por otro protocolo, otra credencial o un --resume), el aviso de
+    «lista PARCIAL» y su hueco de cobertura la contradicen: fuera."""
+    texts = [str(t) for f in footprints for _s, t in f.get("findings", [])]
+    for rx, what in ((_AD_USERLIST_RE, "usuarios de dominio"), (_SAM_USERLIST_RE, "cuentas locales")):
+        if any(rx.match(t) for t in texts):
+            mark = f"lista PARCIAL de {what}"
+            for f in footprints:
+                f["findings"] = [x for x in f.get("findings", []) if mark not in str(x[1])]
+                if f.get("gaps"):
+                    f["gaps"] = [g for g in f["gaps"] if mark not in g]
 
 
 def _norm_finding_key(f):
@@ -26887,6 +27010,9 @@ def _merge_creds_provided_footprint(old, new):
     _old_cf, _new_cf = old.get("_cmd_for") or {}, new.get("_cmd_for") or {}
     if _old_cf or _new_cf:
         merged["_cmd_for"] = {**_old_cf, **_new_cf}
+    for g in old.get("gaps") or []:
+        _add_gap(merged, g)
+    _drop_partial_user_lists([merged])
     return merged
 
 
@@ -27308,7 +27434,7 @@ def run_one(ip, name, args, folder=None):
     # TAMBIÉN pide --cve explícitamente — un --resume sin --cve no debe mostrar datos de
     # NVD que el operador no pidió en ESTA invocación, aunque el run anterior sí los tuviera.
     if args.cve:
-        if "cve" in prev_phases:
+        if "cve" in prev_phases and not _nvd_unchecked((prev or {}).get("cves")):
             cves = prev.get("cves") or []
             if cves:
                 info(f"[--resume] CVEs (NVD) reutilizados del run anterior ({len(cves)} producto(s) "
@@ -27318,7 +27444,11 @@ def run_one(ip, name, args, folder=None):
             try:
                 cves = nvd_cve_search(services, host, api_key=args.nvd_key)
                 render_cves(cves)
-                cve_ok = True
+                _nvd_bad = _nvd_unchecked(cves)
+                if _nvd_bad:
+                    scan_gaps.append(("media", f"CVEs (NVD) NO comprobados para {', '.join(_nvd_bad)}: NO significa "
+                                               "que no haya. Repite con --resume."))
+                cve_ok = not _nvd_bad             # con fallos no se da por hecha: --resume la reintenta
             except Exception as e:
                 _phase_fail("CVEs (NVD)", e, base)
 
@@ -27431,6 +27561,7 @@ def run_one(ip, name, args, folder=None):
     for proto, old in prev_creds_provided.items():
         if proto not in fresh_by_proto:
             footprints.append(old)
+    _drop_partial_user_lists(footprints)
     _checkpoint()
     # Fase 5d YA terminada: si fp_kerberos difirió kerbrute por tener credenciales aportadas
     # (has_creds=True), ahora se decide de verdad — ver _run_deferred_kerbrute_fallback. Va
@@ -27492,7 +27623,7 @@ def run_one(ip, name, args, folder=None):
     if hl:
         print(f"{C_BOLD}★ Hallazgos destacados (NSE):{C_RESET}")
         for label, line in hl:
-            print(f"    {C_YELLOW}★{C_RESET} {label}: {C_GREY}{line}{C_RESET}")
+            print(f"    {C_YELLOW}★{C_RESET} {_vis_line(label)}: {C_GREY}{_vis_line(line)}{C_RESET}")
         print()
 
     # Dominios autodescubiertos (+ el hostname del objetivo, si se dio por nombre,
@@ -27594,6 +27725,7 @@ def run_one(ip, name, args, folder=None):
                     for f in _spray_reuse:
                         f["phase"] = "creds_provided"
                         _add_creds_footprint(footprints, f)
+                    _drop_partial_user_lists(footprints)
                     render_footprint(_spray_reuse)
                 except Exception as e:
                     _phase_fail("password spraying (retroalimentación)", e, base)

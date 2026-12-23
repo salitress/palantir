@@ -24,7 +24,7 @@
 
 - **Educational mode:** every command is printed with its *why* (a `↳ why:` line on screen and in the HTML), so the report doubles as a learning aid for why each thing runs.
 
-- **`~/.palantirrc` config:** if it exists, its lines are treated as default flags (one or more per line, `#` comments) and get prepended to the CLI ones → the command line always wins. Under `sudo` it reads the real user's file. Example: a line with `--profile big --no-udp` and you always scan with that profile without repeating it.
+- **`~/.palantirrc` config:** if it exists, its lines are treated as default flags (one or more per line, `#` comments) and get prepended to the CLI ones → a value given on the command line wins. A `#` inside quotes or glued to a word (`-p Pa#ss`) is literal, not a comment. If the file can't be read in full (unclosed quotes, not UTF-8), palantir stops and names the line instead of scanning without some of your flags. Under `sudo` it reads the real user's file. Example: a line with `--profile big --no-udp` and you always scan with that profile without repeating it.
 
 - **`--resume`:** reuses the `*.xml` files already in `<outdir>/<ip>/nmap/` instead of rescanning (if the XML isn't there, it scans normally). **On top of that**, if the detected ports/services are EXACTLY the same as in the previous run's `findings.json` (and no nmap run had to actually rescan), it **doesn't repeat** footprinting (phase 5, incl. `whois`/`crt.sh`)/searchsploit (5b)/default credentials (5c) — reuses them from the previous run and says so on screen.
 

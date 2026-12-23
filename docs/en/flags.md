@@ -189,6 +189,8 @@ Linux sibling: distils a linPEAS dump (or pastes of `sudo -l`, `id`, `getcap -r 
 
 Compares two scans and prints what changed — ports/services that appeared, closed or changed version; findings added, resolved or with a different severity; and the exposure delta — then exits, without scanning anything. Each argument is a path to a `findings.json` or to a run's `<outdir>/<target>/` folder. For re-tests and campaigns: see what showed up or got closed since the previous run.
 
+If the NEW scan is incomplete (Ctrl-C, a phase that failed, a service that didn't answer…), it warns with the reason and whatever is missing is printed as «no comprobado o ya no detectado» (not checked or no longer detected) instead of «resuelto» (resolved): not showing up doesn't prove it was fixed. Complete it with `--resume` and compare again.
+
 ## Examples
 
 Run the single file directly, or install it as a `palantir` command (the repo ships a `pyproject.toml` → console script `palantir`, Python ≥3.10):

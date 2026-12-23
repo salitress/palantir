@@ -140,6 +140,8 @@ Hermano Linux: distila un volcado de linPEAS (o pegas de `sudo -l`, `id`, `getca
 
 Compara dos escaneos y muestra QUÉ CAMBIÓ — puertos/servicios que aparecieron, se cerraron o cambiaron de versión; hallazgos nuevos, resueltos o con severidad distinta; y el delta de exposición — y sale, sin escanear nada. Cada argumento es una ruta a un `findings.json` o a la carpeta `<outdir>/<objetivo>/` de un run. Para re-tests y campañas: ver qué apareció o se cerró desde el run anterior.
 
+Si el escaneo NUEVO quedó incompleto (Ctrl-C, una fase que falló, un servicio que no contestó…), avisa con el motivo y lo que falta sale como «no comprobado o ya no detectado», no como «resuelto»: que no aparezca no demuestra que se haya arreglado. Complétalo con `--resume` y vuelve a comparar.
+
 ## Ejemplos
 
 Ejecuta el fichero directamente, o instálalo como comando `palantir` (el repo trae `pyproject.toml` → console script `palantir`, Python ≥3.10):
