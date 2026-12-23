@@ -24,7 +24,17 @@ Le das una IP y te devuelve puertos, servicios, enumeración por protocolo, expl
 
 ## Índice
 
-[Empezar](#empezar) · [Cómo se ve](#cómo-se-ve) · [Qué hace](#qué-hace) · [Flags del día a día](#flags-del-día-a-día) · [Túneles](#túneles) · [Uso seguro en examen](#uso-seguro-en-examen) · [Documentación](#documentación)
+[Por qué](#por-qué) · [Empezar](#empezar) · [El informe](#el-informe) · [Qué hace, paso a paso](#qué-hace-paso-a-paso) · [Qué mira en cada servicio](#qué-mira-en-cada-servicio) · [Con una credencial](#con-una-credencial) · [Flags](#flags) · [Recetas](#recetas) · [Túneles](#túneles) · [Uso seguro en examen](#uso-seguro-en-examen) · [Requisitos](#requisitos) · [Trucos](#trucos) · [Documentación](#documentación)
+
+## Por qué
+
+El recon de un laboratorio suele acabar igual: decenas de comandos de `nmap`, `nxc` y `ffuf` copiados de una chuleta y retecleados en cada máquina. Es fácil saltarse uno, y es difícil saber después qué se probó.
+
+`palantir` hace esa parte repetitiva por ti y se para donde empieza la explotación. A cambio te da tres cosas:
+
+- **Orden:** siempre las mismas comprobaciones, en el mismo orden.
+- **Memoria:** todo lo que se lanzó, con su salida, queda en el informe.
+- **Honestidad:** si algo no se pudo comprobar, lo dice en vez de darlo por limpio.
 
 ## Empezar
 
@@ -40,14 +50,16 @@ Lánzalo contra tu objetivo:
 sudo palantir 10.129.21.27
 ```
 
-Con eso ya hace el recon completo. Los resultados quedan en `~/htb/<ip>/`.
+Eso ya es el recon completo, sin más opciones. Los resultados quedan en `~/htb/<ip>/`.
 
-- **¿Te faltan herramientas?** Añade `--install-missing` y las instala.
+- **El objetivo** puede ser una IP, un rango, un CIDR, un nombre o un fichero con varios (`--targets`).
+- **¿Te faltan herramientas?** Te avisa antes de empezar y te deja instalarlas, seguir sin ellas o parar. Con `--install-missing` las instala sin preguntar.
 - **¿Sin `sudo`?** También funciona, pero más lento y sin UDP.
+- **¿Tienes prisa?** Con `--top` mira solo los 1000 puertos más comunes.
 
-## Cómo se ve
+## El informe
 
-### En la consola
+### Resumen en la consola
 
 Al terminar, te resume lo más útil y te dice por dónde empezar.
 
@@ -59,6 +71,25 @@ Hallazgos arriba, luego lo que se lanzó y su salida, y al final los siguientes 
 
 ![Sección SMB del informe: hallazgos, comando lanzado, salida y siguientes pasos](img/report-protocol.png)
 
+### Cómo leerlo
+
+| Lo que ves | Qué significa |
+|---|---|
+| **Quick wins** | Lo más aprovechable de todo el escaneo. Empieza por aquí. |
+| **Severidad** | Cuánto daño podría hacer: crítica, alta, media o info. |
+| **Confirmado** | palantir lo ha visto de primera mano. |
+| **Inferido** | Lo deduce de otra cosa que sí ha visto. |
+| **Heurístico** | Coincide con un patrón. Compruébalo tú antes de fiarte. |
+| **·dirigido** / **·genérico** | El comando va a por ese hallazgo, o es un paso habitual de ese protocolo. |
+| **MANUAL** / **PLANTILLA** | Léelo antes de lanzarlo, o rellena primero los huecos. |
+| **Postura 0–100** | Una orientación para priorizar. No significa que la máquina esté comprometida. |
+
+Al final hay una lista de **lo que no se comprobó y por qué**. Pocos hallazgos no quiere decir que el objetivo esté limpio.
+
+### Se llena mientras trabaja
+
+El informe aparece antes de empezar el fuzzing web, que es lo más lento. Déjalo abierto: se recarga solo y va sumando cada ruta y subdominio nuevos. Si cortas con `Ctrl-C`, conservas lo encontrado.
+
 ### En el móvil
 
 El índice se convierte en un menú y las tarjetas se recolocan.
@@ -69,63 +100,196 @@ El índice se convierte en un menú y las tarjetas se recolocan.
 
 | Fichero | Para qué |
 |---|---|
-| `report.html` | El informe de las capturas. Se va llenando mientras el fuzzing sigue en marcha. |
+| `report.html` | El informe de las capturas. Un solo fichero, funciona sin conexión. |
 | `report.md` | Lo mismo en Markdown, para tus notas o el writeup. |
-| `findings.json` | Todo en JSON, para procesarlo o comparar dos escaneos con `--diff`. |
+| `findings.json` | Todo en JSON, para procesarlo o comparar dos escaneos. |
+| `nmap/` | Los resultados originales de `nmap`. |
+| `loot/` | Lo descargado de las carpetas SMB que se podían leer. |
 
-## Qué hace
+## Qué hace, paso a paso
 
-| Paso | Qué obtienes |
+### 1. Encuentra los puertos
+
+- En un rango, primero mira qué máquinas están encendidas y descarta el resto.
+- Barre los 65535 puertos TCP y, con `sudo`, los UDP importantes (SNMP, TFTP, NTP, IPMI, DNS).
+
+### 2. Identifica los servicios
+
+- Saca versiones y lanza una selección de scripts seguros de `nmap`.
+- Después lanza aparte los scripts `vuln`, que buscan fallos conocidos. Nunca los de denegación de servicio. Se quitan con `--no-aggressive`.
+- Pregunta por su cuenta a cada puerto, por si `nmap` lo dejó como desconocido.
+
+### 3. Enumera cada protocolo
+
+- Hace lo que harías a mano en cada servicio: sesión anónima, listados, usuarios, configuración.
+- Solo lee, y prueba cada cuenta por defecto una única vez.
+- El detalle está en [qué mira en cada servicio](#qué-mira-en-cada-servicio).
+
+### 4. Busca exploits y CVE
+
+- Cruza cada versión con tu copia local de exploit-db (`searchsploit`), sin conexión.
+- Con `--cve` pregunta además a la base del NVD, que trae la puntuación oficial y dice si tu versión está dentro del rango afectado.
+- Coincidir en versión no es ser vulnerable: verifica cada resultado a mano.
+
+### 5. Prueba credenciales de fábrica
+
+- Una lista corta por servicio, un intento por pareja. No es fuerza bruta.
+- Un acceso solo cuenta si se confirma con una operación real, como un `SELECT 1`.
+
+### 6. Explora la web
+
+- Busca directorios y ficheros con `ffuf`, con las extensiones que encajan con ese servidor.
+- Saca los dominios de certificados y redirecciones, y prueba subdominios.
+- Vuelve a buscar dentro de cada subdominio confirmado.
+- `--nikto`, `--cms-scan`, `--crawl` y `--nuclei` añaden escáneres más lentos. Vienen apagados.
+
+### 7. Reutiliza lo que descubre
+
+- Un nombre que sale en un certificado sirve para el fuzzing web.
+- Una contraseña encontrada en un servicio se prueba en los demás, con un solo intento por servicio.
+- Cuando varios fallos de Active Directory encajan, dibuja el camino más corto como una lista de pasos para que los sigas tú.
+
+Con todos los matices, en [fases](docs/es/fases.md).
+
+## Qué mira en cada servicio
+
+| Servicio | Qué comprueba |
 |---|---|
-| **1. Puertos y servicios** | Barrido completo con `nmap`, versiones, scripts de comprobación (también los `vuln`) y UDP. |
-| **2. Enumeración por protocolo** | SMB, LDAP, Kerberos, web, bases de datos, DNS, SNMP, NFS y más, solo con lectura y credenciales por defecto. |
-| **3. Exploits y CVE** | `searchsploit` sin conexión y, si lo pides con `--cve`, la base del NVD. |
-| **4. Credenciales** | Prueba las de fábrica y reutiliza las que tú aportes en todos los servicios. |
-| **5. Web** | Directorios, ficheros y subdominios con `ffuf`. |
-| **6. Informe** | Hallazgos por severidad, con su confianza y lo que **no** se pudo comprobar. |
+| **SMB / RPC** | Sesión nula, carpetas legibles, usuarios y grupos, firma SMB. Busca secretos dentro de los ficheros que puede leer. |
+| **LDAP** | Acceso anónimo, dominio, relaciones de confianza y cuota de equipos. |
+| **Kerberos** | Confirma si es un controlador de dominio y qué usuarios existen, sin bloquear cuentas. |
+| **Web / IIS** | Tecnologías, cortafuegos web, ficheros sensibles expuestos y cabeceras que faltan. |
+| **FTP** | Acceso anónimo, listado y fallos conocidos de la versión. |
+| **SSH** | Algoritmos débiles y fallos conocidos de la versión. |
+| **WinRM, RDP, VNC, WMI** | Acceso con las cuentas por defecto. |
+| **MSSQL, MySQL, PostgreSQL, Oracle** | Cuentas de fábrica y versión. |
+| **Redis, Elasticsearch, CouchDB, Memcached** | Si dejan entrar sin contraseña. |
+| **DNS** | Transferencia de zona y protección del correo. Con un dominio, también WHOIS, certificados públicos y DNS pasivo. |
+| **SNMP** | Comunidades por defecto e información del sistema. |
+| **NFS / rsync** | Qué carpetas se comparten y con qué permisos. |
+| **SMTP, IMAP, POP3** | Usuarios, reenvío abierto y correo sin cifrar. |
+| **MongoDB, Cassandra, Docker, distccd, X11, git, CUPS, Finger, SIP, IPMI…** | Accesos sin autenticar y siguientes pasos. |
 
-El detalle está en [fases](docs/es/fases.md) y en [protocolos](docs/es/protocolos.md).
+Qué lanza exactamente en cada uno, en [protocolos](docs/es/protocolos.md).
 
-## Flags del día a día
+## Con una credencial
+
+Si ya tienes un usuario, dáselo y lo prueba en todos los servicios. Con `--resume` no repite el escaneo:
+
+```bash
+sudo palantir 10.129.21.27 --resume -u usuario -p 'contraseña'
+```
+
+- **Donde entra, enumera más:** carpetas, usuarios, grupos, bases de datos y, en un dominio, permisos, delegaciones, certificados y objetos borrados.
+- **Guarda los hashes** de las cuentas de dominio que se pueden crackear sin conexión, con el comando para hacerlo.
+- **Lo nuevo se reaprovecha:** cada credencial que aparece se prueba en el resto, con límites para que no se convierta en un ataque de contraseñas.
+- **¿Tienes un hash?** Usa `-H` en lugar de `-p`.
+- **¿Varias parejas?** `--creds-file` lee un fichero con `usuario:contraseña` por línea.
+- **¿Listas de usuarios y contraseñas?** `-U` y `-P` las cruzan. Ojo: eso puede bloquear cuentas; con listas grandes te avisa y pide confirmación.
+- **¿Vas a compartir el informe?** `--hide-secrets` tapa la contraseña que diste. Las que encuentra palantir siguen a la vista.
+
+## Flags
+
+Las que más se usan. Todas, por temas, en [flags](docs/es/flags.md).
 
 | Flag | Para qué |
 |---|---|
-| `--top` | Solo los 1000 puertos más comunes. Un primer vistazo rápido. |
+| **Escaneo** | |
+| `--top` | Solo los 1000 puertos más comunes. |
 | `--port PUERTOS` | Cuando ya sabes qué puerto mirar. |
-| `--resume` | Retoma un escaneo anterior sin repetir lo que ya está hecho. |
-| `-u USUARIO -p CLAVE` | Reutiliza una credencial en todos los servicios (`-H` para un hash). |
-| `--vhost DOMINIO` | Busca subdominios de ese dominio. |
-| `--tunnel` | Escanea a través de un pivot sin perder puertos. |
-| `--no-aggressive` | Sin los scripts `vuln` ni la enumeración profunda: más rápido y silencioso. |
+| `--no-aggressive` | Sin scripts `vuln` ni enumeración profunda. |
 | `--stealth` | Más lento y menos ruidoso. |
+| `--tunnel` | Escanea a través de un pivot sin perder puertos. |
 | `--jobs N` | Varios objetivos a la vez. |
+| **Web** | |
+| `--vhost DOMINIO` | Busca subdominios de ese dominio. |
+| `--vhost-names LISTA` | Comprueba directamente los que ya conoces. |
+| `--profile quick\|medium\|big` | Tamaño de los diccionarios. Por defecto, `big`. |
+| `--proxy URL` | Pasa el fuzzing por Burp u otro proxy. |
+| **Credenciales** | |
+| `-u` / `-p` / `-H` | Usuario, contraseña o hash. |
+| `--default-creds` | Solo credenciales de fábrica, nada más. |
+| `--spray CLAVE` | Prueba una contraseña en todos los usuarios descubiertos. Puede bloquear cuentas. |
+| **SMB** | |
+| `--loot MB` | Tamaño máximo de cada fichero que descarga. Por defecto, 2 MB. |
+| `--no-loot` | No descarga nada de las carpetas SMB. |
+| **Resultados** | |
+| `--resume` | Retoma un escaneo anterior sin repetir lo que ya está hecho. |
+| `-o CARPETA` | Dónde guardar los resultados. Por defecto, `~/htb`. |
+| `--add-hosts` | Añade los dominios a `/etc/hosts` sin preguntar. |
 
-La tabla completa y más ejemplos, en [flags](docs/es/flags.md).
+## Recetas
+
+| Quiero… | Comando |
+|---|---|
+| Un primer vistazo rápido | `sudo palantir 10.129.21.27 --top --no-udp` |
+| Escanear sin tocar la web | `sudo palantir 10.129.21.27 --no-fuzz` |
+| Una red entera, de 4 en 4 | `sudo palantir 10.129.21.0/24 --jobs 4` |
+| Subdominios en un puerto concreto | `sudo palantir 10.129.21.27 --port 8080 --vhost ejemplo.htb` |
+| Solo credenciales de fábrica | `sudo palantir 10.129.21.27 --default-creds` |
+| Todos los escáneres web | `sudo palantir 10.129.21.27 --nikto --cms-scan --crawl --nuclei` |
+| Menos ruido y pasando por Burp | `sudo palantir 10.129.21.27 --stealth --proxy http://127.0.0.1:8080` |
+| Comparar dos escaneos | `palantir --diff ANTERIOR NUEVO` |
 
 ## Túneles
 
-Con ligolo-ng o sshuttle, lánzalo normal y añade `--tunnel`:
+`--tunnel` baja el ritmo para no saturar el pivot, que es lo que hace que se pierdan puertos. No crea el túnel: ese lo pones tú.
 
-```bash
-sudo palantir 172.16.119.7 --tunnel
-```
+| Tu túnel | Cómo lanzarlo | UDP |
+|---|---|---|
+| **ligolo-ng** | `sudo palantir 172.16.119.7 --tunnel` | A veces |
+| **sshuttle** | `sudo palantir 172.16.119.7 --tunnel` | Solo DNS |
+| **chisel, `ssh -D`** (SOCKS) | `proxychains palantir 172.16.119.7 --tunnel` | Casi nunca |
 
-Con un túnel SOCKS (chisel, `ssh -D`), ponle `proxychains` delante:
+- **Paciencia:** el barrido completo por ligolo-ng tarda unos 6 o 7 minutos por máquina. Con `--top` baja a uno.
+- **De uno en uno:** no lo mezcles con `--jobs`, porque todos comparten el mismo túnel.
 
-```bash
-proxychains palantir 172.16.119.7 --tunnel
-```
-
-Qué funciona con cada tipo de túnel y cuánto tarda, en [pivoting](docs/es/pivoting.md).
+Más detalle, en [pivoting](docs/es/pivoting.md).
 
 ## Uso seguro en examen
 
-- **Enumera, no explota.** Por defecto no lanza ningún exploit.
-- **Los pasos activos son tuyos.** Los deja como comandos para copiar y nunca los ejecuta solo.
-- **Ojo con `--nuclei`.** Viene apagado: algunas plantillas de la comunidad llegan a ejecutar la prueba de concepto.
-- **Con una credencial de administrador que tú aportes**, sí lee secretos que esa cuenta ya puede ver.
+| Cuándo | Qué |
+|---|---|
+| **Lo hace solo** | Escanear (también con los scripts `vuln` de `nmap`), enumerar en modo lectura, probar una vez las cuentas de fábrica, buscar exploits por versión y hacer fuzzing web. |
+| **Solo si lo pides** | `--spray`, cruzar listas con `-U` y `-P`, `--nuclei`, `--nikto`, `--cms-scan`, `--crawl` y `--cve`. |
+| **Nunca lo hace** | Lanzar un exploit, suplantar a un usuario, pedir certificados o volcar el dominio entero. Te deja el comando y decides tú. |
 
-Antes de un examen, lee los [casos límite, uno a uno](docs/es/examen.md) y comprueba las normas vigentes.
+Tres cosas que conviene saber antes:
+
+- **`--nuclei`:** algunas plantillas de la comunidad llegan a ejecutar la prueba de concepto. Revísalas o no lo uses.
+- **Con una credencial tuya con permisos altos**, sí lee secretos que esa cuenta ya puede ver, como las contraseñas guardadas en la máquina. Si la cuenta puede replicar el dominio, lee un único hash (`krbtgt`), nunca todos.
+- **En tu propio equipo** puede ajustar `/etc/krb5.conf` (con copia de seguridad) y el reloj, porque Kerberos lo necesita.
+
+Los casos límite, uno a uno, están en [examen](docs/es/examen.md). Comprueba siempre las normas vigentes.
+
+## Requisitos
+
+Python 3.10 o superior y `nmap`. Lo demás es opcional: si falta, esa parte se salta y el informe lo dice.
+
+| Para… | Herramientas |
+|---|---|
+| **Windows y Active Directory** | `netexec`, `smbclient`, `rpcclient`, `enum4linux-ng`, `impacket`, `ldapsearch`, `kerbrute`, `certipy`, `adidnsdump` |
+| **Web** | `ffuf` con `seclists`, `whatweb`, `wafw00f` |
+| **Escáneres web opcionales** | `nikto`, `wpscan`, `joomscan`, `droopescan`, `katana`, `nuclei` |
+| **Exploits** | `searchsploit` (paquete `exploitdb`) |
+| **Red y DNS** | `dig`, `whois`, `showmount`, `snmpwalk`, `onesixtyone`, `crt.sh` |
+| **Bases de datos** | Los clientes `mysql`, `psql`, `redis-cli` y `odat` |
+
+En Kali, casi todo viene de serie. Para ver qué te falta, sin escanear nada:
+
+```bash
+palantir --check-tools
+```
+
+Cómo instalar las que no están en `apt`, en [requisitos](docs/es/requisitos.md).
+
+## Trucos
+
+- **Tus opciones de siempre:** escríbelas en `~/.palantirrc` y se aplican solas. Lo que pongas en la línea de comandos manda.
+- **No pises un escaneo:** si la carpeta ya tiene resultados y olvidas `--resume`, te pregunta antes de borrar nada.
+- **Después de entrar:** `--winpeas` y `--linpeas` leen un volcado que ya tengas guardado y se quedan con lo importante, sin conectarse a nada.
+- **¿Parece colgado?** `-v` enseña cada comando y su salida en directo.
+- **¿Funciona todo?** `--selftest` ejecuta sus propias pruebas sin tocar la red.
 
 ## Documentación
 

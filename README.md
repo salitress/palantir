@@ -24,7 +24,17 @@ Give it an IP and you get ports, services, per-protocol enumeration, known explo
 
 ## Contents
 
-[Quick start](#quick-start) · [What it looks like](#what-it-looks-like) · [What it does](#what-it-does) · [Everyday flags](#everyday-flags) · [Tunnels](#tunnels) · [Safe for exam use](#safe-for-exam-use) · [Documentation](#documentation)
+[Why](#why) · [Quick start](#quick-start) · [The report](#the-report) · [What it does, step by step](#what-it-does-step-by-step) · [What it checks on each service](#what-it-checks-on-each-service) · [With a credential](#with-a-credential) · [Flags](#flags) · [Recipes](#recipes) · [Tunnels](#tunnels) · [Safe for exam use](#safe-for-exam-use) · [Requirements](#requirements) · [Tips](#tips) · [Documentation](#documentation)
+
+## Why
+
+Recon on a lab box tends to end the same way: dozens of `nmap`, `nxc` and `ffuf` commands copied from a cheat sheet and retyped for every machine. It's easy to skip one, and hard to know afterwards what was tried.
+
+`palantir` does that repetitive part for you and stops where exploitation starts. In return you get three things:
+
+- **Order:** always the same checks, in the same order.
+- **Memory:** everything that ran, with its output, ends up in the report.
+- **Honesty:** if something couldn't be checked, it says so instead of calling it clean.
 
 ## Quick start
 
@@ -40,14 +50,16 @@ Run it against your target:
 sudo palantir 10.129.21.27
 ```
 
-That alone does the full recon. Results go to `~/htb/<ip>/`.
+That's already the full recon, no other options needed. Results go to `~/htb/<ip>/`.
 
-- **Missing tools?** Add `--install-missing` and it installs them.
+- **The target** can be an IP, a range, a CIDR, a hostname or a file with several (`--targets`).
+- **Missing tools?** It warns you before starting and lets you install them, go on without them or stop. With `--install-missing` it installs them without asking.
 - **No `sudo`?** It still works, just slower and without UDP.
+- **In a hurry?** With `--top` it only looks at the 1000 most common ports.
 
-## What it looks like
+## The report
 
-### In the console
+### Summary in the console
 
 When it finishes, it sums up the most useful findings and tells you where to start.
 
@@ -59,6 +71,25 @@ Findings first, then what was run and its output, and the next steps at the end.
 
 ![SMB section of the report: findings, command run, output and next steps](img/report-protocol.png)
 
+### How to read it
+
+| What you see | What it means |
+|---|---|
+| **Quick wins** | The most useful findings of the whole scan. Start here. |
+| **Severity** | How much damage it could do: critical (*crítica*), high (*alta*), medium (*media*) or info. |
+| **Confirmed** (*confirmado*) | palantir saw it first-hand. |
+| **Inferred** (*inferido*) | It follows from something else it did see. |
+| **Heuristic** (*heurístico*) | It matches a pattern. Check it yourself before trusting it. |
+| **·dirigido** / **·genérico** | The command targets that finding, or it's a usual step for that protocol. |
+| **MANUAL** / **PLANTILLA** | Read it before running it, or fill in the blanks first. |
+| **Posture 0–100** | A rough guide to help you prioritize. It doesn't mean the machine is compromised. |
+
+At the end there's a list of **what wasn't checked and why**. Few findings doesn't mean the target is clean.
+
+### It fills up as it works
+
+The report shows up before web fuzzing starts, which is the slowest part. Leave it open: it reloads by itself and keeps adding every new path and subdomain. If you stop it with `Ctrl-C`, you keep what it found.
+
 ### On your phone
 
 The index becomes a menu and the cards rearrange themselves.
@@ -69,63 +100,196 @@ The index becomes a menu and the cards rearrange themselves.
 
 | File | What it's for |
 |---|---|
-| `report.html` | The report in the screenshots. It fills up while fuzzing is still running. |
+| `report.html` | The report in the screenshots. A single file that works offline. |
 | `report.md` | The same in Markdown, for your notes or writeup. |
-| `findings.json` | Everything as JSON, to process it or compare two scans with `--diff`. |
+| `findings.json` | Everything as JSON, to process it or compare two scans. |
+| `nmap/` | The original `nmap` results. |
+| `loot/` | What it downloaded from the SMB shares it could read. |
 
-## What it does
+## What it does, step by step
 
-| Step | What you get |
+### 1. Finds the ports
+
+- On a range, it first checks which machines are up and drops the rest.
+- It sweeps all 65535 TCP ports and, with `sudo`, the UDP ones that matter (SNMP, TFTP, NTP, IPMI, DNS).
+
+### 2. Identifies the services
+
+- It gets versions and runs a selection of safe `nmap` scripts.
+- Then it runs the `vuln` scripts separately, which look for known flaws. Never the denial-of-service ones. Turn them off with `--no-aggressive`.
+- It also asks each port directly, in case `nmap` left it as unknown.
+
+### 3. Enumerates each protocol
+
+- It does what you'd do by hand on each service: anonymous session, listings, users, configuration.
+- It only reads, and it tries each default account just once.
+- The detail is in [what it checks on each service](#what-it-checks-on-each-service).
+
+### 4. Looks for exploits and CVEs
+
+- It matches each version against your local copy of exploit-db (`searchsploit`), offline.
+- With `--cve` it also asks the NVD database, which brings the official score and says whether your version is within the affected range.
+- A matching version doesn't make it vulnerable: check each result by hand.
+
+### 5. Tries factory credentials
+
+- A short list per service, one attempt per pair. It isn't brute force.
+- A login only counts if a real operation confirms it, such as a `SELECT 1`.
+
+### 6. Explores the web
+
+- It looks for directories and files with `ffuf`, using the extensions that fit that server.
+- It takes domains from certificates and redirects, and tries subdomains.
+- It searches again inside each confirmed subdomain.
+- `--nikto`, `--cms-scan`, `--crawl` and `--nuclei` add slower scanners. They're off by default.
+
+### 7. Reuses what it finds
+
+- A name found in a certificate is used for web fuzzing.
+- A password found on one service is tried on the others, with a single attempt per service.
+- When several Active Directory flaws fit together, it lays out the shortest path as a list of steps for you to follow.
+
+With all the nuances, in [phases](docs/en/phases.md).
+
+## What it checks on each service
+
+| Service | What it checks |
 |---|---|
-| **1. Ports and services** | Full `nmap` sweep, versions, checking scripts (the `vuln` ones too) and UDP. |
-| **2. Per-protocol enumeration** | SMB, LDAP, Kerberos, web, databases, DNS, SNMP, NFS and more, using only reads and default credentials. |
-| **3. Exploits and CVEs** | `searchsploit` offline and, if you ask with `--cve`, the NVD database. |
-| **4. Credentials** | Tries the factory ones and reuses the ones you provide across every service. |
-| **5. Web** | Directories, files and subdomains with `ffuf`. |
-| **6. Report** | Findings by severity, with their confidence and what could **not** be checked. |
+| **SMB / RPC** | Null session, readable shares, users and groups, SMB signing. Looks for secrets inside the files it can read. |
+| **LDAP** | Anonymous access, domain, trusts and machine account quota. |
+| **Kerberos** | Confirms whether it's a domain controller and which users exist, without locking accounts. |
+| **Web / IIS** | Technologies, web firewall, exposed sensitive files and missing headers. |
+| **FTP** | Anonymous access, listing and known flaws for the version. |
+| **SSH** | Weak algorithms and known flaws for the version. |
+| **WinRM, RDP, VNC, WMI** | Access with the default accounts. |
+| **MSSQL, MySQL, PostgreSQL, Oracle** | Factory accounts and version. |
+| **Redis, Elasticsearch, CouchDB, Memcached** | Whether they let you in without a password. |
+| **DNS** | Zone transfer and email protection. With a domain, also WHOIS, public certificates and passive DNS. |
+| **SNMP** | Default communities and system information. |
+| **NFS / rsync** | Which folders are shared and with what permissions. |
+| **SMTP, IMAP, POP3** | Users, open relay and unencrypted mail. |
+| **MongoDB, Cassandra, Docker, distccd, X11, git, CUPS, Finger, SIP, IPMI…** | Unauthenticated access and next steps. |
 
-The detail is in [phases](docs/en/phases.md) and [protocols](docs/en/protocols.md).
+Exactly what it runs on each one is in [protocols](docs/en/protocols.md).
 
-## Everyday flags
+## With a credential
+
+If you already have a user, hand it over and it tries it on every service. With `--resume` it doesn't repeat the scan:
+
+```bash
+sudo palantir 10.129.21.27 --resume -u user -p 'password'
+```
+
+- **Where it gets in, it enumerates more:** shares, users, groups, databases and, on a domain, permissions, delegations, certificates and deleted objects.
+- **It saves the hashes** of the domain accounts that can be cracked offline, with the command to do it.
+- **New ones are reused:** every credential that turns up is tried on the rest, with limits so it never becomes a password attack.
+- **Got a hash?** Use `-H` instead of `-p`.
+- **Several pairs?** `--creds-file` reads a file with one `user:password` per line.
+- **Lists of users and passwords?** `-U` and `-P` cross them. Careful: that can lock accounts; with large lists it warns you and asks for confirmation.
+- **Sharing the report?** `--hide-secrets` masks the password you gave. The ones palantir finds stay visible.
+
+## Flags
+
+The ones you'll use most. All of them, by topic, are in [flags](docs/en/flags.md).
 
 | Flag | What it's for |
 |---|---|
-| `--top` | Only the 1000 most common ports. A quick first look. |
+| **Scanning** | |
+| `--top` | Only the 1000 most common ports. |
 | `--port PORTS` | When you already know which port to look at. |
-| `--resume` | Picks up an earlier scan without repeating what's done. |
-| `-u USER -p PASS` | Reuses a credential across every service (`-H` for a hash). |
-| `--vhost DOMAIN` | Looks for subdomains of that domain. |
-| `--tunnel` | Scans through a pivot without losing ports. |
-| `--no-aggressive` | Skips the `vuln` scripts and the deep enumeration: faster and quieter. |
+| `--no-aggressive` | No `vuln` scripts and no deep enumeration. |
 | `--stealth` | Slower and quieter. |
+| `--tunnel` | Scans through a pivot without losing ports. |
 | `--jobs N` | Several targets at once. |
+| **Web** | |
+| `--vhost DOMAIN` | Looks for subdomains of that domain. |
+| `--vhost-names LIST` | Goes straight to the ones you already know. |
+| `--profile quick\|medium\|big` | Wordlist size. Default: `big`. |
+| `--proxy URL` | Sends the fuzzing through Burp or another proxy. |
+| **Credentials** | |
+| `-u` / `-p` / `-H` | User, password or hash. |
+| `--default-creds` | Factory credentials only, nothing else. |
+| `--spray PASS` | Tries one password on every user it discovered. Can lock accounts. |
+| **SMB** | |
+| `--loot MB` | Maximum size of each file it downloads. Default: 2 MB. |
+| `--no-loot` | Downloads nothing from the SMB shares. |
+| **Results** | |
+| `--resume` | Picks up an earlier scan without repeating what's done. |
+| `-o FOLDER` | Where to store results. Default: `~/htb`. |
+| `--add-hosts` | Adds the domains to `/etc/hosts` without asking. |
 
-The full table and more examples are in [flags](docs/en/flags.md).
+## Recipes
+
+| I want… | Command |
+|---|---|
+| A quick first look | `sudo palantir 10.129.21.27 --top --no-udp` |
+| To scan without touching the web | `sudo palantir 10.129.21.27 --no-fuzz` |
+| A whole network, 4 at a time | `sudo palantir 10.129.21.0/24 --jobs 4` |
+| Subdomains on a specific port | `sudo palantir 10.129.21.27 --port 8080 --vhost example.htb` |
+| Factory credentials only | `sudo palantir 10.129.21.27 --default-creds` |
+| Every web scanner | `sudo palantir 10.129.21.27 --nikto --cms-scan --crawl --nuclei` |
+| Less noise, going through Burp | `sudo palantir 10.129.21.27 --stealth --proxy http://127.0.0.1:8080` |
+| To compare two scans | `palantir --diff OLD NEW` |
 
 ## Tunnels
 
-With ligolo-ng or sshuttle, run it as usual and add `--tunnel`:
+`--tunnel` slows down so it doesn't flood the pivot, which is what makes ports go missing. It doesn't create the tunnel: you set that up.
 
-```bash
-sudo palantir 172.16.119.7 --tunnel
-```
+| Your tunnel | How to run it | UDP |
+|---|---|---|
+| **ligolo-ng** | `sudo palantir 172.16.119.7 --tunnel` | Sometimes |
+| **sshuttle** | `sudo palantir 172.16.119.7 --tunnel` | DNS only |
+| **chisel, `ssh -D`** (SOCKS) | `proxychains palantir 172.16.119.7 --tunnel` | Hardly ever |
 
-With a SOCKS tunnel (chisel, `ssh -D`), put `proxychains` in front:
+- **Be patient:** the full sweep over ligolo-ng takes about 6 or 7 minutes per machine. With `--top` it drops to one.
+- **One at a time:** don't mix it with `--jobs`, because they all share the same tunnel.
 
-```bash
-proxychains palantir 172.16.119.7 --tunnel
-```
-
-What works with each kind of tunnel, and how long it takes, is in [pivoting](docs/en/pivoting.md).
+More detail in [pivoting](docs/en/pivoting.md).
 
 ## Safe for exam use
 
-- **It enumerates, it doesn't exploit.** By default it runs no exploit at all.
-- **Active steps are yours.** It leaves them as commands to copy and never runs them itself.
-- **Watch out for `--nuclei`.** It's off by default: some community templates go as far as running the proof of concept.
-- **With an administrator credential you provide**, it does read secrets that account can already see.
+| When | What |
+|---|---|
+| **Does on its own** | Scan (including `nmap`'s `vuln` scripts), enumerate by reading, try the factory accounts once, look up exploits by version and fuzz the web. |
+| **Only if you ask** | `--spray`, crossing lists with `-U` and `-P`, `--nuclei`, `--nikto`, `--cms-scan`, `--crawl` and `--cve`. |
+| **Never does** | Launch an exploit, impersonate a user, request certificates or dump the whole domain. It leaves you the command and you decide. |
 
-Before an exam, read the [edge cases, one by one](docs/en/exam.md) and check the current rules.
+Three things worth knowing beforehand:
+
+- **`--nuclei`:** some community templates go as far as running the proof of concept. Review them or don't use it.
+- **With a high-privilege credential of yours**, it does read secrets that account can already see, such as the passwords stored on the machine. If the account can replicate the domain, it reads a single hash (`krbtgt`), never all of them.
+- **On your own machine** it may adjust `/etc/krb5.conf` (with a backup) and the clock, because Kerberos needs it.
+
+The edge cases, one by one, are in [exam](docs/en/exam.md). Always check the current rules.
+
+## Requirements
+
+Python 3.10 or later and `nmap`. Everything else is optional: if it's missing, that part is skipped and the report says so.
+
+| For… | Tools |
+|---|---|
+| **Windows and Active Directory** | `netexec`, `smbclient`, `rpcclient`, `enum4linux-ng`, `impacket`, `ldapsearch`, `kerbrute`, `certipy`, `adidnsdump` |
+| **Web** | `ffuf` with `seclists`, `whatweb`, `wafw00f` |
+| **Optional web scanners** | `nikto`, `wpscan`, `joomscan`, `droopescan`, `katana`, `nuclei` |
+| **Exploits** | `searchsploit` (the `exploitdb` package) |
+| **Network and DNS** | `dig`, `whois`, `showmount`, `snmpwalk`, `onesixtyone`, `crt.sh` |
+| **Databases** | The `mysql`, `psql`, `redis-cli` and `odat` clients |
+
+On Kali, most of it ships by default. To see what you're missing, without scanning anything:
+
+```bash
+palantir --check-tools
+```
+
+How to install the ones that aren't in `apt` is in [requirements](docs/en/requirements.md).
+
+## Tips
+
+- **Your usual options:** write them in `~/.palantirrc` and they apply on their own. Whatever you put on the command line wins.
+- **Don't overwrite a scan:** if the folder already has results and you forget `--resume`, it asks before deleting anything.
+- **After you get in:** `--winpeas` and `--linpeas` read a dump you already saved and keep what matters, without connecting to anything.
+- **Looks stuck?** `-v` shows every command and its output live.
+- **Is everything working?** `--selftest` runs its own tests without touching the network.
 
 ## Documentation
 
