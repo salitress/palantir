@@ -754,6 +754,179 @@ def _selftest_informe():
 
 def _selftest_parsers():
     """Regresiones de salidas de NetExec, LDIF, linPEAS/winPEAS y comandos sugeridos."""
+    import contextlib
+    import io
+    import tempfile
+
+    @contextlib.contextmanager
+    def _patched(**fakes):
+        _real = {k: globals()[k] for k in fakes}
+        globals().update(fakes)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as _buf:
+                yield _buf
+        finally:
+            globals().update(_real)
+
+    # parsers-1: '(ALL : ALL) ALL' no tapa la regla NOPASSWD (offline y por SSH).
+    _both = "User bob may run:\n    (ALL : ALL) ALL\n    (root) NOPASSWD: /usr/bin/find\n"
+    _na = "    (root) NOPASSWD: ALL\n    (root) NOPASSWD: /usr/bin/find\n"
+    _lp = _linpeas_findings(_both)
+    assert any("NOPASSWD en binario" in t and "find" in t and "sudo -n" in t for _, t in _lp["findings"]), _lp["findings"]
+    assert any("sudo para TODO" in t for _, t in _lp["findings"])
+    assert "find" in _lp["next"][0] and any(n.startswith("sudo -i") for n in _lp["next"][1:]), _lp["next"]
+    assert not any("binario" in t for _, t in _linpeas_findings(_na)["findings"])
+    for _sudo, _bin in ((_both, True), (_na, False)):
+        _sr = _fp("ssh", "x", [22])
+        with _patched(_sshpass_bin=lambda: "sshpass",
+                      run_capture=lambda cmd, _s=_sudo, **kw: (0, "__PALANTIR_SUDO__\n" + _s)):
+            _ssh_post_enum(_sr, "10.0.0.1", 22, "bob", "pw")
+        assert any("binario" in t and "find" in t for _, t in _sr["findings"]) is _bin, _sr["findings"]
+        assert any("TODOS" in t for _, t in _sr["findings"])
+
+    # parsers-2: la etiqueta NOPASSWD:/PASSWD: de sudoers no es un secreto ni agota el cupo.
+    assert _loot_grep("    (root) NOPASSWD: /usr/bin/find\n    (ALL) NOPASSWD: ALL\n"
+                      "    (root) NOPASSWD: SETENV: /usr/bin/env\n    (ALL) PASSWD: ALL\n") == []
+    _many = "".join(f"    (root) NOPASSWD: /usr/bin/t{i}\n" for i in range(9)) + "DB_PASSWORD=Sup3rS3cret!\n"
+    assert any("Sup3rS3cret" in v for _, v in _loot_grep(_many))
+    assert _loot_grep("PASSWD: hunter2")
+    assert _loot_grep("(root) NOPASSWD: /usr/bin/sshpass -p hunter2 ssh x")
+
+    # parsers-3: nxc --users con el nombre ENTERO (espacio, apóstrofo, acento); sin inventar 'John'.
+    _pre = "SMB 10.0.0.1 445 DC01 "
+    _rows = ["-Username-                    -Last PW Set-       -BadPW- -Description-",
+             "John Smith                    2024-01-01 10:00:00 0       x",
+             "josé.garcía                   2024-01-01 10:00:00 0",
+             "o'brien                       <never>             0",
+             "Ana María                     2025-04-28 14       0",
+             "WS 01$                        <never>             0",
+             "Total records returned: 4",
+             "Domain Admins", "svc_sql"]
+    assert _parse_nxc_userlist("".join(_pre + r + "\n" for r in _rows)) == [
+        "John Smith", "josé.garcía", "o'brien", "Ana María", "Domain Admins", "svc_sql"]
+    assert _parse_kerbrute_spray("[+] VALID LOGIN:\t John Smith@corp.local:Welcome1\n") == ["John Smith"]
+
+    # parsers-4: LDIF en base64 decodificado y nombres con espacio enteros.
+    _b64 = base64.b64encode("PEÑA01$".encode()).decode()
+    _ldif = f"dn: CN=a\nsAMAccountName:: {_b64}\n\ndn: CN=b\nsAMAccountName: OLD PC$\n\ndn: CN=c\nsAMAccountName:: %%%\n"
+    _want = ["PEÑA01$", "OLD PC$"]
+    for _f in (_parse_ldap_pre2k, _parse_unconstrained_delegation, _ldif_samaccountnames):
+        assert _f(_ldif) == _want, (_f.__name__, _f(_ldif))
+    for _f in (_parse_rodc_ldap, _parse_constrained_deleg):
+        assert [x["name"] for x in _f(_ldif)] == _want, _f.__name__
+
+    # parsers-5: el corte por estancamiento avisa, y una lista cortada se dice PARCIAL.
+    with _patched() as _out:
+        _rc, _txt = _run_capture_progressive(
+            [sys.executable, "-c", "import time; print('uno'); time.sleep(20)"],
+            stall_timeout=0.5, poll_interval=0.05, quiet=True)
+    assert _rc < 0 and _txt == "uno" and "PARCIAL" in _out.getvalue(), (_rc, _txt, _out.getvalue())
+    _row = "SMB 10.0.0.1 445 DC01 {:<30}2024-01-01 10:00:00 0\n"
+    with tempfile.TemporaryDirectory() as _d:
+        _seen, _r = set(), _fp("x", "x", [445])
+        with _patched():
+            _surface_ad_enum(_r, "u", "--users", _row.format("alice"), Path(_d), _seen, rc=-15)
+            _surface_ad_enum(_r, "u", "--rid-brute",
+                             "SMB 10.0.0.1 445 DC01 1104: CORP\\bob (SidTypeUser)\n", Path(_d), _seen, rc=-15)
+        assert "usuarios del dominio" not in _seen
+        assert any("lista PARCIAL" in t for _, t in _r["findings"]), _r["findings"]
+        assert not any(_AD_USERLIST_RE.match(t) for _, t in _r["findings"])
+        assert _read_ad_users(Path(_d)) == ["alice", "bob"]      # unión, aunque el hallazgo se deduplique
+    _mods = []
+
+    def _cut_progressive(cmd, **kw):
+        _mods.append(cmd[-1])
+        return -15, _row.format("alice") + "SMB 10.0.0.1 445 DC01 [+] corp.local\\u:p\n"
+
+    def _ok(cmd, **kw):
+        return 0, "SMB 10.0.0.1 445 DC01 [+] corp.local\\u:p"
+
+    with tempfile.TemporaryDirectory() as _d, _patched(
+            have=lambda t: False, nxc_bin=lambda: "FAKE_NXC", certipy_bin=lambda: None,
+            run_capture=_ok, _run_capture_progressive=_cut_progressive, LOOT=False):
+        provided_creds_check("10.0.0.1", [{"port": 389, "name": "ldap"}, {"port": 445, "name": "microsoft-ds"}],
+                             [("u", "p")], domain="corp.local", base=Path(_d))
+    assert _mods.count("--users") == 2 and "--rid-brute" in _mods, _mods    # SMB NO se salta su alternativa
+
+    # parsers-6: consultas fallidas = 'NO CONCLUYENTE', no silencio.
+    def _acl(_answer):
+        _r = _fp("x", "x", [389])
+        with _patched(_run_capture_retry=lambda cmd, **kw: _answer):
+            _surface_acl_abuse(_r, "nxc", "10.0.0.1", "u", "p", False, "corp.local", "DC=corp,DC=local",
+                               ["-u", "u", "-p", "p"], "-u u -p p", set())
+        return [t for _, t in _r["findings"] if "NO concluyente" in t]
+    assert len(_acl((1, "LDAP x 389 DC [-] LDAPSessionError: connection reset"))) == 1
+    assert len(_acl((None, "LDAP x 389 DC [*] banner"))) == 1
+    assert _acl((0, "LDAP x 389 DC [-] CCache file is not found. Skipping...\nLDAP x 389 DC [+] ok")) == []
+
+    def _roast(_spn_out, _ld_out, _extra=None):
+        def _run(cmd, **kw):
+            if cmd[0].startswith("FAKE_Get"):
+                return 0, _spn_out
+            if cmd[0] == "ldapsearch":
+                _filt = cmd[cmd.index("-b") + 2]
+                return (_extra or {}).get(_filt, (0, _ld_out))
+            return 0, "LDAP 10.0.0.1 389 DC [+] corp.local\\u:p"
+        with _patched(have=lambda t: t == "ldapsearch" or t.startswith(("FAKE_", "pygpo")),
+                      nxc_bin=lambda: "FAKE_NXC", certipy_bin=lambda: None, run_capture=_run,
+                      _run_capture_progressive=lambda cmd, **kw: _run(cmd),
+                      _impacket_suggest_bin=lambda s: "FAKE_" + s):
+            _res = provided_creds_check("10.0.0.1", [{"port": 389, "name": "ldap"}, {"port": 88, "name": "kerberos-sec"}],
+                                        [("u", _extra_pw[0])], domain="corp.local")
+        return next(r for r in _res if r["proto"] == "reuse-ldap")
+    _extra_pw = ["p"]
+    _bad = _roast("[-] [Errno Connection error] timed out", "result: 10 Referral\n")
+    _texts = [t for _, t in _bad["findings"]]
+    assert sum("Kerberoast (GetUserSPNs) NO CONCLUYENTE" in t for t in _texts) == 1, _texts
+    assert sum("AS-REP roast (GetNPUsers) NO CONCLUYENTE" in t for t in _texts) == 1, _texts
+    assert sum("ldapsearch NO se pudieron comprobar" in t for t in _texts) == 1, _texts
+    _clean = _roast("No entries found!", "result: 32 No such object\n")
+    assert not any("NO CONCLUYENTE" in t or "ldapsearch NO se" in t for _, t in _clean["findings"]), _clean["findings"]
+
+    # parsers-7: cada comando pegado entrega la contraseña ENTERA en un argumento.
+    _pw = "P@ss w0rd$1!&'x"
+
+    def _has_pw(cmd):
+        return any(_pw in a for ln in cmd.split("\n") for a in shlex.split(ln, comments=True))
+    _cmds = [_cred_use_cmd(np, "10.0.0.1", "j doe", _pw, use_krb=krb, domain="corp.local")
+             for np, krb in (("smb", False), ("smb", True), ("winrm", False), ("winrm", True),
+                             ("mssql", False), ("mssql", True))]
+    _cmds += [c for c in _acl_chain_cmds("G", "j doe", _pw, False, "corp.local", "10.0.0.1", "DC=corp")
+              if not c.startswith(("#", "sudo", "echo"))]
+    for _c in _cmds:
+        assert _has_pw(_c), _c
+    _extra_pw[0] = _pw
+    _ldif_by_filter = {
+        "(&(objectClass=computer)(userAccountControl:1.2.840.113556.1.4.803:=67108864))":
+            (0, "sAMAccountName: RODC01$\nmsDS-RevealedUsers: CN=adm,DC=corp\n"),
+        "(objectClass=groupPolicyContainer)":
+            (0, "displayName: Mi GPO\ncn: {11111111-2222-3333-4444-555555555555}\n"),
+        "(msDS-AllowedToActOnBehalfOfOtherIdentity=*)": (0, "sAMAccountName: PC O'X$\n")}
+    _next = _roast("No entries found!", "result: 0 Success\n", _ldif_by_filter)["next"]
+    for _start in ("FAKE_secretsdump corp.local/u:", "bloodyAD -u u -p", "pygpoabuse "):
+        _hits = [n for n in _next if n.startswith(_start)]
+        assert _hits and all(_has_pw(n) for n in _hits), (_start, _hits)
+    _rbcd = next(n for n in _next if "get object" in n)
+    assert "PC O'X$" in shlex.split(_rbcd, comments=True), _rbcd
+
+    # parsers-9: whoami de un Windows en español; volcado vacío dicho como tal.
+    _es = ("SeImpersonatePrivilege        Suplantar a un cliente       Habilitada\n"
+           "SeBackupPrivilege             Hacer copias de seguridad    Deshabilitado\n"
+           "BUILTIN\\Administradores       Alias S-1-5-32-544 Grupo usado solo para denegar\n"
+           "BUILTIN\\Operadores de copia   Alias S-1-5-32-551 Grupo obligatorio, Habilitado de manera predeterminada\n")
+    assert _parse_win_privs(_es) == {"SeImpersonatePrivilege": True, "SeBackupPrivilege": False}
+    _wg = _win_group_findings(_es)
+    assert [s for s, _ in _wg] == ["media", "alta"] and "UAC" in _wg[0][1], _wg
+    assert _win_group_findings("Owner S-1-5-32-544 BUILTIN") == []
+    assert "vacío" in _winpeas_findings("")["findings"][0][1]
+
+    # parsers-10: 'READ' en el comentario no crea ni marca legible un share.
+    _sh = "SMB 10.0.0.1 445 DC01 "
+    assert _smb_readable_shares(
+        _sh + f"{'Backups':<15} {'':<22} Solo READ para auditoria\n"
+        + _sh + f"{'Archive':<15} {'':<22} READ ONLY docs\n"
+        + _sh + f"{'Department Shares':<15} {'READ':<22} x\n"
+        + _sh + f"{'Public':<15} {'READ,WRITE':<22}\n") == ["Department Shares", "Public"]
 
 
 def _selftest_impl():
@@ -13082,8 +13255,8 @@ def _selftest_impl():
     assert "add groupMember 'IT Admins' jdoe" in _t48_acl[0]
     assert any(c.startswith("net rpc group addmem 'IT Admins' jdoe") for c in _t48_acl)
     assert any(c.startswith("nxc ldap 10.0.0.1 -u jdoe -p") and "--groups 'IT Admins'" in c for c in _t48_acl)
-    assert any(c.startswith("impacket-dacledit") and "corp.local/jdoe:Passw0rd!" in c and "DCSync" in c for c in _t48_acl)
-    assert any(c.startswith("impacket-secretsdump -just-dc corp.local/jdoe:Passw0rd!@10.0.0.1") for c in _t48_acl)
+    assert any(c.startswith("impacket-dacledit") and "corp.local/jdoe:'Passw0rd!'" in c and "DCSync" in c for c in _t48_acl)
+    assert any(c.startswith("impacket-secretsdump -just-dc corp.local/jdoe:'Passw0rd!'@10.0.0.1") for c in _t48_acl)
     assert any("ERROR_DS_DRA_BAD_DN" in c for c in _t48_acl)
     _t48_acl_h = _acl_chain_cmds("IT Admins", "jdoe", "aad3b435b51404eeaad3b435b51404ee", True,
                                  "corp.local", "10.0.0.1", "DC=corp,DC=local")
