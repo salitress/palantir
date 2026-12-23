@@ -1135,8 +1135,9 @@ def _rdp_bin():
 def sanitize(s):
     """Quita bytes de control de texto venido del objetivo (evita spoof del terminal),
     pero CONSERVA tabuladores y saltos de línea: el informe los necesita para no aplastar
-    la salida multi-línea (rpcdump, enum4linux…) en un único párrafo gigante."""
-    return "".join(ch if 32 <= ord(ch) < 127 or ch in "\t\n" else " " for ch in s)
+    la salida multi-línea (rpcdump, enum4linux…) en un único párrafo gigante. Las tildes y demás
+    imprimibles se conservan; isprintable() descarta los controles C0/C1 y los de formato (bidi)."""
+    return "".join(ch if ch.isprintable() or ch in "\t\n" else " " for ch in s)
 
 
 _BAD_XML = re.compile(r"&#x?0*(?:[0-8bcefBCEF]|1[0-9a-fA-F])\b;?|&#0*(?:[0-9]|1[0-9]|2[0-9]|3[01]);")
@@ -1367,6 +1368,13 @@ def _coverage_from_run(args, services, footprints, domains=(), vulns=None, udp_o
     for f in footprints:
         if f.get("failed"):
             extra.append(("media", f"{f['title']}: NO se comprobó (ver su sección)."))
+    # una sola línea agregada: 'missing' trae también auxiliares y una por footprint sería ruido
+    lacking = [f for f in footprints if f.get("missing")]
+    if lacking:
+        tools = ", ".join(dict.fromkeys(m for f in lacking for m in f["missing"]))
+        affected = ", ".join(dict.fromkeys(str(f.get("title") or f.get("proto")) for f in lacking))
+        extra.append(f"Herramientas no instaladas: {tools}. Lo que dependía de ellas en {affected} "
+                     "puede NO haberse comprobado (ver cada sección).")
     for label in getattr(_TLS, "failed_phases", []):
         extra.append(("media", f"La fase «{label}» FALLÓ: NO se comprobó (traza en error.log). "
                                "Repite con --resume."))
@@ -3982,8 +3990,35 @@ def _ftp_modcopy(ip, port):
     return None
 
 
+def _ftp_list_entry(line):
+    """(nombre, es_directorio) de una línea de LIST (estilo Unix o DOS/IIS); nombre '' si la línea
+    no es una entrada. El nombre puede llevar espacios; de un symlink se quita el ' -> destino'
+    (es una ruta del servidor, no un fichero a leer). Formato desconocido: último token. Puro."""
+    if re.match(r"total\s+\d+\s*$", line):
+        return "", False
+    dos = re.match(r"\d\d-\d\d-\d\d(?:\d\d)?\s+\S+\s+(<DIR>|\d+)\s+(.+)$", line)
+    if dos:
+        return dos.group(2), dos.group(1) == "<DIR>"
+    toks = line.split()
+    if not toks:
+        return "", False
+    if not re.match(r"[bcdlps-][rwxsStT-]{9}", line):
+        return toks[-1], False
+    # anclado en 'tamaño mes día hora|año': vale también para servidores sin columna de grupo
+    dated = re.search(r"\s\d+\s+\S{3,}\s+\d{1,2}\s+(?:\d{1,2}:\d\d|\d{4}) (.+)$", line)
+    if dated:
+        name = dated.group(1)
+    else:
+        parts = line.split(None, 8)
+        name = parts[8] if len(parts) == 9 else toks[-1]
+    if line[0] == "l":
+        name = name.split(" -> ", 1)[0]
+    return name, line[0] == "d"
+
+
 def fp_ftp(ip, ports, services, host, deep):
     import ftplib
+    import urllib.parse
     res = _fp("ftp", "FTP", [p["port"] for p in ports])
     for p in ports:
         port = p["port"]
@@ -4021,12 +4056,18 @@ def fp_ftp(ip, ports, services, host, deep):
                         f"FTP {port}: {_hit['desc']} — {_hit['cve']} (versión {_hit['version']}){_hit['cvss']}"))
                     res["next"].append(f"{_hit['cmd']}   # CVE {_hit['cve']}")
                 for ln in listing:                # botín en el listado anónimo
-                    name = ln.split()[-1] if ln.split() else ""
-                    if name not in (".", "..") and _SMB_LOOT_RE.search(name):
-                        _ftpf_f = f"FTP {port}: fichero interesante — {name}"
-                        res["findings"].append(("alta", _ftpf_f))
-                        _attach_cmd(res, _ftpf_f, [
-                            f"wget 'ftp://anonymous:anonymous@{ip}:{port}/{name}' && cat {shlex.quote(name)}   # descarga y lee este fichero interesante"])
+                    name, is_dir = _ftp_list_entry(ln)
+                    base = name.rstrip("/").rsplit("/", 1)[-1]
+                    if base in ("", ".", "..") or not _SMB_LOOT_RE.search(name):
+                        continue
+                    _ftpf_f = f"FTP {port}: {'directorio' if is_dir else 'fichero'} interesante — {sanitize(name)}"
+                    res["findings"].append(("alta", _ftpf_f))
+                    # el nombre lo pone el SERVIDOR: URL codificada y citada; './' evita que un '-x' sea opción
+                    url = f"ftp://anonymous:anonymous@{ip}:{port}/{urllib.parse.quote(name)}"
+                    local = shlex.quote("./" + sanitize(base))
+                    _attach_cmd(res, _ftpf_f, [
+                        f"wget -r {shlex.quote(url + '/')}   # descarga este directorio interesante" if is_dir else
+                        f"wget -O {local} {shlex.quote(url)} && cat {local}   # descarga y lee este fichero interesante"])
                 res["next"] += [
                     f"wget -m --no-passive ftp://anonymous:anonymous@{ip}:{port}   # espejo recursivo",
                     f"ftp {ip} {port}  →  'put testupload.txt'   # ¿se puede escribir?",
@@ -6049,6 +6090,7 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
             txt = txt.replace(_m, "***")
         return txt
     _auth_s = _shown(' '.join(conn + auth))
+    _unc_s = shlex.quote(f"//{target}/{share}")   # para los pasos, que se copian desde el informe
     rc, out = run_capture(["smbclient", f"//{target}/{share}"] + conn + auth + ["-c", "recurse ON; ls"], timeout=120, **_rk)
     files = _smb_recurse_files(out)
     cap = int(LOOT_MAX_MB * 1024 * 1024)
@@ -6071,11 +6113,11 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
             # El listado FALLÓ (logon failure, access denied, NOT_SUPPORTED con Kerberos, timeout):
             # no es "0 ficheros", es que no se pudo comprobar nada.
             _st = re.search(r"NT_STATUS_\w+", out)
-            _step(res, f"smbclient //{target}/{share} {_auth_s} -c 'recurse ON; ls'   # --loot: listado FALLIDO",
+            _step(res, f"smbclient {_unc_s} {_auth_s} -c 'recurse ON; ls'   # --loot: listado FALLIDO",
                   False, out, note=f"--loot: NO se pudo listar '{share}' "
                   f"({_st.group(0) if _st else 'timeout o sin respuesta'}) — no se comprobó nada, no significa que esté vacío")
             return
-        _step(res, f"smbclient //{target}/{share} {_auth_s} -c 'recurse ON; ls'   # --loot: nada bajo el cap",
+        _step(res, f"smbclient {_unc_s} {_auth_s} -c 'recurse ON; ls'   # --loot: nada bajo el cap",
               bool(files), out, note=f"--loot: 0 ficheros ≤ {LOOT_MAX_MB} MB en '{share}' "
               f"({len(files)} fichero(s); {skipped_big} por encima del cap; {skipped_fp} ruido de instalador; "
               f"{skipped_quote} con ';', comilla o carácter de control en el nombre — NO descargados, bájalos a mano){_partial}")
@@ -6149,7 +6191,7 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
             _attach_cmd(res, _lh, cmds)
         evidence.append(f"{local_rel}:")
         evidence += [f"  [{lbl}] {ln}" for lbl, ln in hits]
-    _step(res, f"smbclient //{target}/{share} … get (x{len(gets)})",
+    _step(res, f"smbclient {_unc_s} … get (x{len(gets)})",
           looted > 0,
           "\n".join(evidence[:200]) if evidence else "\n".join(f"{rel}  ({sz}B)" for rel, _l, sz in local_map[:50]),
           note=f"--loot: {looted} fichero(s) ≤ {LOOT_MAX_MB} MB descargados de '{share}' a {loot_root} "
@@ -6160,7 +6202,8 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
 
 def _fs_safe(name):
     """Nombre de share/ruta seguro para un directorio local (sin separadores ni caracteres raros)."""
-    return re.sub(r"[^\w.\-]+", "_", name).strip("_") or "share"
+    safe = re.sub(r"[^\w.\-]+", "_", name).strip("_")
+    return safe if safe.strip(".") else "share"      # '.'/'..' se saldrían de loot/
 
 
 def _smb_spider(res, ip, share, user):
@@ -6171,7 +6214,8 @@ def _smb_spider(res, ip, share, user):
     rc, out = run_capture(cmd, timeout=60)
     _step(res, shlex.join(cmd), rc == 0, out,
           note=f"listar en recursivo el share '{share}' (solo lectura) para localizar ficheros jugosos")
-    auth_s = "-N" if user == "" else f"-U {user}%"
+    auth_s = "-N" if user == "" else f"-U {shlex.quote(user + '%')}"
+    unc = shlex.quote(f"//{ip}/{share}")          # hay shares con espacios ('Department Shares')
     for f in _interesting_files(out):
         _smbf_f = f"SMB '{share}': fichero interesante — {f}"
         res["findings"].append(("alta", _smbf_f))
@@ -6181,11 +6225,11 @@ def _smb_spider(res, ip, share, user):
         if _smbclient_unsafe_name(f):
             # ';'/comilla en el nombre: dentro de un '-c' smbclient lo trocearía y ejecutaría el
             # resto como comandos. Se sugiere la sesión interactiva, donde no se trocea por ';'.
-            _smbf_cmd = (f"smbclient //{ip}/{share} {auth_s}   # sesión interactiva: el nombre lleva "
+            _smbf_cmd = (f"smbclient {unc} {auth_s}   # sesión interactiva: el nombre lleva "
                          "';' o comillas y NO puede ir en un -c; dentro, usa 'get' con el nombre entre comillas")
         else:
             inner = f'get "{f}" "{local}"'
-            _smbf_cmd = f"smbclient //{ip}/{share} {auth_s} -c {shlex.quote(inner)}   # descargar"
+            _smbf_cmd = f"smbclient {unc} {auth_s} -c {shlex.quote(inner)}   # descargar"
         res["next"].append(_smbf_cmd)
         _attach_cmd(res, _smbf_f, [_smbf_cmd])
 
@@ -6792,8 +6836,11 @@ def fp_smb(ip, ports, services, host, deep, base=None):
 def fp_nfs(ip, ports, services, host, deep):
     res = _fp("nfs", "NFS / RPC", [p["port"] for p in ports])
     export_paths = []
+    mountd_checked = False
     if have("showmount"):
         rc, out = run_capture(["showmount", "-e", ip], timeout=30)
+        # 'Program not registered' = rpcbind contestó y no hay mountd (NFSv4 puro): sí se consultó
+        mountd_checked = rc == 0 or "program not registered" in out.lower()
         _step(res, f"showmount -e {ip}", rc == 0, out, note="listar exports NFS")
         exports = [l for l in out.splitlines()[1:] if l.strip()]
         export_paths = [l.split()[0] for l in exports if l.split() and l.split()[0].startswith("/")]
@@ -6867,9 +6914,10 @@ def fp_nfs(ip, ports, services, host, deep):
         res["next"].append(f"showmount -d {ip}   # directorios exportados/montados ahora (NFSv3)")
         res["next"].append(f"showmount -a {ip}   # pares cliente:directorio montados ahora (NFSv3) — delata hosts del scope")
     if not export_paths and 2049 in _nfs_ports:
+        _v3 = ("sin exports NFSv3 visibles (showmount/mountd) pero" if mountd_checked
+               else "exports NFSv3 NO comprobados (showmount ausente o sin respuesta);")
         res["findings"].append(("info",
-            "NFS: sin exports NFSv3 visibles (showmount/mountd) pero 2049 escucha — posible NFSv4 "
-            "(un solo pseudo-árbol en '/', no usa rpcbind)"))
+            f"NFS: {_v3} 2049 escucha — posible NFSv4 (un solo pseudo-árbol en '/', no usa rpcbind)"))
         res["next"].append(
             f"sudo mkdir -p /mnt/nfs4 && sudo mount -t nfs4 -o sec=sys {ip}:/ /mnt/nfs4 && ls -laR /mnt/nfs4   "
             "# NFSv4: monta el pseudo-root y explora. OJO idmap: NFSv4 mapea por user@dominio (idmapd) — "
@@ -6896,9 +6944,9 @@ def _dns_txt_values(records):
     comillas) — para destapar flags/secretos guardados como TXT. Puro."""
     vals = []
     for l in records:
-        m = re.search(r'\bTXT\b\s+"(.*)"\s*$', l)
-        if m:
-            vals.append(m.group(1))
+        m = re.search(r'\bTXT\b\s+(".*")\s*$', l)
+        if m:   # un TXT largo llega partido en varias cadenas ("ab" "cd") que se leen unidas
+            vals.append("".join(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))))
     return vals
 
 
@@ -6983,6 +7031,9 @@ def _dns_axfr_against(res, dom, server, domains):
         res["findings"].append(("alta", f"¡AXFR permitido en {zname} (vía {server})! ({len(zrecs)} registros volcados)"))
         axfr_hosts |= set(_dns_zone_hostnames(zrecs, zname))
         for tv in _dns_txt_values(zrecs):
+            if re.match(r"(?i)(v=spf1|v=DMARC1|v=DKIM1|google-site-verification=|MS=)", tv):
+                res["findings"].append(("info", f"TXT en {zname} (vía {server}): {tv}"))   # registro estándar
+                continue
             _txt_f = f"TXT en {zname} (vía {server}): {tv}   # posible flag/secreto en un registro DNS"
             res["findings"].append(("alta", _txt_f))
             _attach_cmd(res, _txt_f, [
@@ -7475,6 +7526,11 @@ def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
                 srv = smtplib.SMTP(timeout=8)
             _gcode, _gmsg = srv.connect(ip, port)       # el saludo 220 lleva el producto y la versión
             _greet = _gmsg.decode("latin-1", "replace") if isinstance(_gmsg, bytes) else str(_gmsg)
+            if _gcode != 220:                           # p. ej. '554 go away': no hay sesión SMTP
+                _step(res, f"smtplib: conectar {ip}:{port}", False, f"saludo {_gcode} {_greet}",
+                      note="el servidor no saludó con 220: EHLO/VRFY NO comprobados")
+                srv.close()
+                continue
             code, _ = srv.ehlo("palantir")
             feats = ", ".join(sorted(srv.esmtp_features)) if srv.esmtp_features else "(ninguna anunciada)"
             body = [f"EHLO → {code}", f"features: {feats}"]
@@ -7487,13 +7543,14 @@ def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
                 res["findings"].append((_hit["severity"],
                     f"SMTP {port}: {_hit['desc']} — {_hit['cve']} (versión {_hit['version']}){_hit['cvss']}"))
                 res["next"].append(f"{_hit['cmd']}   # CVE {_hit['cve']}")
+            feats_d = dict(srv.esmtp_features or {})    # quit() las vacía
             try:
                 srv.quit()
             except smtplib.SMTPException:
                 srv.close()
             _step(res, f"smtplib: EHLO + VRFY root @{ip}:{port}", True, "\n".join(body))
             # #20: AUTH ofrecido SIN STARTTLS en un puerto en claro → credenciales sniffables.
-            if _smtp_auth_no_starttls(srv.esmtp_features or {}, port):
+            if _smtp_auth_no_starttls(feats_d, port):
                 res["findings"].append(("media", f"SMTP {port}: AUTH ofrecido SIN STARTTLS — las credenciales "
                                         "viajarían EN CLARO (sniffables); el servidor debería exigir STARTTLS o usar 465 (TLS implícito)"))
             if vcode == 250:
@@ -7505,6 +7562,10 @@ def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
                 # (Exchange y muchos Postfix), así que VRFY NO sirve para enumerar. Marcarlo como
                 # "habilitado" y sugerir el escaneo VRFY era un falso positivo (el escaneo no saca nada).
                 res["findings"].append(("info", f"SMTP {port}: VRFY responde 252 (no-comprometido) — no sirve para enumerar usuarios"))
+            elif (vcode == 550 and not re.match(r"\s*5\.7\.", vtxt)        # 5.7.x = política, no usuario
+                  and re.search(r"5\.1\.1|user unknown|no such user", vtxt, re.I)):
+                res["findings"].append(("info", f"SMTP {port}: VRFY parece operativo (root no existe)"))
+                res["next"].append(f"smtp-user-enum -M VRFY -U users.txt -t {ip} -w 15 -v")
         except (smtplib.SMTPException, OSError) as e:
             _step(res, f"smtplib: EHLO @{ip}:{port}", False, f"error: {e}")
     # Enumeración de usuarios por RCPT (smtp-user-enum): solo con --aggressive y un dominio
@@ -7656,12 +7717,16 @@ def _snmp_walk_juicy(res, ip, comm, ver="-v2c"):
         rc, o2 = run_capture(["snmpwalk", ver, "-On", "-c", comm, "-t", "3", "-r", "1", ip, oid], timeout=40)
         vb = [l for l in o2.splitlines() if "=" in l]
         _step(res, f"snmpwalk {ver} -On -c {comm} {ip} {oid}", bool(vb), o2, note=desc)
-        if "parámetros" in desc and re.search(r"(?i)(pass|pwd|secret|\s-p\s|/user:)", o2):
+        # '-p' solo cuenta si le sigue algo que parezca una clave: no una ruta (pidfile de snmpd), otra
+        # opción (svchost '-p -s') ni un número (puerto)
+        if "parámetros" in desc and any(
+                re.search(r'(?i)(pass|pwd|secret|/user:|\s-p\s+(?![-/"]|\d+(?:[\s"]|$))\S)', l)
+                for l in o2.splitlines()):
             _spc_f = f"SNMP: posibles credenciales en los parámetros de procesos (community '{comm}', OID …25.4.2.1.5)"
             res["findings"].append(("alta", _spc_f))
             _bulk = "snmpbulkwalk -v2c" if ver == "-v2c" else "snmpwalk -v1"   # GETBULK no existe en SNMPv1
             _attach_cmd(res, _spc_f, [
-                f"{_bulk} -c {comm} {ip} 1.3.6.1.2.1.25.4.2.1.5 | grep -iE 'pass|pwd|secret| -p |/user:|/P:'"
+                f"{_bulk} -c {comm} {ip} 1.3.6.1.2.1.25.4.2.1.5 | grep -iE 'pass|pwd|secret|/user:|/P:| -p +([^-/\" 0-9]|[0-9]+[^0-9\" ])'"
                 "   # lee los argumentos completos de los procesos: a veces traen user/pass en claro en la línea de comandos"])
 
 
@@ -13390,6 +13455,10 @@ def _parse_finger_users(out):
         if not tok:
             continue
         w = tok[0]
+        if re.match(r"\s*Line\s+User\b", line):   # Cisco: esa tabla va por línea/tty, no es de logins
+            break
+        if len(line.split()) >= 2 and line.rstrip().endswith("."):   # una frase ('Access denied.')
+            continue
         if w.lower() in ("login", "no", "finger:", "finger") or w.startswith("["):
             continue
         # líneas de estado del finger GNU/BSD tras 'Login: x': 'Last login …', 'Never logged in.',
@@ -13415,6 +13484,11 @@ def _cups_version(text):
     (puro → testable sin red)."""
     m = re.search(r"CUPS/([\d.]+)", text or "", re.I)
     return m.group(1) if m else None
+
+
+def _nmap_no_host(out):
+    """¿nmap no llegó a escanear el host? Entonces el paso no comprobó nada (puro)."""
+    return bool(re.search(r"\b0 hosts up\b|Host seems down", out or ""))
 
 
 def fp_finger(ip, ports, services, host, deep):
@@ -13471,8 +13545,8 @@ def fp_ipp(ip, ports, services, host, deep):
     res = _fp("ipp", "IPP / CUPS (impresión)", [p["port"] for p in ports])
     port = ports[0]["port"]
     for sid in ("cups-info", "cups-queue-info"):
-        rc, out = run_capture(["nmap", "-p", str(port), "--script", sid, "-oN", "-", ip], timeout=90)
-        _step(res, f"nmap -p{port} --script {sid} {ip}", rc == 0, out,
+        rc, out = run_capture(["nmap", "-Pn", "-n", "-p", str(port), "--script", sid, "-oN", "-", ip], timeout=90)
+        _step(res, f"nmap -Pn -n -p{port} --script {sid} {ip}", rc == 0 and not _nmap_no_host(out), out,
               note="versión de CUPS, colas e impresoras que expone sin autenticar")
     status, hdrs, body = _http_get(f"http://{ip}:{port}/")
     blob = (hdrs.get("server", "") + " " + (body or "")[:2000])
@@ -13485,11 +13559,11 @@ def fp_ipp(ip, ports, services, host, deep):
         _step(res, f"nmap {lbl}", True, txt, note="lo que ya sacó nmap para CUPS/IPP")
     res["next"] += [
         f"curl -s http://{ip}:{port}/printers/   # impresoras configuradas (si no pide auth)",
-        f"nmap -p{port} --script cups-info,cups-queue-info {ip}   # versión y colas de CUPS",
+        f"nmap -Pn -n -p{port} --script cups-info,cups-queue-info {ip}   # versión y colas de CUPS",
         # La cadena RCE de 2024 NO es cupsd en TCP/631: es cups-browsed, que escucha en UDP/631. Un
         # datagrama con una IPP URL de callback hace que el objetivo conecte de vuelta a tu servidor
         # IPP malicioso → impresora envenenada → RCE al imprimir (CVE-2024-47076/47175/47176/47177).
-        f"sudo nmap -sU -p631 {ip}   # ¿cups-browsed escuchando en UDP/631? (vector real de CVE-2024-47176)",
+        f"sudo nmap -Pn -n -sU -p631 {ip}   # ¿cups-browsed escuchando en UDP/631? (vector real de CVE-2024-47176)",
         f"# PoC: evilcups (RomanrB2) — levanta un IPP server y manda el datagrama a udp/631 de {ip}; con un trabajo de impresión = RCE (paso MANUAL/activo)",
     ]
     return res
@@ -13501,22 +13575,26 @@ def fp_x11(ip, ports, services, host, deep):
     pulsaciones de teclado del usuario conectado — screenshots y keylogging directos. Solo
     lectura: nmap x11-access confirma si el display está abierto."""
     res = _fp("x11", "X11", [p["port"] for p in ports])
-    port = ports[0]["port"]
-    disp = port - 6000
-    rc, out = run_capture(["nmap", "-p", str(port), "--script", "x11-access", "-oN", "-", ip], timeout=90)
-    _step(res, f"nmap -p{port} --script x11-access {ip}", rc == 0, out,
-          note="¿el servidor X11 acepta clientes sin autenticar (xhost +)? → captura de pantalla/teclado")
-    if _x11_access_granted(out):
-        _x11_f = (f"X11 en :{port} SIN control de acceso (display :{disp}) → screenshot/keylogging del escritorio")
-        res["findings"].append(("alta", _x11_f))
-        _x11_cmds = [
-            f"xwd -display {ip}:{disp} -root -out /tmp/x11.xwd && convert /tmp/x11.xwd /tmp/x11.png   # captura de pantalla",
-            f"xdotool -display {ip}:{disp} getmouselocation   # confirmar control del display (teclas/ratón)",
-        ]
-        res["next"] += _x11_cmds
-        _attach_cmd(res, _x11_f, _x11_cmds)
-    else:
-        res["next"].append(f"xdpyinfo -display {ip}:{disp}   # info del display si el acceso estuviera abierto")
+    for p in ports[:10]:                     # un display por puerto (rango 6000-6009)
+        port = p["port"]
+        disp = port - 6000
+        rc, out = run_capture(["nmap", "-Pn", "-n", "-p", str(port), "--script", "x11-access", "-oN", "-", ip],
+                              timeout=90)
+        down = _nmap_no_host(out)
+        _step(res, f"nmap -Pn -n -p{port} --script x11-access {ip}", rc == 0 and not down, out,
+              note=("NO comprobado: nmap no vio el host" if down else
+                    "¿el servidor X11 acepta clientes sin autenticar (xhost +)? → captura de pantalla/teclado"))
+        if _x11_access_granted(out):
+            _x11_f = (f"X11 en :{port} SIN control de acceso (display :{disp}) → screenshot/keylogging del escritorio")
+            res["findings"].append(("alta", _x11_f))
+            _x11_cmds = [
+                f"xwd -display {ip}:{disp} -root -out /tmp/x11.xwd && convert /tmp/x11.xwd /tmp/x11.png   # captura de pantalla",
+                f"xdotool -display {ip}:{disp} getmouselocation   # confirmar control del display (teclas/ratón)",
+            ]
+            res["next"] += _x11_cmds
+            _attach_cmd(res, _x11_f, _x11_cmds)
+        else:
+            res["next"].append(f"xdpyinfo -display {ip}:{disp}   # info del display si el acceso estuviera abierto")
     # (sin consolidación _nse_for aquí: "x11-access" no está en SCRIPTS_DEFAULT/SCRIPTS_AGGRESSIVE
     # — la Fase 2 nunca lo lanza, así que ese bucle nunca encontraba nada que mostrar. El propio
     # fp_x11 YA ejecuta ese mismo script arriba, así que tampoco haría falta añadirlo a la lista.)
@@ -14482,7 +14560,9 @@ def cc_ftp(ip, ports, deep, domain=None, pool=None):
             _cc_nxc(res, nxc, "ftp", ip, DEFAULT_CREDS["ftp"], port=p["port"], domain=domain, pool=pool)
     else:
         res["missing"].append("nxc/netexec")
-    res["next"].append(f"hydra -L users.txt -P /usr/share/wordlists/rockyou.txt ftp://{ip}   # fuerza bruta real (manual)")
+    for p in ports:                                # el puerto real, solo si no es el estándar
+        at = "" if p["port"] == 21 else f":{p['port']}"
+        res["next"].append(f"hydra -L users.txt -P /usr/share/wordlists/rockyou.txt ftp://{ip}{at}   # fuerza bruta real (manual)")
     return res
 
 
@@ -14498,7 +14578,9 @@ def cc_ssh(ip, ports, deep, domain=None, pool=None):
                 _ssh_post_enum(res, ip, p["port"], hit[0], hit[1])
     else:
         res["missing"].append("nxc/netexec")
-    res["next"].append(f"hydra -L users.txt -P /usr/share/wordlists/rockyou.txt ssh://{ip}   # fuerza bruta real (manual)")
+    for p in ports:                                # el puerto real, solo si no es el estándar
+        at = "" if p["port"] == 22 else f":{p['port']}"
+        res["next"].append(f"hydra -L users.txt -P /usr/share/wordlists/rockyou.txt ssh://{ip}{at}   # fuerza bruta real (manual)")
     return res
 
 
@@ -14519,7 +14601,10 @@ def cc_winrm(ip, ports, deep, domain=None, pool=None):
         for p in ports:
             hit = _cc_nxc(res, nxc, "winrm", ip, DEFAULT_CREDS["winrm"], port=p["port"], domain=domain, pool=pool)
             if hit:
-                res["next"].append(f"evil-winrm -i {ip} -u {hit[0] or 'USER'} -p '{hit[1]}'   # shell remota")
+                # el mismo comando que ya añade _cc_nxc con (Pwn3d!) (puerto/-S correctos y citado)
+                cmd = _cred_use_cmd("winrm", ip, hit[0], hit[1], port=p["port"])
+                if cmd not in res["next"]:
+                    res["next"].append(cmd)
     else:
         res["missing"].append("nxc/netexec")
     return res
@@ -23987,20 +24072,25 @@ def _html_footprint_sections(footprints):
                 inner += f'<p class="miss">Herramientas no instaladas: {_h(", ".join(fpr["missing"]))}</p>'
             heading = f'<h4 class="subhead">{_h(label)}</h4>' if label else ""
             sub_blocks.append(heading + inner)
-        pill = f'{nf} hallazgo{"s" if nf != 1 else ""}' if nf else "sin hallazgos"
+        # sin hallazgos, faltando herramienta y sin un solo paso bueno ≠ limpio
+        subs = [g[k] for k in ("anon", "default", "provided") if g[k]]
+        unchecked = (not nf and any(f.get("missing") for f in subs)
+                     and not any(st.get("ok") for f in subs for st in f["steps"]))
+        pill = (f'{nf} hallazgo{"s" if nf != 1 else ""}' if nf
+                else "no comprobado" if unchecked else "sin hallazgos")
         # id por protocolo (y puerto en web), NO por posición: en modo preliminar el informe se
         # recarga solo y aparecen protocolos nuevos; el estado guardado debe seguir apuntando igual.
         sec_id = "sec-fp-" + (re.sub(r"[^a-z0-9]+", "-", g["key"].lower()).strip("-") or "x")
         while sec_id in used_ids:
             sec_id += "-bis"
         used_ids.add(sec_id)
-        fp_toc.append((sec_id, g["title"], nf, min(sevs, key=lambda v: SEV_ORDER.get(v, 9)) if sevs else ""))
+        fp_toc.append((sec_id, g["title"], "?" if unchecked else nf, min(sevs, key=lambda v: SEV_ORDER.get(v, 9)) if sevs else ""))
         section = (
             f'<details class="proto" id="{sec_id}"{" open" if nf else ""}>'
             f'<summary>{_h(g["title"])} <span class="tag">{pstr}</span>'
             f'<span class="pill">{pill}</span></summary>'
             f'<div class="body">{"".join(sub_blocks)}</div></details>')
-        if nf:
+        if nf or unchecked:
             fp_html.append(section)
         else:
             empty.append((g["title"], section))

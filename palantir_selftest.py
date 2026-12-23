@@ -432,6 +432,185 @@ def _selftest_web():
 
 def _selftest_servicios():
     """Regresiones de footprint de servicios sueltos (FTP, SMTP, SNMP, DNS, X11…) y botín SMB."""
+    import argparse
+    import ftplib
+    import smtplib
+
+    saved = {n: globals()[n] for n in ("run_capture", "have", "nxc_bin", "_ftp_modcopy", "_cc_nxc", "_http_get")}
+    ftp0, smtp0 = ftplib.FTP, smtplib.SMTP
+    listing, argvs = [], []
+
+    def _fake_run(out):
+        def run(cmd, timeout=None, **kw):
+            argvs.append(cmd)
+            return 0, out(cmd) if callable(out) else out
+        return run
+
+    class _Ftp:
+        def connect(self, *a, **k): pass
+        def getwelcome(self): return "220 ok"
+        def login(self, *a): pass
+        def set_pasv(self, v): pass
+        def retrlines(self, cmd, cb):
+            for line in listing:
+                cb(line)
+        def quit(self): pass
+
+    greet, vrfy = [220], [(252, b"")]
+
+    class _Smtp:
+        def __init__(self, *a, **k):
+            self.esmtp_features = {}
+        def connect(self, ip, port):
+            return (greet[0], b"mx")
+        def ehlo(self, name):
+            self.esmtp_features = {"auth": "PLAIN"}
+            return (250, b"")
+        def verify(self, user):
+            return vrfy[0]
+        def quit(self):
+            self.esmtp_features = {}              # como smtplib de verdad
+        def close(self): pass
+
+    try:
+        # sanitize: conserva tildes, quita controles y formato
+        assert sanitize("conexión — ñ\t\n") == "conexión — ñ\t\n"
+        assert sanitize("a\x1bb\x9bc\u202ed") == "a b c d"
+
+        # FTP: formas de LIST
+        unix = "-rw-r--r-- 1 0 0 10 Jan 1 00:00 "
+        assert _ftp_list_entry(unix + "my passwords.txt") == ("my passwords.txt", False)
+        assert _ftp_list_entry("lrwxrwxrwx 1 0 0 10 Jan  1  2024 id_rsa -> /home/x/.ssh/id_rsa") == ("id_rsa", False)
+        assert _ftp_list_entry("lrwxrwxrwx 1 ftp 10 Jan 1 00:00 id_rsa -> /etc/x") == ("id_rsa", False)
+        assert _ftp_list_entry("drwxr-xr-x 2 0 0 10 Jan 1 00:00 backup") == ("backup", True)
+        assert _ftp_list_entry("01-01-24  10:00AM   1234 my pass db.kdbx") == ("my pass db.kdbx", False)
+        assert _ftp_list_entry("01-01-2024  10:00AM  <DIR>  backup") == ("backup", True)
+        assert _ftp_list_entry("+i8388621.29609,m824255902,/,\tbackup") == ("backup", False)
+        assert _ftp_list_entry("total 12")[0] == ""
+
+        # FTP: el nombre lo pone el servidor y no puede salirse de su argumento
+        ftplib.FTP = _Ftp
+        globals()["_ftp_modcopy"] = lambda *a: None
+        evil = "x';id>PWNED;'.kdbx"
+        listing[:] = [unix + evil, "drwxr-xr-x 2 0 0 10 Jan 1 00:00 backup", unix + "-secret"]
+        res = fp_ftp("10.0.0.1", [{"port": 21}], [], {}, False)
+        cmds = [c for f, cs in res["_cmd_for"].items() for c in cs]
+        url = "ftp://anonymous:anonymous@10.0.0.1:21/"
+        lex = shlex.shlex(cmds[0], posix=True, punctuation_chars=True)
+        lex.whitespace_split, lex.commenters = True, "#"
+        assert list(lex) == ["wget", "-O", "./" + evil, url + "x%27%3Bid%3EPWNED%3B%27.kdbx", "&&", "cat", "./" + evil]
+        assert shlex.split(cmds[1], comments=True) == ["wget", "-r", url + "backup/"], cmds[1]
+        assert shlex.split(cmds[2], comments=True)[-1] == "./-secret", cmds[2]
+
+        # SMTP: AUTH sin STARTTLS (quit() vacía las features), VRFY 550 y saludo que no es 220
+        smtplib.SMTP = _Smtp
+
+        def _smtp():
+            return fp_smtp("10.0.0.1", [{"port": 25}], [], {}, False)
+        assert any(s == "media" and "SIN STARTTLS" in t for s, t in _smtp()["findings"])
+        vrfy[0] = (550, b"5.1.1 <root>: User unknown")
+        res = _smtp()
+        assert any(s == "info" and "VRFY parece operativo" in t for s, t in res["findings"]), res["findings"]
+        assert any("-M VRFY" in n for n in res["next"])
+        vrfy[0] = (550, b"5.7.1 user unknown: access denied")
+        assert not any("VRFY" in t for _s, t in _smtp()["findings"])
+        greet[0] = 554
+        res = _smtp()
+        assert [s["ok"] for s in res["steps"]] == [False] and not res["findings"], res
+
+        # SNMP: '-p' de pidfile/svchost/puerto no es una clave
+        def _creds(args):
+            globals()["run_capture"] = _fake_run(f'.1.3.6.1.2.1.25.4.2.1.5.1 = STRING: "{args}"\n')
+            r = _fp("snmp", "SNMP", [161])
+            _snmp_walk_juicy(r, "10.0.0.1", "public")
+            return bool(r["findings"])
+        for benign in ("-LOw -u Debian-snmp -f -p /run/snmpd.pid", "-k netsvcs -p -s Schedule", "-p 8080"):
+            assert not _creds(benign), benign
+        for leak in ("-u daniel -p HotelBabylon23", "-u svc -p S3cr3t", "--password=x", "-u a -p 1qaz"):
+            assert _creds(leak), leak
+
+        # Cobertura: herramienta ausente ≠ limpio (ledger y HTML)
+        blind = {"proto": "redis", "title": "Redis", "ports": [6379], "steps": [], "findings": [],
+                 "next": [], "missing": ["redis-cli"]}
+        clean = dict(blind, proto="ntp", title="NTP", ports=[123], missing=[],
+                     steps=[{"cmd": "x", "ok": True, "output": "", "note": ""}])
+
+        class _Args(argparse.Namespace):
+            def __getattr__(self, k):
+                return None
+        led = _coverage_from_run(_Args(), [], [blind, clean])
+        assert any("redis-cli" in t and "Redis" in t and "NTP" not in t for _s, t in led["findings"])
+        page, toc = _html_footprint_sections([blind, clean, dict(clean, proto="ssh", title="SSH")])
+        assert page.index('id="sec-fp-redis"') < page.index('id="sec-empty"') and "no comprobado" in page
+        assert '<span class="tag">NTP, SSH</span>' in page and [t[2] for t in toc] == ["?", 0, 0], toc
+
+        # NFS sin showmount (o sin red) no afirma "sin exports"; 'Program not registered' sí consultó
+        globals()["nxc_bin"] = lambda: None
+        for present, out, checked in ((False, "", False), (True, "clnt_create: RPC: No route to host", False),
+                                      (True, "clnt_create: RPC: Program not registered", True)):
+            globals()["have"] = lambda t, p=present: p
+            globals()["run_capture"] = lambda cmd, timeout=None, o=out, **kw: (1, o)
+            res = fp_nfs("10.0.0.1", [{"port": 2049}], [], {}, False)
+            txt = " ".join(t for _s, t in res["findings"])
+            assert ("sin exports" in txt) is checked and ("NO comprobados" in txt) is not checked, txt
+            assert any("mount -t nfs4" in n for n in res["next"])
+
+        # Finger: frases y la tabla de Cisco no son usuarios
+        for noise in ("Nobody is logged in.", "This system does not allow finger requests.", "Access denied.",
+                      "  Line    User    Host(s)   Idle\n*  2 vty 0   idle   00:00\n\n  Interface  User  Mode\n"):
+            assert _parse_finger_users(noise) == [], noise
+        assert _parse_finger_users("Login: john   Name: John Jr.\nnobody pts/0") == ["john", "nobody"]
+
+        # X11/IPP: -Pn, una consulta por display y 'host caído' no es paso bueno
+        argvs.clear()
+        globals()["run_capture"] = _fake_run("Note: Host seems down.\n0 hosts up")
+        res = fp_x11("10.0.0.1", [{"port": 6000}, {"port": 6001}], [], {}, False)
+        assert [c[c.index("-p") + 1] for c in argvs] == ["6000", "6001"] and all("-Pn" in c for c in argvs)
+        assert [s["ok"] for s in res["steps"]] == [False, False]
+        argvs.clear()
+        globals()["_http_get"] = lambda *a, **k: (0, {}, "")
+        res = fp_ipp("10.0.0.1", [{"port": 631}], [], {}, False)
+        assert argvs and all("-Pn" in c for c in argvs) and not any(s["ok"] for s in res["steps"])
+        assert all("-Pn" in n for n in res["next"] if "nmap " in n), res["next"]
+
+        # DNS: registros TXT estándar son info; cadenas partidas se unen
+        zone = ('corp.htb. 60 IN TXT "v=spf1 -all"\ncorp.htb. 60 IN TXT "HTB{ab" "cd}"\n')
+        assert _dns_txt_values(zone.splitlines()) == ["v=spf1 -all", "HTB{abcd}"]
+        globals()["run_capture"] = _fake_run(lambda cmd: zone if cmd[1] == "axfr" else "")
+        res = _fp("dns", "DNS", [53])
+        _dns_axfr_against(res, "corp.htb", "10.0.0.1", [])
+        sev = {t.split(": ", 1)[1].split("   #")[0]: s for s, t in res["findings"] if t.startswith("TXT ")}
+        assert sev == {"v=spf1 -all": "info", "HTB{abcd}": "alta"}, sev
+        assert not any("spf1" in n for n in res["next"])
+
+        # Fase 5c: puerto real en hydra y un solo evil-winrm, con -S en 5986
+        globals()["nxc_bin"] = lambda: "nxc"
+        globals()["_cc_nxc"] = lambda res, *a, **k: None
+        for fn, port, scheme in ((cc_ftp, 2121, "ftp"), (cc_ssh, 2222, "ssh")):
+            assert any(f"{scheme}://10.0.0.1:{port} " in n for n in fn("10.0.0.1", [{"port": port}], False)["next"])
+        globals()["_cc_nxc"] = lambda res, *a, **k: ("bob", "p'w", "x")
+        nxt = [n for n in cc_winrm("10.0.0.1", [{"port": 5986}], False)["next"] if "evil-winrm" in n]
+        assert len(nxt) == 1 and " -S " in nxt[0], nxt
+        assert shlex.split(nxt[0], comments=True)[-1] == "p'w", nxt
+
+        # Shares SMB: espacios y metacaracteres citados; '..' no puede ser el directorio de botín
+        line = "  10   A        1  Mon Jan  1 00:00:00 2024\n"
+        globals()["have"] = lambda t: True
+        globals()["run_capture"] = _fake_run("  passwords.txt                       A       10  Mon Jan  1 00:00:00 2024\n" + line)
+        for share in ("Department Shares", "a$(touch PWNED)"):
+            res = _fp("smb", "SMB", [445])
+            _smb_spider(res, "10.0.0.1", share, "")
+            assert shlex.split(res["next"][0], comments=True)[1] == f"//10.0.0.1/{share}", res["next"]
+            globals()["run_capture"], run2 = _fake_run("NT_STATUS_ACCESS_DENIED"), globals()["run_capture"]
+            res = _fp("smb", "SMB", [445])
+            _loot_share(res, "10.0.0.1", share, ["-N"], None)
+            assert shlex.split(res["steps"][-1]["cmd"], comments=True)[1] == f"//10.0.0.1/{share}", res["steps"]
+            globals()["run_capture"] = run2
+        assert _fs_safe("..") == _fs_safe(".") == "share"
+        assert _fs_safe("Department Shares") == "Department_Shares" and _fs_safe(".backup") == ".backup"
+    finally:
+        globals().update(saved)
+        ftplib.FTP, smtplib.SMTP = ftp0, smtp0
 
 
 def _selftest_informe():
