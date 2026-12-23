@@ -1119,7 +1119,263 @@ def _selftest_parsers():
 
 def _selftest_aud_smb():
     """Regresiones de la auditoría 2.39.2: lote smb."""
-    pass
+    import contextlib
+    import io
+    import shlex
+    import tempfile
+    from pathlib import Path
+
+    @contextlib.contextmanager
+    def _fakes(**fakes):
+        real = {k: globals()[k] for k in fakes}
+        globals().update(fakes)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                yield
+        finally:
+            globals().update(real)
+
+    def _texts(res):
+        return [t for _s, t in res["findings"]]
+
+    def _ls(*names, size=40):
+        return "".join(f"  {n}    A    {size}  Mon Jan  1 00:00:00 2024\n" for n in names)
+
+    def _fake_share(files, contents=None, listing=None, get_fails=()):
+        """smbclient de mentira: 'recurse ON; ls' da `listing`; cada 'get' escribe el contenido."""
+        def run(cmd, timeout=None, **kw):
+            if cmd[-1] == "recurse ON; ls":
+                return listing if listing is not None else (0, _ls(*files))
+            for g in cmd[-1].split("; "):
+                if g.startswith("get "):
+                    _g, rel, local = shlex.split(g.replace("\\", "/"))
+                    if rel.replace("/", "\\") not in get_fails:
+                        Path(local).write_bytes((contents or {}).get(rel.replace("/", "\\"), b"nada\n"))
+            return 0, ""
+        return run
+
+    def _loot(run, base, share="IT", res=None, **kw):
+        res = res if res is not None else _fp("loot-test", "x", [445])
+        with _fakes(have=lambda n: True, run_capture=run):
+            state = _loot_share(res, "10.0.0.5", share, ["-N"], base, **kw)
+        return res, state
+
+    # SMB-1: con hash, la marca va antes de -U; y con Kerberos se descarga con un TGT sacado por nxc
+    nt = "0123456789abcdef" * 2
+    auth = _smbclient_auth("ana", nt, is_hash=True, domain="lab.test", use_krb=True)
+    assert auth.index("--pw-nt-hash") < auth.index("-U"), auth
+    smb_calls = []
+
+    def _krb_run(cmd, timeout=None, **kw):
+        if "--generate-tgt" in cmd:
+            Path(cmd[cmd.index("--generate-tgt") + 1]).write_text("cc")
+            return 0, "SMB 10.0.0.5 445 H [+] TGT saved\n"
+        if cmd[0] == "smbclient":
+            smb_calls.append(cmd)
+            return 1, "session setup failed: NT_STATUS_LOGON_FAILURE"
+        if "--shares" in cmd:
+            return 0, ("SMB 10.0.0.5 445 H [*] Windows (name:H) (domain:lab.test)\nSMB 10.0.0.5 445 H [+] lab.test\\ana \n"
+                       "SMB 10.0.0.5 445 H HR              READ            \n"
+                       "SMB 10.0.0.5 445 H IT              READ            \n"
+                       "SMB 10.0.0.5 445 H ADMIN$          READ,WRITE      \n"
+                       "SMB 10.0.0.5 445 H C$              READ,WRITE      \n")
+        return 0, "SMB 10.0.0.5 445 H [+] ok\n"
+
+    def _cred(run, **kw):
+        res = _fp("reuse-smb", "x", [445])
+        extra = kw.pop("argv", [])
+        a = {"is_hash": False, "use_krb": False, "is_dc": False, "secret": "Clave-1", "pool": None, **kw}
+        with _fakes(have=lambda n: True, run_capture=run, LOOT=True,
+                    _run_capture_progressive=lambda cmd, **k: run(cmd)):
+            _creds_enum_smb(res, "nxc", "10.0.0.5", "ana", a["secret"], a["is_hash"], a["is_dc"], None, set(),
+                            "lab.test", a["use_krb"], None, "locales",
+                            lambda: ["-u", "ana", "-p", "f"] + extra, "-u ana", lambda o: o, pool=a["pool"])
+        return res
+
+    res = _cred(_krb_run, is_hash=True, use_krb=True, secret=nt)
+    assert any(x.startswith("--use-krb5-ccache=") for x in smb_calls[0]) and "-U" not in smb_calls[0], smb_calls[0]
+    # SMB-1/SMB-3: si no abre sesión, no se repite con los demás shares, y queda dicho
+    assert len(smb_calls) == 1, smb_calls
+    assert any("'HR'" in g and "NT_STATUS_LOGON_FAILURE" in g for g in res["gaps"]), res["gaps"]
+    assert any("'IT'" in g and "no intentado" in g for g in res["gaps"]), res["gaps"]
+    assert any("share(s) legible(s)" in t and "sin revisar del todo: HR, IT" in t for t in _texts(res)), _texts(res)
+    # SMB-19: el hallazgo de escritura nombra shares; ADMIN$/C$ no cuentan
+    assert not any("ESCRIBIBLE" in t for t in _texts(res)), _texts(res)
+
+    with tempfile.TemporaryDirectory() as td:
+        # SMB-3/NUC-6: listado cortado y 'get' fallidos = hueco de cobertura; otra credencial lo cierra
+        res, state = _loot(_fake_share([], listing=(None, _ls("a.txt"))), td)
+        assert state == "parcial" and any("se cortó" in g for g in res["gaps"]), res
+        res, state = _loot(_fake_share(["a.txt", "b.txt"], get_fails=("b.txt",)), f"{td}/g", cred_label="ana")
+        assert state == "parcial" and any("descargas fallidas" in g and "1 fichero" in g for g in res["gaps"]), res
+        ok, state = _loot(_fake_share(["c.txt"]), f"{td}/ok", cred_label="leo")
+        assert state == "ok" and not ok.get("gaps"), ok
+        merged = _merge_creds_provided_footprint(res, ok)
+        assert not merged.get("gaps"), merged["gaps"]
+
+        # SMB-8: DPAPI (solo GUID como clave), Office cifrado y nombres de tickets/historial
+        sid = "S-1-5-21-111-222-333-1001"
+        blob = "P\\AppData\\Roaming\\Microsoft\\Credentials\\ABCDEF0123456789"
+        key = f"P\\AppData\\Roaming\\Microsoft\\Protect\\{sid}\\11111111-2222-3333-4444-555555555555"
+        pref = f"P\\AppData\\Roaming\\Microsoft\\Protect\\{sid}\\Preferred"
+        office = b"\xd0\xcf\x11\xe0" + b"\x00" * 64 + "EncryptedPackage".encode("utf-16-le")
+        res, _s = _loot(_fake_share([blob, key, pref, "notas.xlsx"],
+                                    contents={blob: b"\x00\x01", key: b"\x00\x02", "notas.xlsx": office}), f"{td}/d")
+        dp = [t for t in _texts(res) if "DPAPI" in t]
+        assert len(dp) == 1 and sid in dp[0] and "1 clave(s)" in dp[0], _texts(res)
+        assert any("masterkey -file" in c for c in res["next"]) and any("credential -file" in c for c in res["next"])
+        assert any("Office cifrado" in t for t in _texts(res)), _texts(res)
+        for name in ("a.kirbi", "krb5cc_1000", "x.rdp", "confCons.xml", "ConsoleHost_history.txt"):
+            assert _LOOT_HIVALUE_NAME_RE.search(f"d\\{name}"), name
+
+        # SMB-16: el tope de 800 prioriza y se dice
+        many = [f"f{i}.dat" for i in range(810)] + ["clave.kdbx"]
+        res, state = _loot(_fake_share(many), f"{td}/m")
+        assert state == "parcial" and any("tope de 800" in g and "11 sin descargar" in g for g in res["gaps"]), res.get("gaps")
+        assert any("clave.kdbx" in t for t in _texts(res)), _texts(res)[:3]
+
+    # SMB-18: rutas largas enteras; el filtro de ruido entiende '\'
+    deep = "\\".join(["carpeta_con_nombre_largo"] * 10)
+    assert _smb_recurse_files(f"\\{deep}\n" + _ls("web.config")) == [(f"{deep}\\web.config", 40)]
+    assert _SPIDER_FP_PATH_RE.search("Users\\x\\Temp\\MSI1a2b.LOG")
+
+    # SMB-11: --local-auth → smbclient con el nombre del equipo, no con el dominio
+    seen_auth = []
+
+    def _la_run(cmd, timeout=None, **kw):
+        if cmd[0] == "smbclient":
+            if "-A" in cmd:
+                seen_auth.append(Path(cmd[cmd.index("-A") + 1]).read_text())
+            return 0, ""
+        if "--shares" in cmd:
+            return 0, ("SMB 10.0.0.5 445 SRV [*] Windows (name:SRV) (domain:lab.test)\nSMB 10.0.0.5 445 SRV [+] SRV\\ana \n"
+                       "SMB 10.0.0.5 445 SRV IT              READ            \n")
+        return 0, "SMB 10.0.0.5 445 SRV [+] ok\n"
+    _cred(_la_run, argv=["--local-auth"])
+    assert seen_auth and "domain = SRV\n" in seen_auth[0], seen_auth
+
+    # SMB-12: gpp_password se lee (NUL y relleno fuera), se enseña y va al pool
+
+    def nul(t):
+        return "".join(c + "\x00" for c in t)
+    gpp = ("GPP_PASS... 10.0.0.5 445 DC [+] Found credentials in lab.test/Policies/x/Groups.xml\n"
+           f"GPP_PASS... 10.0.0.5 445 DC Password: {nul('Inventada1')}\x04\x00\x04\x00\n"
+           "GPP_PASS... 10.0.0.5 445 DC userName: lab.test\\svc_x\n")
+    pool: list = []
+
+    def _gpp_run(cmd, timeout=None, **kw):
+        if "gpp_password" in cmd:
+            return 0, gpp
+        return 0, "SMB 10.0.0.5 445 DC [+] ok\n"
+    res = _cred(_gpp_run, is_dc=True, pool=pool)
+    assert {"user": "svc_x", "secret": "Inventada1", "is_hash": False} in pool, pool
+    assert any("contraseña Inventada1" in t for t in _texts(res)), _texts(res)
+
+    # NXC-19: listas de gpp_autologin con '\' y comilla simple
+    got = _parse_gpp_autologin("GPP_AUTO... 10.0.0.5 445 DC Usernames: ['LAB\\\\auto']\n"
+                               "GPP_AUTO... 10.0.0.5 445 DC Passwords: [\"pa'ss\"]\n")
+    assert got["usernames"] == ["LAB\\auto"] and got["passwords"] == ["pa'ss"], got
+
+    # NXC-16: con una credencial sin admin se repiten webdav/enum_av/ntlm_reflection
+    def _low_run(cmd, timeout=None, **kw):
+        if "ntlm_reflection" in cmd:
+            return 0, ("SMB 10.0.0.5 445 H [+] lab.test\\ana \n"
+                       "NTLM_REF... 10.0.0.5 445 H VULNERABLE (can relay SMB to any protocol on H)\n")
+        return 0, "SMB 10.0.0.5 445 H [+] ok\n"
+    res = _cred(_low_run)
+    assert any("CVE-2025-33073" in t and "VULNERABLE" in t for t in _texts(res)), _texts(res)
+
+    # NXC-12: nopac sin las líneas 'PAC size' no es «no vulnerable»
+    res = _cred(lambda cmd, timeout=None, **kw: (0, "SMB 10.0.0.5 445 DC [+] ok\n"), is_dc=True)
+    assert any("noPac" in g and "NO comprobado" in g for g in res["gaps"]), res.get("gaps")
+
+    # fp_smb sin credenciales
+    def _fp_run(shares="", banner="SMB 10.0.0.5 445 H [*] Windows (name:H) (domain:lab.test) (signing:True) (SMBv1:None)\n",
+                mods=None, seen=None):
+        def run(cmd, timeout=None, **kw):
+            if seen is not None:
+                seen.append(cmd)
+            if cmd[0] == "smbclient":
+                return (1, "NT_STATUS_IO_TIMEOUT") if "ls" in cmd[-1] else (0, "")
+            if cmd[0] == "rpcclient":
+                return 0, ""
+            login = f"{banner}SMB 10.0.0.5 445 H [+] lab.test\\: \n"
+            if "--shares" in cmd:
+                return 0, login + (shares if cmd[cmd.index("-u") + 1] != "Administrator" else "")
+            if mods and "-M" in cmd:
+                return mods(cmd, login)
+            return 0, login
+        return run
+
+    def _anon(run, have_=("smbclient",), ports=(445,), dc=False, progressive=None):
+        ports_ = [{"port": n, "name": "smb", "scripts": {}} for n in ports]
+        services = ports_ + ([{"port": 88, "name": "kerberos-sec", "scripts": {}}] if dc else [])
+        with _fakes(have=lambda n: n in have_, nxc_bin=lambda: "nxc", run_capture=run, LOOT=True,
+                    _run_capture_progressive=progressive or (lambda cmd, **k: (0, ""))):
+            return fp_smb("10.0.0.5", ports_, services, {}, False)
+
+    share = "SMB 10.0.0.5 445 H Backups         READ            \n"
+    # SMB-14: sin smbclient se dice; con listado fallido no se anuncia spidering y la sección se conserva
+    res = _anon(_fp_run(share), have_=())
+    assert any("'Backups'" in g and "falta smbclient" in g for g in res["gaps"]), res.get("gaps")
+    res = _anon(_fp_run(share))
+    assert not any("spidering de" in t for t in _texts(res)), _texts(res)
+    assert any("'Backups'" in g for g in res["_loot_fp"]["gaps"]), res["_loot_fp"]
+    # SMB-19: un share = un hallazgo con sus identidades; GPT.INI no es botín
+    assert len([t for t in _texts(res) if "legible (READ)" in t]) == 1, _texts(res)
+    assert _interesting_files(_ls("GPT.INI", "web.config")) == ["web.config"]
+
+    # SMB-20: sin banner ni módulos, se dice; solo 139 → --port 139 y smbghost sin comprobar
+    res = _anon(lambda cmd, timeout=None, **kw: (None, ""))
+    assert any("firma SMB" in g and "webdav" in g and "smbghost" in g for g in res["gaps"]), res.get("gaps")
+    # RARO-9: el puerto detectado llega a nxc y smbclient
+    seen: list = []
+    res = _anon(_fp_run(seen=seen), ports=(139,))
+    assert all("--port" in c for c in seen if c[0] == "nxc") and all("-p" in c for c in seen if c[0] == "smbclient"), seen
+    assert any("smbghost" in g for g in res["gaps"]), res.get("gaps")
+    with _fakes(have=lambda n: False, nxc_bin=lambda: "nxc",
+                run_capture=lambda cmd, timeout=None, **kw: (0, "MSSQL 10.0.0.5 49743 H [+] H\\sa: \n")):
+        ms = fp_mssql("10.0.0.5", [{"port": 49743}], [], {}, False)
+    assert any("--port 49743" in n and "--local-auth" in n for n in ms["next"]), ms["next"]
+    assert any("impacket-mssqlclient" in n and "-port 49743" in n for n in ms["next"]), ms["next"]
+
+    # SMB-9: Zerologon tiene tres desenlaces
+    def _zl(output):
+        return _fp_run(mods=lambda cmd, login: output if "zerologon" in cmd else (0, login))
+    res = _anon(_zl((None, "SMB 10.0.0.5 445 H [+] lab.test\\: \n")), dc=True)
+    assert any("Zerologon" in g for g in res["gaps"]), res.get("gaps")
+    res = _anon(_zl((0, "ZEROLOGON 10.0.0.5 445 H Attack failed. Target is probably patched.\n")), dc=True)
+    assert not any("Zerologon" in g for g in res.get("gaps", [])), res.get("gaps")
+
+    # RARO-20: con NTLM desactivado no se sugiere una orden sin -k
+    def _nontlm(cmd, timeout=None, **kw):
+        if cmd[0] == "nxc":
+            return 0, "SMB 10.0.0.5 445 DC01 [*] x64 (name:DC01) (domain:lab.test) (signing:True) (SMBv1:None) (NTLM:False)\n"
+        return 0, ""
+    res = _anon(_nontlm, dc=True)
+    assert any("DC01.lab.test" in n and " -k " in n for n in res["next"]), res["next"]
+
+    # SMB-15: descripciones de --users anónimo, y sesión nula en un equipo que no es DC
+    users = ("SMB 10.0.0.5 445 H -Username-   -Last PW Set-   -BadPW- -Description-\n"
+             "SMB 10.0.0.5 445 H marta        2024-01-01 10:00:00 0   password inicial: Cambiame9 \n")
+
+    def _prog(cmd, **kw):
+        return 0, users if "--users" in cmd else ""
+    for dc in (True, False):
+        res = _anon(_fp_run(share), dc=dc, progressive=_prog)
+        assert any("descripción del usuario marta" in t for t in _texts(res)), (dc, _texts(res))
+
+    # SRV-1: la fecha real de nfs-ls ('2010-06-10T10:22:31'); '.' y directorios de root no son señal
+    nfs = ("nfs-ls: Volume /srv/datos\n"
+           "  access: Read Lookup\n"
+           "PERMISSION  UID   GID   SIZE  TIME                 FILENAME\n"
+           "drwxr-xr-x  0     0     4096  2010-06-10T10:22:31  .\n"
+           "drwxr-xr-x  0     0     4096  2010-06-10T10:22:31  comun\n"
+           "-rw-r--r--  1000  100   1675  2010-06-10T10:22:31  id_rsa\n"
+           "-rw-r--r--  1000  100   20    2010-06-10T10:22:31  web config.kdbx\n")
+    hits = _nfs_sensitive_files_from_ls(nfs)
+    assert [h["name"] for h in hits] == ["id_rsa", "web config.kdbx"], hits
+    assert hits[0]["volume"] == "/srv/datos"
 
     # fin del lote smb
 
@@ -4553,7 +4809,7 @@ def _selftest_impl():
     assert _smbclient_auth("svc", "P@ss") == ["-U", "svc%P@ss"]
     assert _smbclient_auth("svc", "P@ss", domain="CORP") == ["-U", "CORP\\svc%P@ss"]
     assert _smbclient_auth("adm", "aad3b435b51404eeaad3b435b51404ee:" + "de" * 16, is_hash=True) \
-        == ["-U", "adm%" + "de" * 16, "--pw-nt-hash"]
+        == ["--pw-nt-hash", "-U", "adm%" + "de" * 16]      # la marca ANTES de -U (smbclient procesa -U en el acto)
     # _smbclient_auth use_krb=True: '-U user%pass' + '--realm=<DOM>' + '-k'. El '--realm' es el
     # arreglo del bug reproducido en un DC de laboratorio (Samba AD, NTLM off) contra smbclient 4.23
     # —el de un Kali al día—: SIN '--realm', '-U dom\\user%pass -k' aborta con NT_STATUS_INVALID_
@@ -4564,7 +4820,7 @@ def _selftest_impl():
         == ["-U", "corp.lab\\svc%P@ss", "--realm=CORP.LAB", "-k"]
     assert _smbclient_auth("adm", "aad3b435b51404eeaad3b435b51404ee:" + "de" * 16, is_hash=True,
                            domain="corp.lab", use_krb=True) \
-        == ["-U", "corp.lab\\adm%" + "de" * 16, "--pw-nt-hash", "--realm=CORP.LAB", "-k"]
+        == ["--pw-nt-hash", "-U", "corp.lab\\adm%" + "de" * 16, "--realm=CORP.LAB", "-k"]
     # use_krb sin dominio conocido (caso raro: NTLM restringido pero dominio aún sin confirmar):
     # no se puede formar el realm → '-k' solo (mejor esfuerzo, igual que antes de este arreglo).
     assert _smbclient_auth("svc", "P@ss", use_krb=True) == ["-U", "svc%P@ss", "-k"]
