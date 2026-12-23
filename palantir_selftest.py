@@ -1117,6 +1117,76 @@ def _selftest_parsers():
         assert any(_needle in t for _s, t in _krb["findings"]), (_needle, _krb["findings"])
 
 
+def _selftest_aud_smb():
+    """Regresiones de la auditoría 2.39.2: lote smb."""
+    pass
+
+    # fin del lote smb
+
+
+def _selftest_aud_nxc():
+    """Regresiones de la auditoría 2.39.2: lote nxc."""
+    pass
+
+    # fin del lote nxc
+
+
+def _selftest_aud_ldap():
+    """Regresiones de la auditoría 2.39.2: lote ldap."""
+    pass
+
+    # fin del lote ldap
+
+
+def _selftest_aud_acl():
+    """Regresiones de la auditoría 2.39.2: lote acl."""
+    pass
+
+    # fin del lote acl
+
+
+def _selftest_aud_kerberos():
+    """Regresiones de la auditoría 2.39.2: lote kerberos."""
+    pass
+
+    # fin del lote kerberos
+
+
+def _selftest_aud_web():
+    """Regresiones de la auditoría 2.39.2: lote web."""
+    pass
+
+    # fin del lote web
+
+
+def _selftest_aud_servicios():
+    """Regresiones de la auditoría 2.39.2: lote servicios."""
+    pass
+
+    # fin del lote servicios
+
+
+def _selftest_aud_creds():
+    """Regresiones de la auditoría 2.39.2: lote creds."""
+    pass
+
+    # fin del lote creds
+
+
+def _selftest_aud_resume():
+    """Regresiones de la auditoría 2.39.2: lote resume."""
+    pass
+
+    # fin del lote resume
+
+
+def _selftest_aud_nucleo():
+    """Regresiones de la auditoría 2.39.2: lote nucleo."""
+    pass
+
+    # fin del lote nucleo
+
+
 def _selftest_impl():
     import tempfile
 
@@ -15263,4 +15333,14 @@ def _selftest_impl():
     _selftest_servicios()
     _selftest_informe()
     _selftest_parsers()
+    _selftest_aud_smb()
+    _selftest_aud_nxc()
+    _selftest_aud_ldap()
+    _selftest_aud_acl()
+    _selftest_aud_kerberos()
+    _selftest_aud_web()
+    _selftest_aud_servicios()
+    _selftest_aud_creds()
+    _selftest_aud_resume()
+    _selftest_aud_nucleo()
     print("selftest OK")
