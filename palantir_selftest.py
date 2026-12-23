@@ -1754,7 +1754,244 @@ def _selftest_aud_ldap():
 
 def _selftest_aud_acl():
     """Regresiones de la auditoría 2.39.2: lote acl."""
-    pass
+    import contextlib
+    import io
+    import tempfile
+
+    @contextlib.contextmanager
+    def _patched(**fakes):
+        real = {k: globals()[k] for k in fakes if k in globals()}
+        globals().update(fakes)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                yield
+        finally:
+            globals().update(real)
+
+    ip, dom = "10.9.0.1", "corp.local"
+
+    def _ace(n, mask, who, sid, extra=""):
+        pre = "LDAP 10.9.0.1 389 DC01 "
+        return (f"{pre}ACE[{n}] info\n{pre}\tAccess mask : {mask}\n" + (pre + "\t" + extra + "\n" if extra else "")
+                + f"{pre}\tTrustee (SID) : {who} ({sid})\n")
+
+    def _guid(g):
+        return f"Object type (GUID) : X ({g}-0000-0000-0000-000000000000)"
+
+    # LDAP-12: una escritura sobre 'description' no es abusable; GenericWrite no resetea contraseñas.
+    _desc = _ace(0, "ReadProperty, WriteProperty", "ana", "S-1-5-21-1-2-3-1100", _guid("bf967950"))
+    assert _parse_daclread_rights(_desc) == []
+    _gw = _acl_abuse_cmds(["WriteProperties", "Self"], "Administrator", "ana", "Clave.1", False, dom, ip, kind="account")
+    assert not any("set password Administrator" in c for c in _gw) and any("certipy shadow" in c for c in _gw), _gw
+    _wdgw = _acl_abuse_cmds(["WriteDACL", "GenericWrite"], "Administrator", "ana", "Clave.1", False, dom, ip, kind="account")
+    assert "add genericAll" in _wdgw[0], _wdgw
+
+    base = "dc=corp,dc=local"
+    mysid, helpsid = "S-1-5-21-1-2-3-1100", "S-1-5-21-1-2-3-1200"
+
+    def _ldap_fake(acls, groups, runs, sids_ok=True):
+        def _run(cmd, **kw):
+            pre = "LDAP 10.9.0.1 389 DC01 "
+            ok = f"{pre}[+] corp.local\\ana:x\n"
+            if "--query" in cmd:
+                if not sids_ok:
+                    return 1, f"{pre}[-] LDAPSessionError\n"
+                flt = cmd[cmd.index("--query") + 1]
+                if flt.startswith("(sAMAccountName="):
+                    who = flt[len("(sAMAccountName="):-1]
+                    return 0, (ok + f"{pre}[+] Response for object: CN={who},DC=corp\n"
+                               f"{pre}objectSid            {mysid}\n{pre}primaryGroupID       513\n")
+                return 0, ok + "".join(f"{pre}[+] Response for object: CN={n},DC=corp\n{pre}objectSid  {s}\n"
+                                       f"{pre}sAMAccountName  {n}\n" for n, s in groups)
+            opts = cmd[cmd.index("-o") + 1:]
+            runs.append(opts)
+            tgt = opts[0].split("=", 1)[1]
+            if tgt == "Exchange Windows Permissions":
+                return 0, ok + f"{pre}[-] Target SID not found in LDAP ({tgt})\n"
+            raw = acls.get(tgt, _ace(9, "ReadProperties", "otro", "S-1-5-21-1-2-3-999"))
+            if any(o.startswith("PRINCIPAL=") for o in opts):   # como nxc: solo las ACE directas
+                raw = _daclread_filter(raw, {mysid}) if "PRINCIPAL=ana" in opts else ""
+            return 0, ok + raw
+        return _run
+
+    def _audit(run, seen=None, user="ana"):
+        res = _fp("reuse-ldap", "x", [389])
+        with _patched(_run_capture_retry=run):
+            _surface_acl_abuse(res, "nxc", ip, user, "Clave.1", False, dom, base, ["-u", user], f"-u {user}",
+                               set() if seen is None else seen)
+        return res
+
+    def _texts(res, sev):
+        return [t for s, t in res["findings"] if s == sev]
+
+    # LDAP-14: un derecho heredado por grupo se ve; INHERIT_ONLY no se aplica al objeto; cada DACL se
+    # lee una vez y la segunda credencial la reutiliza. NXC-18: sin Exchange no hay aviso.
+    _DACL_READS.clear()
+    acls = {"Administrator": _ace(1, "GenericAll (0x10000000)", "HELPDESK", helpsid),
+            base: _ace(2, "WriteDACL", "HELPDESK", helpsid, "ACE flags : CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE")}
+    runs: list = []
+    seen: set = set()
+    res = _audit(_ldap_fake(acls, [("HELPDESK", helpsid)], runs), seen)
+    crit = _texts(res, "critica")
+    assert len(crit) == 1 and "sobre la cuenta 'Administrator' (vía HELPDESK)" in crit[0], res["findings"]
+    assert len(runs) == len({r[0] for r in runs}) == 6 and not any("PRINCIPAL" in o for r in runs for o in r), runs
+    assert not any("PRINCIPAL=" in st["cmd"] for st in res["steps"]), res["steps"]
+    assert not any("Exchange Windows Permissions)" in t for t in _texts(res, "info")), res["findings"]
+    assert sum("por grupos" in t and "no se miraron" in t for t in _texts(res, "info")) == 1, res["findings"]
+    assert any("get writable" in n for n in res["next"])
+    n = len(runs)
+    _audit(_ldap_fake(acls, [("HELPDESK", helpsid)], runs), seen, user="eva")
+    assert [r[0] for r in runs[n:]] == ["TARGET=Exchange Windows Permissions"], runs[n:]
+    _DACL_READS.clear()
+    _rep = _ace(4, "ControlAccess", "HELPDESK", helpsid, _guid("1131f6ad"))
+    res = _audit(_ldap_fake({base: _rep}, [("HELPDESK", helpsid)], []))
+    assert any("DCSync viable" in t and "(vía HELPDESK)" in t for t in _texts(res, "critica")), res["findings"]
+    # LDAP-12 (grupo): AllExtendedRights solo queda «a verificar» y no es arista a DA.
+    _DACL_READS.clear()
+    res = _audit(_ldap_fake({"Domain Admins": _ace(3, "AllExtendedRights", "ana", mysid)}, [], []))
+    assert any("Domain Admins" in t and "a verificar" in t for t in _texts(res, "alta")), res["findings"]
+    assert not any("Domain Admins" in t for t in _texts(res, "critica"))
+    assert not _ad_attack_graph(res["findings"], ip)["edges"]
+    # LDAP-14 sin SID: se dice que los permisos por grupo no se miraron.
+    _DACL_READS.clear()
+    res = _audit(_ldap_fake(acls, [], [], sids_ok=False))
+    assert any("NO se comprobaron" in t and "grupos" in t for t in _texts(res, "info")), res["findings"]
+
+    # LDAP-17: con la credencial de un DA no hay «camino»; con otra, se nombra y usa su comando.
+    _da = ("critica", "AD (cred Administrator): DCSync viable — «Administrator» es miembro de 'Domain Admins'")
+    fpr = _ad_path_footprint([_da], ip, has_creds=True)
+    assert fpr and not any(s == "critica" for s, _t in fpr["findings"]), fpr
+    assert "ya comprometido" in fpr["findings"][0][1]
+    _pwn = [("critica", "SMB: credencial aportada «boss:x» da acceso de ADMINISTRADOR (Pwn3d!)"),
+            ("critica", "AD (cred boss): DCSync viable — «boss» tiene DS-Replication-Get-Changes-All")]
+    assert not any(s == "critica" for s, _t in _ad_path_footprint(_pwn, ip, has_creds=True, is_dc=True)["findings"])
+    _ch = ("critica", "AD (cred ana): «ana» tiene GenericAll sobre el grupo 'Exchange Windows Permissions' → "
+                      "ruta de 2 saltos a DCSync")
+    fpr = _ad_path_footprint([_da, _ch], ip, has_creds=True, finding_cmds={_ch[1]: ["comando-real"]})
+    assert any(s == "critica" and "(«ana»)" in t for s, t in fpr["findings"]), fpr
+    assert "comando-real" in fpr["next"], fpr["next"]
+    # LDAP-17 (robustez): si el grupo admin (RID 512/519/544) no resuelve a nombre, el hallazgo lo
+    # nombra igualmente por su RID y el reasoner sigue suprimiendo el camino (no reaparece el falso DA).
+    _DACL_READS.clear()
+    _dasid = "S-1-5-21-1-2-3-512"
+    res = _audit(_ldap_fake({base: _ace(4, "ControlAccess", "DA", _dasid, _guid("1131f6ad"))},
+                            [("", _dasid)], []))
+    _dcs = [t for s, t in res["findings"] if "DCSync viable" in t]
+    assert _dcs and "es miembro de 'Domain Admins'" in _dcs[0], res["findings"]
+    assert not any(s == "critica" for s, _t in
+                   _ad_path_footprint(res["findings"], ip, has_creds=True, is_dc=True)["findings"])
+
+    # RARO-13: el relay sin comprobar no es crítico ni camino a DA.
+    smb, rpc = _fp("smb", "SMB", [445]), _fp("msrpc", "MSRPC", [135])
+    smb["_signing_disabled"], rpc["_coerce"], rpc["_coerce_via"] = True, True, "MS-RPRN"
+    _combine_relay_opportunity([smb, rpc], ip)
+    assert [s for s, _t in smb["findings"]] == ["media"] and any("ntlm_reflection" in c for c in smb["next"])
+    assert not _ad_attack_graph(smb["findings"], ip)["edges"]
+
+    # NUC-16: GPO de fábrica es info y lo propio va en una línea; «válida» va detrás de otra «alta».
+    res = _fp("smb", "SMB", [445])
+    _gpp_priv_findings(res, "ana", "SMB x 445 DC SeBackupPrivilege: Administrators, Backup Operators\n"
+                                   "SMB x 445 DC SeDebugPrivilege: Administrators", set())
+    assert [s for s, _t in res["findings"]] == ["info"], res["findings"]
+    res = _fp("smb", "SMB", [445])
+    _gpp_priv_findings(res, "ana", "SMB x 445 DC SeBackupPrivilege: Administrators, svc_bk\n"
+                                   "SMB x 445 DC SeDebugPrivilege: svc_dbg", set())
+    # Una 'alta' por privilegio peligroso con titular propio (ver _gpp_priv_findings, NXC-9/SMB-17);
+    # el nombre de fábrica (Administrators) se conserva pero se nombra el titular NO de fábrica.
+    assert [s for s, _t in res["findings"]] == ["alta", "alta"], res["findings"]
+    assert any("svc_bk" in t for _s, t in res["findings"]) and any("svc_dbg" in t for _s, t in res["findings"]), res["findings"]
+    # NUC-16: SeImpersonate a SERVICE/LOCAL/NETWORK SERVICE (S-1-5-6/19/20) es de fábrica en la
+    # Default Domain Controllers Policy → info, no 'alta' falsa; una cuenta propia sí dispara 'alta'.
+    res = _fp("smb", "SMB", [445])
+    _gpp_priv_findings(res, "ana", "SMB x 445 DC SeImpersonatePrivilege: Administrators, Service, NT Authority\n"
+                                   "SMB x 445 DC SeAssignPrimaryTokenPrivilege: Local Service, Network Service", set())
+    assert [s for s, _t in res["findings"]] == ["info"], res["findings"]
+    res = _fp("smb", "SMB", [445])
+    _gpp_priv_findings(res, "ana", "SMB x 445 DC SeImpersonatePrivilege: Administrators, Service, svc_web", set())
+    # La cuenta de fábrica (Service) puede aparecer en la lista completa de titulares, pero la
+    # cláusula «NO de fábrica» debe nombrar solo svc_web.
+    _nd = (res["findings"][0][1] if res["findings"] else "").split("NO de fábrica:", 1)[-1]
+    assert [s for s, _t in res["findings"]] == ["alta"] and "svc_web" in _nd \
+        and "Service" not in _nd, res["findings"]
+    res = _fp("reuse-smb", "x", [445])
+    res["findings"] = [("alta", "SMB: credencial aportada válida — «ana:x»"), ("alta", "SMB: clave privada hallada")]
+    assert [w["title"] for w in quick_wins([res])][0] == "SMB: clave privada hallada"
+
+    def _members(cmd, **kw):
+        if "--groups" in cmd and cmd[-1] in ("Domain Admins", "DnsAdmins"):
+            return 0, "LDAP 10.9.0.1 389 DC01 Administrator\n"
+        return 0, ""
+
+    res = _fp("reuse-ldap", "x", [389])
+    with tempfile.TemporaryDirectory() as td, _patched(_run_capture_retry=_members,
+                                                       _run_capture_progressive=_members):
+        _creds_enum_ldap(res, "nxc", ip, "ana", "x", False, True, None, set(), "", False, Path(td), None,
+                         lambda: ["-u", "ana"], "***", "-u ana", [], lambda o: o)
+    _sev = {t.split("'")[1]: s for s, t in res["findings"] if "miembro(s)" in t}
+    assert _sev == {"Domain Admins": "info", "DnsAdmins": "alta"}, _sev
+
+    # NXC-18: las descripciones con contraseña se avisan una vez, no una por credencial.
+    seen = set()
+    res = _fp("reuse-ldap", "x", [389])
+    with tempfile.TemporaryDirectory() as td, _patched(_run_capture_retry=_members, _desc_users_hits=lambda o: True,
+                                                       _run_capture_progressive=_members):
+        for who in ("ana", "eva"):
+            _creds_enum_ldap(res, "nxc", ip, who, "x", False, False, None, seen, "", False, Path(td), None,
+                             lambda w=who: ["-u", w], "***", "-u x", [], lambda o: o)
+    assert sum("descripción de algún usuario" in t for _s, t in res["findings"]) == 1, res["findings"]
+
+    # NUC-13 y NUC-16 (Kerberos) por run_one: lo que halla --spray entra en el camino y en los comandos.
+    def _smb_fps(*a, **k):
+        f = _fp("smb", "SMB", [445])
+        f["next"].append("herramienta -u USER -p PASS")
+        return [f], {}
+
+    def _spray(*a, **k):
+        f = _fp("spray", "Spray", [])
+        f["findings"].append(("critica", "Password spraying: 1 credencial(es) VÁLIDA(S) — bea"))
+        f["sprayed"] = []
+        return f, [("bea", "Clave.1")]
+
+    def _reuse(*a, **k):
+        if not k.get("extra_pool"):
+            return []
+        f = _fp("reuse-smb", "x", [445])
+        f["_valid_cred"] = ("bea", "Clave.1")
+        f["findings"] = [("alta", "SMB: STATUS_NOT_SUPPORTED con NTLM, pero «bea» SÍ es una credencial VÁLIDA"),
+                         ("alta", "SMB: credencial aportada válida — «bea:Clave.1»"),
+                         ("critica", "AD (cred bea): DCSync viable — «bea» tiene DS-Replication-Get-Changes-All")]
+        return [f]
+
+    def _none(*a, **k):
+        return []
+
+    with tempfile.TemporaryDirectory() as td:
+        args = _build_argparser().parse_args([ip, "-o", td, "-D", dom, "--spray", "Clave.1"])
+        args._noninteractive = True
+        fakes = dict(
+            fast_ports=lambda *a, **k: [88],
+            deep_scan=lambda *a, **k: {"ports": [
+                {"port": p, "proto": "tcp", "state": "open", "name": nm, "product": "", "version": "",
+                 "extrainfo": "", "tunnel": "", "scripts": {}, "banner": ""}
+                for p, nm in ((88, "kerberos-sec"), (389, "ldap"), (445, "microsoft-ds"))], "host": {}},
+            udp_scan=_none, grab_all_banners=_none, primary_web_ports=lambda ip_, webs, hn=(): (webs, {}, []),
+            footprint_services=_smb_fps, vuln_search=_none, render_vulns=_none, creds_check=_none,
+            provided_creds_check=_reuse, brutespray_extra_creds_check=_none, _spray_phase=_spray,
+            maybe_add_hosts=_none, _make_hostname_symlinks=_none, chown_dirs=_none, chown_results=_none,
+            _resolves=lambda name: True, is_root=lambda: False, have=lambda name: True,
+            SPRAY_PASSWORDS=["Clave.1"], RESUME=False)
+        old_log, old_tls = _commands_log(), getattr(_TLS, "nmap_fresh_scan", False)
+        try:
+            with _patched(**fakes):
+                run_one(ip, None, args)
+        finally:
+            _set_commands_log(old_log)
+            _TLS.nmap_fresh_scan = old_tls
+        data = json.loads(next(Path(td).rglob("findings.json")).read_text(encoding="utf-8"))
+    by = {f["proto"]: f for f in data["footprints"]}
+    assert any("(«bea»)" in t for _s, t in by["adpath"]["findings"]), by["adpath"]["findings"]
+    assert "herramienta -u bea -p Clave.1" in by["smb"]["next"], by["smb"]["next"]
+    assert by["reuse-smb"]["findings"][0][0] == "info", by["reuse-smb"]["findings"]
 
     # fin del lote acl
 
@@ -6350,19 +6587,20 @@ def _selftest_impl():
     _fs_rpc = _fp("msrpc", "MSRPC / WMI", [135])
     _fs_rpc["_coerce"], _fs_rpc["_coerce_via"] = True, "MS-EFSR"
     _combine_relay_opportunity([_fs_smb, _fs_rpc], "10.0.0.1")
-    assert any(s == "critica" and "relay REFLEXIVO" in t and "MS-EFSR" in t for s, t in _fs_smb["findings"])
-    assert any("ntlmrelayx.py -t smb://10.0.0.1" in n for n in _fs_smb["next"])
+    # RARO-13: el assert antiguo fijaba una «critica» de relay reflexivo sin comprobar.
+    assert any(s == "media" and "posible relay NTLM, SIN comprobar" in t and "MS-EFSR" in t for s, t in _fs_smb["findings"])
+    assert any("-M ntlm_reflection" in n for n in _fs_smb["next"]) and not any("-t smb://10.0.0.1" in n for n in _fs_smb["next"])
     assert "_signing_disabled" not in _fs_smb and "_coerce" not in _fs_rpc and "_coerce_via" not in _fs_rpc
     # Solo signing, sin coacción → ningún hallazgo nuevo (pero SÍ limpia la metadata).
     _fs_smb2 = _fp("smb", "SMB / RPC", [445]); _fs_smb2["_signing_disabled"] = True
     _fs_rpc2 = _fp("msrpc", "MSRPC / WMI", [135]); _fs_rpc2["_coerce"] = False
     _combine_relay_opportunity([_fs_smb2, _fs_rpc2], "10.0.0.1")
-    assert not any("relay REFLEXIVO" in t for _s, t in _fs_smb2["findings"])
+    assert not any("posible relay" in t for _s, t in _fs_smb2["findings"])
     assert "_signing_disabled" not in _fs_smb2 and "_coerce" not in _fs_rpc2
     # Sin footprint msrpc en absoluto (ni siquiera se detectó el puerto 135) → no debe petar.
     _fs_smb3 = _fp("smb", "SMB / RPC", [445]); _fs_smb3["_signing_disabled"] = True
     _combine_relay_opportunity([_fs_smb3], "10.0.0.1")
-    assert not any("relay REFLEXIVO" in t for _s, t in _fs_smb3["findings"])
+    assert not any("posible relay" in t for _s, t in _fs_smb3["findings"])
     assert "_signing_disabled" not in _fs_smb3
 
     # _suggest_brutespray: 0 o 1 servicio "crackeable" → None (hydra por protocolo ya alcanza,
@@ -15842,11 +16080,13 @@ def _selftest_impl():
         assert "-p 80,443,8080,8443 10.9.9.9" in _meta(_d), _meta(_d)
         assert "SOLO se miraron 80/443/8080/8443" in _cov(_d), _cov(_d)
 
-    # E7 + L4: el camino «desde una credencial de dominio» exige un login confirmado, y el relay
-    # reflexivo ya existe cuando el reasoner corre
+    # E7 + L4: el camino «desde una credencial de dominio» exige un login confirmado, y el relay se
+    # combina antes del reasoner. (RARO-13: el relay sin comprobar ya no es arista a DA; el camino
+    # de esta prueba sale de un noPac.)
     def _relay_fps(*a, **k):
         smb = dict(_fp("smb", "SMB", [445]), _signing_disabled=True)
         rpc = dict(_fp("msrpc", "MSRPC", [135]), _coerce=True, _coerce_via="MS-EFSRPC")
+        smb["findings"] = [("critica", "SMB: ¡noPac! DC vulnerable (prueba)")]
         return [smb, rpc], {}
 
     def _adpath(data):
@@ -15866,7 +16106,8 @@ def _selftest_impl():
         with tempfile.TemporaryDirectory() as _td:
             _r, _b, _d = _run_fake(_td, argv=_argv7, over=dict(_relay, provided_creds_check=_pc))
             assert ("desde una credencial de dominio" in _adpath(_d)) is _want, (_argv7, _adpath(_d))
-            assert not _want or "relay reflexivo" in _adpath(_d), _adpath(_d)
+            assert not _want or "noPac" in _adpath(_d), _adpath(_d)
+            assert any("posible relay" in t for f in _d["footprints"] for _s, t in f["findings"]), _d["footprints"]
 
     # E10: findings.json se escribe atómicamente; uno corrupto se avisa (no en silencio)
     with tempfile.TemporaryDirectory() as _td:
