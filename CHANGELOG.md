@@ -6,6 +6,40 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.39.2] - 2026-12-24
+
+Enumeración AD por Kerberos más fiable contra DCs con NTLM restringido, y menos ruido de impacket/nxc en el informe. Sin flags nuevos.
+
+### Fixed
+
+- **adidnsdump por Kerberos**: con NTLM restringido en el DC (`use_krb`) el volcado de DNS interno
+  hacía un bind NTLM y fallaba con `invalidCredentials (49)` aunque la credencial fuese válida.
+  Ahora usa `-k -dc-ip <IP>` contra `ldap://<FQDN>` (Kerberos exige el FQDN en el SPN `ldap/<host>`,
+  no la IP). Si no se conoce el FQDN del DC en ese punto, queda como next-step manual en vez de
+  ejecutar un comando roto. Flags confirmados contra la fuente de adidnsdump 1.5.0 (`dnsdump.py`).
+- **secretsdump (DCSync-check) por Kerberos**: con `-k` el SPN es `cifs/<nombre tras @>`; al ir la IP
+  ahí (`cifs/10.x.x.x`) el KDC no lo conoce y la conexión fallaba ANTES de replicar → se reportaba
+  un falso «NO se pudo comprobar si esta credencial tiene DCSync». Ahora, con `use_krb` y FQDN del DC
+  conocido, apunta a `@<FQDN>` con `-target-ip <IP>` y `-dc-ip <IP>`. Confirmado contra impacket 0.13.1.
+
+### Changed
+
+- **Menos ruido de impacket/nxc en el informe**:
+  - El sanitizador de salida de nxc quita las líneas sueltas `unpack requires a buffer of N bytes`
+    (fallo interno de impacket al negociar DCOM en `nxc wmi` contra un DC que no completa; hermano del
+    `de 1 bytes` de SMBv1). La salida cruda sigue íntegra en `commands.log`.
+  - El aviso benigno `CCache file is not found. Skipping...` de GetUserSPNs/GetNPUsers/secretsdump con
+    `-k` (impacket pide acto seguido su propio TGT con la contraseña y continúa) se oculta de lo que se
+    muestra. Ya se ignoraba para clasificar el resultado; ahora tampoco ensucia el informe.
+- **Objetos eliminados (Deleted Objects)**: el next-step `Restore-ADObject` nombra ahora la credencial
+  que leyó el contenedor (la que tiene el permiso delegado para restaurar) — útil con un `--creds-file`
+  de varios usuarios.
+
+### Tests
+
+- Regresión para `_strip_nxc_noise` (caso WMI `unpack requires a buffer` suelto) y para el nuevo
+  `_strip_ccache_noise`.
+
 ## [2.39.1] - 2026-12-23
 
 Arreglo de `--loot`: con credencial por Kerberos no descargaba nada en Kali al día. Sin flags nuevos.
