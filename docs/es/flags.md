@@ -1,0 +1,212 @@
+# Flags
+
+[← Volver al README](../../README.es.md)
+
+## Objetivos
+
+| Flag | Qué hace |
+|---|---|
+| `target` | IP, CIDR (`10.10.10.0/24`), rango (`10.10.10.1-20`), hostname, o varios separados por coma (por espacio solo entre comillas: `'10.10.10.5 10.10.10.6'`). |
+| `--targets FICHERO` | Fichero con objetivos (uno por línea; `#` comenta). |
+| `--add-hosts` / `--no-add-hosts` | Añadir (sin preguntar / nunca) los dominios descubiertos a `/etc/hosts`. Por defecto, pregunta. |
+| `--no-sweep` | Desactiva la **Fase 0** (ping-sweep previo en CIDR/rangos). **ON por defecto salvo con `--tunnel`**. |
+| `--jobs N` / `-j` | Objetivos a escanear **en paralelo** (def. `1`). |
+
+## Escaneo
+
+| Flag | Qué hace |
+|---|---|
+| `--top` | Solo top-1000 puertos en la fase 1 (más rápido). |
+| `--aggressive` / `--no-aggressive` | 2º nmap con scripts `vuln`/backdoor **y** footprint profundo. **ON por defecto**. |
+| `--udp` / `--no-udp` | Barrido UDP de los puertos clave. **ON por defecto si root**. |
+| `--stealth` | nmap `-T2 -f`; ffuf con menos hilos, delay y UA normal. Mucho más lento. |
+| `--source-port PUERTO` | Puerto de origen para nmap y el banner grabbing. |
+| `--tcp-connect` (`--connect`) | Fuerza connect scan (`-sT`) aunque haya root. |
+| `--tunnel` (`--pivoting`, `--pivot`) | Escaneo apto para **pivoting/túnel**. Ver [Pivoteo / túneles](pivoting.md). |
+| `--resume` | Reutiliza los XML de nmap ya existentes Y, si los puertos/servicios no cambiaron, el footprint/searchsploit/credenciales por defecto del `findings.json` anterior: solo relanza fuzzing/informes y las credenciales aportadas nuevas (nunca se saltan). [más](#--resume) |
+| `--port PUERTOS` | Restringe TODO el escaneo a estos puertos en vez de `-p-`/`--top-ports`. |
+| `--min-rate N` | Paquetes/segundo mínimos de nmap (def. `5000`). **Se ignora con `--tunnel`**. |
+| `--no-scripts` / `--no-banner` / `--no-footprint` / `--no-searchsploit` / `--no-fuzz` / `--no-html` | Salta esa fase. `--no-html` quita todos los informes, no solo el HTML: `report.html`, `report.md`, `findings.json` y el índice de objetivos — así que un `--resume` posterior no tiene `findings.json` del que reutilizar fases. |
+
+## Web
+
+| Flag | Qué hace |
+|---|---|
+| `--proxy URL` | Proxy para ffuf (`http://host:puerto` o `socks5://host:puerto`). |
+| `--profile quick\|medium\|big` | Set de wordlists (def. `big`, usa varias; `medium` es una sola lista, más rápida). |
+| `-w L [L …]` | Wordlists explícitas (gana al `--profile`). |
+| `--no-big-wordlist` | No añadas `dirb/big.txt` a la(s) wordlist(s) elegida(s). |
+| `--fuzz-budget MIN` | Presupuesto TOTAL de ffuf por puerto web, en minutos (mín. 1). Por defecto 3 listas al tope de su `-maxtime`: 30 min normal · 60 min con `--tunnel` · 90 min con `--stealth`. [más](#--fuzz-budget) |
+| `--ext .php,.txt` | Fuerza extensiones (si no, se deducen del servidor). |
+| `--vhost DOMINIO` | Fuerza vhost fuzzing **y** AXFR DNS/WHOIS/crt.sh. |
+| `--vhost-names LISTA` | Vhosts YA CONOCIDOS, separados por coma. |
+| `--vhost-wordlist FICHERO` | Wordlist de subdominios para el vhost fuzzing. |
+| `--no-vhost-fuzz` | Salta SOLO la Fase 7 (adivinar subdominios); mantiene la Fase 6. |
+| `--nikto` / `--cms-scan` / `--crawl` / `--nuclei` | Escáneres web lentos, opt-in. Corren **después** del fuzzing (Fase 5e); `--nuclei` y `--crawl` se siembran con los directorios que ffuf descubrió. |
+
+## Credenciales
+
+| Flag | Qué hace |
+|---|---|
+| `--user USER` / `-u` | Fase 5d: usuario a reutilizar contra todos los servicios. |
+| `--pass PASS` / `-p` | Fase 5d: contraseña para `--user`. |
+| `--hash NTLM` / `-H` | Fase 5d: **pass-the-hash**. Incompatible con `--pass`/`--pass-list`/`--creds-file`. |
+| `--user-list FICHERO` / `-U` | Fase 5d: fichero con un usuario por línea. Con `-P` a la vez, **cruza** las dos listas. |
+| `--pass-list FICHERO` / `-P` | Fase 5d: fichero con una contraseña por línea. |
+| `--no-bruteforce` | Con `-U` **y** `-P`: empareja línea a línea en vez de cruzar. |
+| `--creds-file FICHERO` | Fase 5d: fichero `usuario:contraseña` — pares explícitos, sin cruzar. |
+| `--local-auth` | Fase 5d: añade `--local-auth` a `nxc` (cuenta local en un objetivo unido a dominio). |
+| `--hide-secrets` / `--hide-passwords` | Enmascara con `***` la contraseña/hash que **aportaste tú** en las vistas previas de comando del informe (terminal + HTML/MD/JSON). Por defecto se muestra en claro, para copiar y pegar; úsalo si el informe se va a compartir. Las credenciales válidas que palantir **descubre** siguen saliendo en claro: son botín, no tu entrada. |
+| `--default-creds` (`--creds`) | **Solo** credenciales por defecto. Incompatible con `--no-creds`. Lo que pidas de forma explícita se sigue ejecutando además: las credenciales de `-u/-p/-H/-U/-P` (Fase 5d), `--cve` y `--spray`. |
+| `--no-creds` | No probar credenciales por defecto. |
+
+## SMB y Active Directory
+
+| Flag | Qué hace |
+|---|---|
+| `-D DOMINIO` / `--domain` | Alias de `--vhost` pensado para boxes de solo-DNS/AD: fija el dominio para el AXFR del apex + brute de subzonas, WHOIS y crt.sh (y el vhost fuzzing si hay web). [más](#-d) |
+| `--snmp-wordlist FICHERO` | Wordlist de community strings para el brute SNMP. |
+| `--userenum-wordlist FICHERO` | Wordlist de usuarios para el `kerbrute userenum` de la Fase 5. |
+| `--no-userenum` | No ejecutar el `kerbrute userenum` automático. |
+| `--spray PASS` | **Password spraying AUTOMÁTICO** contra los usuarios AD descubiertos en vivo. Solo contra un **DC con dominio resuelto**. Paso **activo**: puede bloquear cuentas — `--safe` aborta en cuanto detecta un bloqueo. Lo rociado queda en `spray_history.json` y `--resume` no lo repite; los aciertos se reutilizan en los demás protocolos. |
+| `--loot [MB]` | **Botín de shares SMB — ACTIVO por defecto**: descarga (solo lectura) cada fichero bajo un cap de tamaño de los shares legibles a `<salida>/loot/<share>/` y hace grep LOCAL **dentro** de ellos, y lo encontrado va a una sección propia del informe, **"🗂️ Botín de shares SMB"** (HTML, Markdown y findings.json). [más](#--loot) |
+| `--no-loot` | Desactiva el botín de shares (no descarga ni greppea el *contenido*). Para recon rápido o si no quieres el tráfico/disco de las descargas. Con `--no-loot` puedes activar el antiguo spider de contenido de nxc con `--spider`. |
+| `--spider` | *(Heredado — requiere `--no-loot`.)* SMB: spidering de **contenido** de los shares legibles vía nxc (`--spider SHARE --content`). El botín por defecto ya lee dentro de los ficheros y con más detalle; este es el método antiguo de nxc, por si quieres su salida. Se ignora (con un aviso) si el botín está activo. |
+| `--pattern PATRON` | Patrón(es) para `--spider` (`nxc --pattern`), separados por coma. Si no lo das, `--spider` busca un regex de secretos por defecto. Dar `--pattern` implica `--spider` (y, como `--spider`, requiere `--no-loot`). |
+
+## Exploits y CVE
+
+| Flag | Qué hace |
+|---|---|
+| `--cve` | Fase 5b-bis: por cada producto+versión que nmap detectó, consulta la API pública de NVD por CVEs conocidos — complementa `searchsploit` (offline, solo exploits con PoC público) con CVEs sin exploit público y **severidad CVSS oficial** (no una estimación por título), y dice si la versión detectada cae **dentro** del rango vulnerable según los datos de CPE del propio CVE (`en rango` / `fuera de rango` / `sin verificar` si NVD no acotó versión). OFF por defecto: red real contra un tercero y su rate-limit (5 peticiones/30s sin `--nvd-key`). [más](#--cve) |
+| `--nvd-key APIKEY` | Clave de API de NVD gratuita (nvd.nist.gov/developers/request-an-api-key) — con `--cve`, sube el rate-limit de 5 a 50 peticiones/30s. Sin ella `--cve` funciona igual, solo más despacio en un objetivo con muchos servicios distintos. |
+
+## Herramientas e informes
+
+| Flag | Qué hace |
+|---|---|
+| `--install-missing` | Instala lo que falte sin preguntar. **Sin objetivo**, actúa de instalador. |
+| `--check-tools` | Solo lista qué falta y cómo instalarlo — no instala, no escanea. |
+| `--no-preflight` | No comprobar al arrancar las herramientas que falten. |
+| `-o DIR` / `--outdir DIR` | Carpeta base de resultados (def. `~/htb`). |
+| `-v` / `--verbose` | Eco en vivo de cada comando crudo y su salida cruda según se ejecuta, saltándose el resumen bonito (y el silencio de `--jobs`/listas grandes). Para diagnosticar un run que parece colgado o vacío. |
+| `--selftest` | Ejecuta las pruebas internas y sale. |
+
+## Sin escanear
+
+| Flag | Qué hace |
+|---|---|
+| `--winpeas FICHERO` | Offline, post-foothold: distila un volcado guardado de winPEAS (o pegas directos de `whoami /priv`, `whoami /groups`, `reg query`, `sc qc`) en los vectores de privesc Windows y sale. [más](#--winpeas) |
+| `--linpeas FICHERO` | Hermano Linux: distila un volcado de linPEAS (o pegas de `sudo -l`, `id`, `getcap -r /`, el `ls -l` de SUID) y sale. [más](#--linpeas) |
+| `--diff ANTERIOR NUEVO` | Compara dos escaneos y muestra QUÉ CAMBIÓ — puertos/servicios que aparecieron, se cerraron o cambiaron de versión; hallazgos nuevos, resueltos o con severidad distinta; y el delta de exposición — y sale, sin escanear nada. [más](#--diff) |
+
+## Opciones con más detalle
+
+### --resume
+
+Reutiliza los XML de nmap ya existentes Y, si los puertos/servicios no cambiaron, el footprint/searchsploit/credenciales por defecto del `findings.json` anterior: solo relanza fuzzing/informes y las credenciales aportadas nuevas (nunca se saltan). Dos cosas que **no** reutiliza: el vhost fuzzing (la Fase 7 se repite salvo `--no-fuzz`/`--no-vhost-fuzz`) y el footprint cuando añades `--nikto`/`--nuclei`/`--cms-scan`/`--crawl` (necesitan un `whatweb` recién hecho, así que se repite todo el footprint de la Fase 5).
+
+### --fuzz-budget
+
+Presupuesto TOTAL de ffuf por puerto web, en minutos (mín. 1). Por defecto 3 listas al tope de su `-maxtime`: 30 min normal · 60 min con `--tunnel` · 90 min con `--stealth`. Las wordlists por defecto van de PEQUEÑA a grande; cuando el presupuesto se agota las que quedan se omiten y el informe lo avisa (cobertura **PARCIAL**). Una lista cortada por `-maxtime` se marca como parcial: `--resume` ya no la da por completa.
+
+### -D
+
+Alias de `--vhost` pensado para boxes de solo-DNS/AD: fija el dominio para el AXFR del apex + brute de subzonas, WHOIS y crt.sh (y el vhost fuzzing si hay web). Úsalo cuando el enunciado te da el dominio y no hay web/certificado que lo filtre. Con `--vhost` y `-D` a la vez deben coincidir (son el mismo campo).
+
+Dado con `-D`, se usa además como dominio AD en las fases con credencial/Kerberos, por delante del que se descubra en el objetivo (un `--vhost` a secas ahí solo es el último recurso).
+
+### --loot
+
+**Botín de shares SMB — ACTIVO por defecto**: descarga (solo lectura) cada fichero bajo un cap de tamaño de los shares legibles a `<salida>/loot/<share>/` y hace grep LOCAL **dentro** de ellos, y lo encontrado va a una sección propia del informe, **"🗂️ Botín de shares SMB"** (HTML, Markdown y findings.json).
+
+Caza asignaciones con valor, claves privadas, `$ANSIBLE_VAULT`, GPP `cpassword`, URLs `esquema://user:pass@`, claves AWS, hashes NTLM/Kerberos, cabeceras `Authorization:` y JWTs — el valor que casó va en el **texto del hallazgo** y solo las recetas reales de cracking se convierten en **comandos** (`ansible2john`+`hashcat -m 16900` para un vault, `ssh -i`/`ssh2john` para una clave, `gpp-decrypt` para un GPP `cpassword`); un hallazgo en claro lleva su valor y no engancha comando.
+
+Marca por nombre los binarios de alto valor (`.kdbx`, `.pfx`, `id_rsa`, `.keytab`, `web.config`…) con su receta. Filtra los logs de instalador/Windows Update. **Este flag solo cambia el cap de tamaño por fichero** (el botín ya va activo): `--loot 10` = 10 MB/fichero, `--loot 0.5` = 512 KB (por defecto 2 MB). Funciona en anónimo y con credencial (`-u/-p/-H`).
+
+### --cve
+
+Fase 5b-bis: por cada producto+versión que nmap detectó, consulta la API pública de NVD por CVEs conocidos — complementa `searchsploit` (offline, solo exploits con PoC público) con CVEs sin exploit público y **severidad CVSS oficial** (no una estimación por título), y dice si la versión detectada cae **dentro** del rango vulnerable según los datos de CPE del propio CVE (`en rango` / `fuera de rango` / `sin verificar` si NVD no acotó versión). OFF por defecto: red real contra un tercero y su rate-limit (5 peticiones/30s sin `--nvd-key`).
+
+### --winpeas
+
+Offline, post-foothold: distila un volcado guardado de winPEAS (o pegas directos de `whoami /priv`, `whoami /groups`, `reg query`, `sc qc`) en los vectores de privesc Windows y sale. Entiende el formato propio de winPEASexe, antiguo y actual: privilegios del token (también los presentes pero deshabilitados), servicios modificables, binarios de servicio y carpetas del PATH escribibles, rutas sin comillas según las marca winPEAS, AlwaysInstallElevated, AutoLogon en claro, grupos privilegiados por SID y secretos en claro en cualquier parte del volcado. Lee ficheros UTF-16 (los que escribe el `>` de PowerShell). No escanea nada.
+
+### --linpeas
+
+Hermano Linux: distila un volcado de linPEAS (o pegas de `sudo -l`, `id`, `getcap -r /`, el `ls -l` de SUID) y sale. Además de sudo/grupos/capabilities/SUID: lo que el propio linPEAS resalta como «95% vector de escalada», sudo que conserva `LD_PRELOAD`, versión de sudo dentro de un rango con CVE (heurístico), `/etc/passwd`/`docker.sock` escribibles, `/etc/shadow` legible, NFS con `no_root_squash`, cron de root en rutas con pinta de escribibles, CVEs de exposición alta del linux-exploit-suggester interno y secretos en claro. No escanea nada.
+
+### --diff
+
+Compara dos escaneos y muestra QUÉ CAMBIÓ — puertos/servicios que aparecieron, se cerraron o cambiaron de versión; hallazgos nuevos, resueltos o con severidad distinta; y el delta de exposición — y sale, sin escanear nada. Cada argumento es una ruta a un `findings.json` o a la carpeta `<outdir>/<objetivo>/` de un run. Para re-tests y campañas: ver qué apareció o se cerró desde el run anterior.
+
+## Ejemplos
+
+Ejecuta el fichero directamente, o instálalo como comando `palantir` (el repo trae `pyproject.toml` → console script `palantir`, Python ≥3.10):
+
+```bash
+# instalar como comando `palantir` en el PATH
+pipx install git+https://github.com/salitress/palantir   # aislado (recomendado)
+pip install .                                            # o desde un clon local
+```
+
+```bash
+chmod +x palantir.py
+
+# Recon COMPLETO por defecto (recomendado con sudo): escaneo + scripts vuln +
+# footprint profundo + credenciales por defecto + searchsploit + fuzzing + UDP (si root) + HTML
+sudo ./palantir.py 10.129.21.27
+
+# Más rápido/silencioso: sin scripts vuln, sin footprint profundo y sin UDP
+sudo ./palantir.py 10.129.21.27 --no-aggressive --no-udp
+
+# Perfil de wordlists grande + vhost/AXFR de un dominio conocido
+sudo ./palantir.py 10.129.21.27 --profile big --vhost inlanefreight.htb
+
+# Solo escaneo + footprinting, sin fuzzing web ni informes
+./palantir.py 10.129.21.27 --no-fuzz --no-html
+
+# SOLO credenciales por defecto (verificadas) de todos los servicios
+sudo ./palantir.py 10.129.21.27 --default-creds
+
+# Multi-objetivo: CIDR, rango, lista o fichero (+ añadir dominios a /etc/hosts sin preguntar)
+sudo ./palantir.py 10.129.21.0/24 --add-hosts
+sudo ./palantir.py "10.129.21.27, 10.129.21.40, target.htb" --top
+sudo ./palantir.py --targets objetivos.txt
+
+# Varios objetivos EN PARALELO (p. ej. un /24 de 4 en 4; salida etiquetada [ip])
+sudo ./palantir.py 10.129.21.0/24 --jobs 4
+
+# Lab de sigilo: nmap lento/fragmentado + ffuf con delay, por Burp
+sudo ./palantir.py 10.129.21.27 --stealth --proxy http://127.0.0.1:8080
+
+# A través de un pivot (ligolo-ng/chisel/SOCKS): no pierde puertos
+sudo ./palantir.py 172.16.119.7 --tunnel
+
+# Firewall que confía en un puerto concreto (p. ej. 53/DNS)
+sudo ./palantir.py 10.129.21.27 --source-port 53
+
+# Puerto ya conocido (lab de HTB Academy "Virtual Hosts": evita barrer 65535 puertos)
+sudo ./palantir.py 10.129.21.27 --port 38490 --vhost inlanefreight.htb
+
+# Vhosts ya conocidos (el enunciado del lab te los da): directo a fingerprintear
+sudo ./palantir.py 10.129.21.27 --vhost-names app.inlanefreight.local,dev.inlanefreight.local
+
+# Reutiliza credenciales ya obtenidas contra TODOS los servicios (Fase 5d), sin re-escanear
+sudo ./palantir.py 10.129.21.27 --resume --user svc_admin --pass Passw0rd!
+sudo ./palantir.py 10.129.21.27 --resume -U usuarios.txt -P contraseñas.txt   # cruza las dos listas (spraying de verdad)
+
+# Credencial de dominio válida: enumera CON ella (shares/usuarios/grupos/kerberoasting) + botín de shares (por defecto)
+sudo ./palantir.py 10.129.234.121 --resume -u mendres -p 'Inlanefreight2025!'
+# Pass-the-hash con el hash NTLM (sin contraseña)
+sudo ./palantir.py 10.129.21.27 --resume -u Administrator -H 31d6cfe0d16ae931b73c59d7e0c089c0 --local-auth
+
+# Prueba interna de los parsers y del generador de HTML (no toca la red)
+./palantir.py --selftest
+
+# Corpus golden: re-reproduce salida REAL de herramientas (nxc/certipy/kerbrute/snmpwalk/... de
+# writeups públicos de HTB, ver tests/fixtures/PROVENANCE.md) contra los parsers reales — más un
+# informe de cobertura de parsers, una pasada de robustez (basura dentro → nada fuera, sin petar)
+# y una comprobación de --diff de punta a punta.
+python3 tests/test_golden.py
+```

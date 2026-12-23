@@ -16,7 +16,7 @@ one.
       parsers get a direct test; anything touching the network is mocked —
       see existing examples in `selftest()`)
 - [ ] If this changes CLI output/flags, `--help` output and
-      `README.md`/`README.es.md` were updated to match
+      `README.md`/`README.es.md` and `docs/en`/`docs/es` were updated to match
 
 ## Design checklist
 
