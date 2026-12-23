@@ -1175,8 +1175,237 @@ def _selftest_aud_creds():
 
 def _selftest_aud_resume():
     """Regresiones de la auditoría 2.39.2: lote resume."""
-    pass
+    import contextlib
+    import io
+    import tempfile
 
+    @contextlib.contextmanager
+    def _fakes(**fakes):
+        real = {k: globals()[k] for k in fakes}
+        globals().update(fakes)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                yield
+        finally:
+            globals().update(real)
+
+    def _f(proto="reuse-smb", findings=(), nxt=(), **extra):
+        return {"proto": proto, "title": proto, "ports": [445], "steps": [], "findings": list(findings),
+                "next": list(nxt), "missing": [], **extra}
+
+    def _texts(fp):
+        return [t for _s, t in fp["findings"]]
+
+    # RETRO-4: volver a validar una credencial no borra lo enumerado con ella
+    _dcs = ("critica", "AD (cred alice): DCSync viable — «alice» es miembro de 'Domain Admins' → volcar TODOS")
+    _acl = ("critica", "AD (cred alice): «alice» tiene GenericAll sobre la cuenta 'carol' → resetear su contraseña")
+    _ok = ("alta", "LDAP: credencial aportada válida — «alice:pw»")
+    _old = _f("reuse-ldap", [_ok, _dcs, _acl])
+    for _again in (_ok, ("media", "LDAP: nxc rechazó la credencial aportada «alice:pw» con STATUS_NOT_SUPPORTED — x")):
+        _m = _merge_creds_provided_footprint(_old, _f("reuse-ldap", [_again]))
+        assert {_dcs[1], _acl[1], _ok[1]} <= set(_texts(_m)), _m["findings"]
+    # …y si este run lo volvió a comprobar con alice, se sustituye; con otra cuenta o si la consulta falló, no
+    _grp = {"cmd": "nxc ldap h -u alice -p pw --groups 'Domain Admins'", "output": "x", "ok": True}
+    _dac = {"cmd": "nxc ldap h -u alice -p pw -M daclread -o TARGET=carol PRINCIPAL=alice", "output": "", "ok": False}
+    _m = _merge_creds_provided_footprint(_old, dict(_f("reuse-ldap", [_ok]), steps=[_grp, _dac]))
+    assert _texts(_m) == [_ok[1]], _m["findings"]
+    _bob = [{**x, "cmd": x["cmd"].replace("-u alice", "-u bob")} for x in (_grp, _dac)]
+    _fail = ("info", "AD (cred alice): daclread NO concluyente en 11 de 11 consultas — «timeout»")
+    for _st, _fd in ((_bob, []), ([{**_grp, "ok": False}, _dac], [_fail])):
+        _m = _merge_creds_provided_footprint(_old, dict(_f("reuse-ldap", [_ok, *_fd]), steps=_st))
+        assert _dcs[1] in _texts(_m) and _acl[1] in _texts(_m), _m["findings"]
+    # contraseña y hash de una cuenta son dos accesos; un «no completó el handshake» sobra si luego entra
+    _hsh = ("alta", "LDAP: credencial aportada válida — «alice:" + "0" * 32 + "»")
+    assert {_ok[1], _hsh[1]} <= set(_texts(_merge_creds_provided_footprint(_old, _f("reuse-ldap", [_hsh]))))
+    _m = _merge_creds_provided_footprint(
+        _f("reuse-rdp", [("media", "RDP: nxc (CredSSP/aardwolf) no completó el handshake con «bob:x» — x")]),
+        _f("reuse-rdp", [("alta", "RDP: credencial aportada válida — «bob:x»")]))
+    assert len(_m["findings"]) == 1, _m["findings"]
+    # la lista de usuarios pedida otra vez sustituye a la anterior, salvo que traiga menos
+    _ul = [_f("reuse-ldap", [("alta", f"AD (cred {u}): {n} usuarios del dominio: x{n}")]) for u, n in (("a", 11), ("b", 12))]
+    assert len(_merge_creds_provided_footprint(*_ul)["findings"]) == 1
+    assert len(_merge_creds_provided_footprint(*_ul[::-1])["findings"]) == 2
+
+    # RETRO-17 / SMB-13: fundir entre credenciales cita a las dos y conserva el comando
+    _a, _b = ("alta", "SMB (cred todd): share(s) legible(s) — IT"), ("alta", "SMB (cred jer): share(s) legible(s) — IT")
+    _m = _merge_creds_provided_footprint(_f(findings=[_a]), _f(findings=[_b], _cmd_for={_b[1]: ["c"]}))
+    assert _texts(_m) == ["SMB (cred jer, todd): share(s) legible(s) — IT"], _m["findings"]
+    assert _m["_cmd_for"] == {_texts(_m)[0]: ["c"]}, _m["_cmd_for"]
+
+    # KRB-13: dos NO CONCLUYENTE citan a las dos; si otra cuenta obtuvo respuesta, se retiran
+    def _nc(u):
+        return _f("reuse-ldap", [("media", f"LDAP (cred {u}): Kerberoast (GetUserSPNs) NO CONCLUYENTE — «52e». x")])
+    _m = _merge_creds_provided_footprint(_nc("todd"), _nc("jer"))
+    assert len(_m["findings"]) == 1 and "(cred jer, todd)" in _texts(_m)[0], _m["findings"]
+    _ans = _f("reuse-ldap")
+    _ans["steps"] = [{"cmd": "impacket-GetUserSPNs lab.local/ryan:x -request -dc-ip 1.2.3.4 -outputfile k",
+                      "output": "No entries found!", "ok": False}]
+    _m = _merge_creds_provided_footprint(_nc("todd"), _ans)
+    assert not any("NO CONCLUYENTE" in t for t in _texts(_m)), _m["findings"]
+    assert any("(cred ryan)" in t and "sin cuentas con SPN" in t for t in _texts(_m)), _m["findings"]
+    assert not _mitre_tags(_m["findings"]), _mitre_tags(_m["findings"])   # un negativo no es una técnica
+    assert not _ad_attack_graph(_m["findings"], "h")["edges"], _m["findings"]   # …ni un camino
+    _m = _merge_creds_provided_footprint(_m, _f("reuse-ldap", [
+        ("alta", "LDAP (cred leo): 1 hash(es) de Kerberoast (cuentas con SPN) → kerb.txt")]))
+    assert not any("no aplica" in t for t in _texts(_m)), _m["findings"]   # ya hay hashes: el negativo sobra
+
+    # RETRO-7: una credencial mejor de un --resume posterior sustituye a la primera en los pasos genéricos
+    def _cred(user, secret, is_hash=False, admin=False):
+        r = _f()
+        _stash_valid_cred(r, user, secret, is_hash, admin=admin)
+        return r
+    _anon = _f("winrm", nxt=["evil-winrm -i 1.2.3.4 -u USER -p PASS", "evil-winrm -i 1.2.3.4 -u USER -H HASH"])
+    _r1 = _cred("bob", "pw1")
+    assert _fp_for_json(_r1)["cred_ok"] == [["bob", "pw1", False, False]]   # un Ctrl-C antes del relleno no la pierde
+    _fill_cred_placeholder([_anon, _r1])
+    assert _anon["next"] == ["evil-winrm -i 1.2.3.4 -u bob -p pw1"], _anon["next"]
+    # ida y vuelta por findings.json
+    _anon, _r1 = (_norm_fp(json.loads(json.dumps(_fp_for_json(x)))) for x in (_anon, _r1))
+    _fill_cred_placeholder([_anon, _r1, _cred("Administrator", "0" * 32, is_hash=True, admin=True)])
+    assert "evil-winrm -i 1.2.3.4 -u Administrator -H " + "0" * 32 in _anon["next"], _anon["next"]
+    assert not any("USER" in n or "HASH" in n for n in _anon["next"]), _anon["next"]
+    _anon, _r1 = (_norm_fp(json.loads(json.dumps(_fp_for_json(x)))) for x in (_anon, _r1))
+    _fill_cred_placeholder([_anon, _r1, _cred("root2", "pw2", admin=True)])
+    assert "evil-winrm -i 1.2.3.4 -u root2 -p pw2" in _anon["next"], _anon["next"]
+    assert not any("bob" in n for n in _anon["next"]), _anon["next"]
+    # el dominio se conoce después: el comando ya rellenado sigue enlazado a su plantilla
+    _wmi = _f("msrpc", nxt=["impacket-wmiexec DOMINIO/USER:PASS@h"])
+    _fill_cred_placeholder([_wmi, _cred("bob", "pw1")])
+    _wmi = _norm_fp(json.loads(json.dumps(_fp_for_json(_wmi))))
+    _fill_domain_placeholder([_wmi], "lab.local")
+    _fill_cred_placeholder([_wmi, _cred("root2", "pw2", admin=True)])
+    assert _wmi["next"] == ["impacket-wmiexec lab.local/root2:pw2@h"], _wmi
+    # con --hide-secrets no se guarda ninguna credencial en findings.json, ni se rellena en claro
+    _hid = _f("winrm", nxt=["evil-winrm -i 1.2.3.4 -u USER -p PASS"])
+    _hr = _cred("bob", "s3creto")
+    with _fakes(SHOW_SECRETS=False):
+        _fill_cred_placeholder([_hid, _hr])
+        _js = json.dumps([_fp_for_json(x) for x in (_hid, _hr)])
+    assert "s3creto" not in _js and _hid["next"] == ["evil-winrm -i 1.2.3.4 -u bob -p '***'"], _js
+
+    # RETRO-27: el mismo paso por cuenta queda una vez, con la mejor; lo ligado a un hallazgo no se toca
+    _old = _f(nxt=["bloodyAD -u bob -p pw1 get writable", "nxc smb h -u bob -p pw1 -x id",
+                   "bloodyAD -u bob -p pw1 set password carol X"], cred_ok=[["bob", "pw1", False, False]],
+              _cmd_for={"h": ["nxc smb h -u bob -p pw1 -x id"]})
+    _new = _cred("adm", "pw2", admin=True)
+    _new["next"] = ["bloodyAD -u adm -p pw2 get writable   # uno", "nxc smb h -u adm -p pw2 -x id",
+                    "bloodyAD -u adm -p pw2 set password dave X", "bloodyAD -u adm -p pw2 get writable   # dos"]
+    _oth = _f("smb", nxt=["nxc smb h -u adm -p pw2 -x id"])   # otra sección no pierde el suyo
+    _one = _merge_creds_provided_footprint(_old, _new)
+    _fill_cred_placeholder([_one, _oth])
+    assert _one["next"] == _new["next"][:3] + _old["next"][1:], _one["next"]
+    assert _oth["next"] == ["nxc smb h -u adm -p pw2 -x id"], _oth
+    _again = list(_one["next"])
+    _fill_cred_placeholder([_one, _oth])
+    assert _one["next"] == _again, _one["next"]   # repetir el relleno no cambia nada
+    # admin por hash: 'DOM/user:clave' y '-hashes H DOM/user:' son el mismo paso (salvo con el hash sin poner)
+    _nt = "ab" * 16
+    for _h, _left in ((f":{_nt}", 1), (_nt, 1), ("***", 2)):
+        _one = _cred("bob", "pw1")
+        _stash_valid_cred(_one, "adm", _nt, True, admin=True)
+        _one["next"] = ["impacket-dacledit -target x -k l.v/bob:pw1 -dc-ip h", f"impacket-dacledit -target x -hashes {_h} -k l.v/adm: -dc-ip h"]
+        _fill_cred_placeholder([_one])
+        assert len(_one["next"]) == _left and f"-hashes {_h} " in _one["next"][-1], _one["next"]
+
+    with tempfile.TemporaryDirectory() as _td:
+        base = Path(_td)
+        # RETRO-18 / SMB-13: la clave del botín con su ruta, IP, puerto y usuarios
+        def _smb(cmd, **kw):
+            script = cmd[-1]
+            if script.startswith("recurse"):
+                return 0, "\\Third Line\n  id_rsa      A       40  Mon Jan  1 10:00:00 2024\n"
+            for part in script.split('get "')[1:]:
+                Path(part.split('" "')[1].split('"')[0]).write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+            return 0, ""
+        _lr = _f("smb")
+        with _fakes(run_capture=_smb, have=lambda n: True):
+            _loot_share(_lr, "1.2.3.4", "IT", ["-N"], base, cred_label="bob")
+        assert any(s["cmd"].endswith("# cred bob") for s in _lr["steps"]), _lr["steps"]
+        (base / "ad_users.txt").write_text("ana\nleo\n")
+        _fill_ssh_key_steps([_lr], [{"port": 2222, "proto": "tcp", "name": "ssh"}], base)
+        _ssh = [n for n in _lr["next"] if n.startswith("ssh -i ")]
+        _key = shlex.quote(str(base / "loot" / "IT" / "Third Line" / "id_rsa"))
+        assert len(_ssh) == 1 and f"ssh -i {_key} -p 2222 usuario@1.2.3.4" in _ssh[0] and "ana, leo" in _ssh[0], _ssh
+        # otro --resume con más usuarios y la misma clave por otra cuenta: una línea, al día
+        (base / "ad_users.txt").write_text("ana\nleo\ntodd\n")
+        _lr["next"].append(f"ssh -i {_key} usuario@1.2.3.4   # úsala para autenticar")
+        _fill_ssh_key_steps([_lr], [{"port": 2222, "proto": "tcp", "name": "ssh"}], base)
+        _ssh = [n for n in _lr["next"] if n.startswith("ssh -i ")]
+        assert len(_ssh) == 1 and "-p 2222 usuario@1.2.3.4" in _ssh[0] and "ana, leo, todd" in _ssh[0], _ssh
+
+        # RETRO-5 / 6 / 12 / 15: run_one de punta a punta con la red simulada
+        svc = {"port": 445, "proto": "tcp", "state": "open", "name": "microsoft-ds", "product": "",
+               "version": "", "extrainfo": "", "tunnel": "", "scripts": {}, "banner": ""}
+        out = base / "out"
+        nmapdir = out / "10.9.9.9" / "nmap"
+        nmapdir.mkdir(parents=True)
+        (nmapdir / "udp.xml").write_text(
+            '<nmaprun><host><status state="up"/><ports><port protocol="udp" portid="161">'
+            '<state state="open"/><service name="snmp"/></port></ports></host>'
+            '<runstats><finished exit="success"/></runstats></nmaprun>')
+        (out / "10.9.9.9" / "ad_users.txt").write_text("ana\n")
+        seen_known = []
+
+        def _provided(ip, services, pcreds, **kw):
+            seen_known.append(kw.get("known_ad_users"))
+            r = _f("reuse-smb", [("alta", "SMB: credencial aportada válida — «todd:x»")])
+            _stash_valid_cred(r, "todd", "x", False)
+            return [r]
+
+        def _run(*argv, ports=(445,), fail=None, provided=_provided, resume=True):
+            args = _build_argparser().parse_args(["10.9.9.9", "-o", str(out), "--no-fuzz", "--no-searchsploit",
+                                                  "--no-banner", *(["--resume"] if resume else []), *argv])
+            args._noninteractive = True
+
+            def _footprint(*a, **k):
+                if fail:
+                    raise KeyboardInterrupt
+                return [], {}
+            tls = getattr(_TLS, "nmap_fresh_scan", False), _commands_log()
+            try:
+                with _fakes(fast_ports=lambda *a, **k: list(ports),
+                            deep_scan=lambda *a, **k: {"ports": [dict(svc, port=p) for p in ports], "host": {}},
+                            footprint_services=_footprint, creds_check=lambda *a, **k: [],
+                            provided_creds_check=provided, brutespray_extra_creds_check=lambda *a, **k: [],
+                            is_domain_controller=lambda s: True, maybe_add_hosts=lambda *a, **k: None,
+                            chown_dirs=lambda *a: None, chown_results=lambda *a: None, is_root=lambda: False,
+                            RESUME=resume):
+                    with contextlib.suppress(KeyboardInterrupt):
+                        (_run_one_guarded if fail == "parcial" else run_one)("10.9.9.9", "", args)
+            finally:
+                _TLS.nmap_fresh_scan, _TLS.nmap_problems = tls[0], {}
+                _set_commands_log(tls[1])
+            return json.loads((out / "10.9.9.9" / "findings.json").read_text())
+
+        _d = _run("-u", "todd", "-p", "x")
+        assert any(p["port"] == 161 and p["proto"] == "udp" for p in _d["ports"]), _d["ports"]
+        assert _d["palantir_version"] == __version__
+        _d = _run("-u", "todd", "-p", "x")   # todo de esta versión: sin aviso de mezcla
+        assert not any("otra versión de palantir" in t for f in _d["footprints"] for _s, t in f["findings"]), _d
+        assert "todd" in (out / "10.9.9.9" / "ad_users.txt").read_text().split()
+        # una lista «completa» a la que le falta la cuenta aportada no apaga --users
+        _full = {"findings": [["alta", "AD (cred ana): 1 usuarios del dominio: ana"]], "proto": "reuse-ldap",
+                 "phase": "creds_provided", "palantir_version": "1.0"}
+        _d["footprints"].append(_full)
+        (out / "10.9.9.9" / "findings.json").write_text(json.dumps(_d))
+        (out / "10.9.9.9" / "ad_users.txt").write_text("ana\n")
+        _d = _run("-u", "todd", "-p", "x")
+        assert seen_known[-1] is False, seen_known
+        assert any("otra versión de palantir (1.0" in t for f in _d["footprints"] for _s, t in f["findings"]), _d
+        _d = _run("-u", "ana", "-p", "x")
+        assert seen_known[-1] is True, seen_known
+        # puertos nuevos (re-escaneo) e interrupción en el footprint: lo aportado sigue en disco, tanto en el
+        # informe temprano (muerte súbita) como en el parcial (Ctrl-C), que no niega el barrido UDP
+        for _how, _ports in (("temprano", (445, 80)), ("parcial", (445, 81))):
+            _d = _run(ports=_ports, fail=_how)
+            assert {"reuse-smb", "reuse-ldap"} <= {f["proto"] for f in _d["footprints"]
+                                                  if f.get("phase") == "creds_provided"}, (_how, _d["footprints"])
+        assert not any("No se hizo barrido UDP" in t for f in _d["footprints"] for _s, t in f["findings"]), _d
+        assert not (nmapdir / "udp.xml.anterior").exists()
+        # escaneo NUEVO sin UDP en la misma carpeta: el udp.xml viejo no reaparece en el siguiente --resume
+        _run("--no-udp", resume=False)
+        _d = _run("--no-udp")
+        assert not any(p["proto"] == "udp" for p in _d["ports"]), _d["ports"]
     # fin del lote resume
 
 

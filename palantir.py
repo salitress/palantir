@@ -6157,12 +6157,13 @@ def _loot_value_summary(hits, limit=3):
     return vals
 
 
-def _loot_crack_cmds(rel, text):
+def _loot_crack_cmds(rel, text, ip=""):
     """SOLO comandos REALES que convierten este fichero en una credencial usable (vault/clave
     privada/GPP). NUNCA incluye las líneas de secreto ni comentarios sueltos como si fueran
     comandos — ese era el bug que ensuciaba el informe. Devuelve (comandos, etiquetas_crack).
     La pista por tipo de fichero de alto valor va aparte, en el TEXTO del hallazgo, no aquí.
-    Puro → testeable sin red."""
+    `rel` es la ruta LOCAL del fichero (lleva espacios a menudo: se cita) e `ip` el objetivo; el puerto
+    SSH y los usuarios candidatos los añade después _fill_ssh_key_steps. Puro → testeable sin red."""
     cmds, tags = [], []
     low = text or ""
     if "$ANSIBLE_VAULT" in low:
@@ -6173,9 +6174,13 @@ def _loot_crack_cmds(rel, text):
             "ansible-vault decrypt vault.txt   # con esa contraseña, descifra el valor real"]
     if re.search(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY", low):
         tags.append("clave privada")
+        key = shlex.quote(rel or "id_rsa")
         cmds += [
-            "chmod 600 id_rsa; ssh -i id_rsa usuario@host   # úsala para autenticar",
-            "ssh2john id_rsa > key.hash && hashcat -m 22921 key.hash /usr/share/wordlists/rockyou.txt   # si pide passphrase"]
+            f"chmod 600 {key} && ssh-keygen -y -f {key}   # imprime la clave pública y su comentario (suele decir "
+            "de quién es); si pide passphrase, crackéala antes",
+            f"ssh -i {key} usuario@{ip or 'host'}   # úsala para autenticar",
+            # ssh2john antepone 'fichero:' al hash → --username; sin él hashcat no reconoce la línea
+            f"ssh2john {key} > key.hash && hashcat -m 22921 --username key.hash /usr/share/wordlists/rockyou.txt   # si pide passphrase"]
     if re.search(r"cpassword\s*=\s*[\"']?[A-Za-z0-9+/=]{4,}", low):
         tags.append("GPP cpassword")
         cmds.append("gpp-decrypt <cpassword>   # contraseña en claro de la cuenta del GPO (clave AES pública de MS)")
@@ -6381,7 +6386,7 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
         if not hits and not is_hivalue:
             continue
         with_hits += 1
-        cmds, crack_tags = _loot_crack_cmds(rel, text)
+        cmds, crack_tags = _loot_crack_cmds(str(local), text, ip)
         tags = sorted(set([lbl for lbl, _ in hits] + crack_tags))
         vals = _loot_value_summary(hits)
         hint = _loot_hivalue_hint(rel) if (is_hivalue and not hits) else ""
@@ -6397,7 +6402,7 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
             _attach_cmd(res, _lh, cmds)
         evidence.append(f"{local_rel}:")
         evidence += [f"  [{lbl}] {ln}" for lbl, ln in hits]
-    _step(res, f"smbclient {_unc_s} … get (x{len(gets)})",
+    _step(res, f"smbclient {_unc_s} … get (x{len(gets)})" + (f"   # cred {cred_label}" if cred_label else ""),
           looted > 0,
           "\n".join(evidence[:200]) if evidence else "\n".join(f"{rel}  ({sz}B)" for rel, _l, sz in local_map[:50]),
           note=f"--loot: {looted} fichero(s) ≤ {LOOT_MAX_MB} MB descargados de '{share}' a {loot_root} "
@@ -22284,6 +22289,9 @@ def _stash_valid_cred(res, user, secret, is_hash, admin=False):
     sea, en NINGUNA de las dos vías (contraseña/hash) por separado."""
     if not user:
         return
+    entry = [user, secret, bool(is_hash), bool(admin)]
+    if entry not in res.setdefault("cred_ok", []):   # se guarda para el siguiente --resume (_fill_cred_placeholder)
+        res["cred_ok"].append(entry)
     if is_hash:
         if admin or not res.get("_valid_cred_hash_admin"):
             res["_valid_cred_hash"] = (user, secret)
@@ -25749,6 +25757,8 @@ def _fp_for_json(fp):
     cf = fp.get("_cmd_for")
     if cf:
         d["cmd_for"] = cf
+    if not SHOW_SECRETS:   # --hide-secrets: la credencial confirmada no se guarda
+        d.pop("cred_ok", None)
     return d
 
 
@@ -25801,6 +25811,7 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
         _fin_json = _all_findings(services, host, footprints, vulns)
         data = {
             "target": ip, "name": name or "", "generated": when, "preliminary": preliminary,
+            "palantir_version": __version__,
             "ports": [{k: p[k] for k in ("port", "proto", "name", "product", "version",
                                          "extrainfo", "banner", "scripts")} for p in services],
             "host_scripts": host,
@@ -25825,7 +25836,8 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
             # reutilizando el footprint (footprint_ok=True, ni un aviso de fallo) pero en realidad
             # lo vaciaba en silencio, siempre, no solo a veces. Por eso el nombre sin guion bajo:
             # para que sobreviva este filtro sin necesitar un caso especial aquí.
-            "footprints": [_fp_for_json(fp) for fp in footprints],
+            # un bloque reutilizado conserva SU versión; lo recalculado lleva la de ahora
+            "footprints": [{"palantir_version": __version__, **_fp_for_json(fp)} for fp in footprints],
             "vulns": vulns or [],
             "cves": cves or [],
             "findings": [{"sev": s, "confidence": _confidence_for(s, t), "text": t} for s, t in _fin_json],
@@ -27169,6 +27181,10 @@ def _map_cmds(fpr, fn):
     if _cf:
         for _k in _cf:
             _cf[_k] = [fn(c) for c in _cf[_k]]
+    tmpl = fpr.get("cred_tmpl")
+    if tmpl:   # si no, un dominio conocido en un --resume posterior rompía el enlace comando→plantilla
+        fpr["cred_tmpl"] = {"map": {fn(k): fn(v) for k, v in tmpl["map"].items()},
+                            "drop": [[i, fn(n)] for i, n in tmpl["drop"]]}
 
 
 def _fill_domain_placeholder(footprints, domain):
@@ -27258,7 +27274,7 @@ _KRB_ONLY_FINDING_RE = re.compile(r"STATUS_NOT_SUPPORTED con NTLM, pero «([^»]
 _SH_WORD = r"(?:'[^']*'|\"[^\"]*\"|[^\s'\"])+"
 
 
-def _drop_outdated_steps(footprints, auth):
+def _drop_outdated_steps(footprints, auth, origins=None):
     """Quita los pasos anónimos y los de "si aún no tienes credenciales". Un 'nxc … -M módulo'
     anónimo no se tira: se reescribe con la credencial (`auth` = '-u X -p Y' / '-u X -H Z'),
     porque el módulo no llega a correr si el login anónimo se rechaza. Muta `footprints`."""
@@ -27274,6 +27290,11 @@ def _drop_outdated_steps(footprints, auth):
         return None
 
     for fpr in footprints:
+        if origins is not None:   # el anónimo reescrito se podrá rehacer con una credencial mejor
+            for x in fpr["next"]:
+                new = fix(x)
+                if new is not None and new != x:
+                    origins[id(fpr)][new] = origins[id(fpr)].get(x, x)
         fpr["next"] = [n for n in (fix(x) for x in fpr["next"]) if n is not None]
         cmd_for = fpr.get("_cmd_for") or {}
         for key in list(cmd_for):
@@ -27342,6 +27363,81 @@ def _kerberos_step(step, users, fqdn, domain):
     return f"{cmd}   {note}" if note else cmd
 
 
+def _unfill_cred_steps(fpr):
+    """Deshace el relleno de un run anterior ('cred_tmpl'): vuelve a las plantillas para rellenarlas
+    con la mejor credencial de AHORA (p. ej. Administrator en vez del primer usuario). Puro."""
+    tmpl = fpr.pop("cred_tmpl", None)
+    if not tmpl:
+        return
+    back = tmpl["map"]
+    _map_cmds(fpr, lambda n: back.get(n, n))
+    for i, line in tmpl["drop"]:
+        if line not in fpr["next"]:
+            fpr["next"].insert(min(i, len(fpr["next"])), line)
+    fpr["next"] = list(dict.fromkeys(fpr["next"]))
+
+
+def _map_cmds_tracked(fpr, fn, origin):
+    """_map_cmds anotando en `origin` de qué plantilla sale cada comando cambiado."""
+    def tracked(n):
+        new = fn(n)
+        if new != n:
+            origin[new] = origin.get(n, n)
+        return new
+    _map_cmds(fpr, tracked)
+
+
+def _fold_same_cred_steps(footprints, creds, best_user):
+    """El mismo siguiente paso repetido por cada cuenta confirmada queda solo con la mejor. Se comparan sin
+    credencial SOLO los argumentos de autenticación (otro objetivo es otro paso); los comandos ligados a un
+    hallazgo no se tocan y una sección no pierde el suyo porque esté también en otra. Muta `footprints`."""
+    if len({c[0] for c in creds}) < 2:
+        return
+
+    def alt(values):
+        return "(?:" + "|".join(re.escape(v) for v in sorted(values, key=len, reverse=True)) + ")"
+    u = alt({x for c in creds for x in (shlex.quote(c[0]), c[0])})
+    p = alt({x for c in creds if c[1] for x in (shlex.quote(c[1]), c[1])} | {"''", "'***'", "***"})
+    subs = ((re.compile(rf"(\s(?:-u|--username)\s+){u}(?=\s|$)"), r"\1§U"),
+            (re.compile(rf"\s(?:-p|-H|--password)\s+'?:?{p}'?(?=\s|$)"), " §P"),
+            # impacket: 'DOM/user:clave' y '-hashes H DOM/user[:]' son la misma autenticación
+            (re.compile(rf"\s-hashes\s+'?(?:[0-9a-fA-F]{{32}})?:?{p}'?(?=\s|$)"), ""),
+            (re.compile(rf"(?<=[/\s'\"]){u}:(?:'?{p}'?)?(?=[@\s'\"]|$)|(?<=/){u}(?=@)"), "§U:§P"),
+            (re.compile(rf"/u:{u}\s+/(?:p|pth):{p}(?=\s|$)"), "/u:§U /p:§P"))
+
+    def bare(step):
+        return step.split("   #", 1)[0].rstrip()
+
+    def key(step):
+        cmd = bare(step)
+        if SHOW_SECRETS and " -hashes *** " in cmd:   # incompleto: no sustituye a uno que se puede pegar
+            return None
+        for rx, new in subs:
+            cmd = rx.sub(new, cmd)
+        return cmd if "§" in cmd else None
+    mine = re.compile(rf"(?:-u |--username |/u:|/){re.escape(shlex.quote(best_user))}(?=[\s:@]|$)")
+    linked = {c for f in footprints for cmds in (f.get("_cmd_for") or {}).values() for c in cmds}
+    keep: dict = {}   # clave → comando que se queda: el de la mejor cuenta o, si no lo tiene, el primero
+    for fpr in footprints:
+        for n in fpr["next"]:
+            k = key(n)
+            if k and (k not in keep or mine.search(n) and not mine.search(keep[k])):
+                keep[k] = bare(n)
+    for fpr in footprints:
+        out, seen = [], set()
+        tmpl = fpr.get("cred_tmpl")
+        for pos, n in enumerate(fpr["next"]):
+            k = key(n)
+            chosen = k and bare(n) == keep[k]
+            if n in linked or not k or chosen and k not in seen:
+                out.append(n)
+                if chosen:
+                    seen.add(k)
+            elif tmpl and n in tmpl["map"]:   # plantilla plegada: vuelve en el próximo relleno
+                tmpl["drop"].append([pos, tmpl["map"][n]])
+        fpr["next"] = out
+
+
 def _fill_cred_placeholder(footprints):
     """Varios next-steps ('evil-winrm -i ip -u USER -p PASS', 'impacket-wmiexec
     DOMINIO/USER:PASS@ip', 'nxc smb ip -u USER -p PASS -x whoami', 'xfreerdp ... /u:USER
@@ -27369,9 +27465,10 @@ def _fill_cred_placeholder(footprints):
     del operador comprobarlo al lanzar el comando, igual que con cualquier sugerencia de
     reutilización de credenciales.
 
-    Cada footprint-dict solo lleva la credencial como metadata mientras dura este relleno —
-    se le hace pop() aquí (nunca llega al HTML/findings.json, mismo patrón que
-    _signing_disabled/_coerce de _combine_relay_opportunity)."""
+    La metadata '_valid_cred*' se saca aquí con pop(). Lo confirmado queda en 'cred_ok' y la
+    plantilla de cada comando rellenado en 'cred_tmpl' (findings.json), para que un --resume
+    posterior pueda volver a rellenar con una credencial mejor. Con --hide-secrets se rellena
+    con '***', como el resto de comandos. Se puede llamar más de una vez."""
     best, best_admin = None, False
     best_hash, best_hash_admin = None, False
     domain_cred = False
@@ -27387,6 +27484,23 @@ def _fill_cred_placeholder(footprints):
         admin_h = fpr.pop("_valid_cred_hash_admin", False)
         if cred_h and (best_hash is None or (admin_h and not best_hash_admin)):
             best_hash, best_hash_admin = cred_h, admin_h
+    # Lo confirmado en runs anteriores (--resume): solo gana a lo de ahora si es admin y lo de ahora no
+    known = [c for fpr in footprints for c in fpr.get("cred_ok") or []]
+    for user, secret, is_hash, adm in known:
+        if re.search(r"[\x00-\x1f]", f"{user}{secret}"):
+            continue
+        if is_hash and (best_hash is None or (adm and not best_hash_admin)):
+            best_hash, best_hash_admin = (user, secret), adm
+        elif not is_hash and (best is None or (adm and not best_admin)):
+            best, best_admin = (user, secret), adm
+    domain_cred = domain_cred or any(
+        f.get("cred_ok") and re.sub(r"^(?:reuse|creds)-", "", f.get("proto", "")) in _DOMAIN_CRED_PROTOS
+        for f in footprints)
+    if best or best_hash:
+        for fpr in footprints:
+            _unfill_cred_steps(fpr)
+    origins = {id(fpr): {} for fpr in footprints}
+    drops: dict = {id(fpr): list((fpr.get("cred_tmpl") or {}).get("drop", [])) for fpr in footprints}
     # shlex.quote en TODAS las formas (no solo '-u/-p'): una contraseña con espacio/comilla/$ dejaba
     # el comando roto en las formas '/u:.. /p:..' (xfreerdp), "USER:'PASS'" (SOAPy) y 'USER:PASS'
     # (URL impacket), que insertaban user/secret CRUDOS. Con quoting, el shell entrega el argumento
@@ -27394,12 +27508,12 @@ def _fill_cred_placeholder(footprints):
     # (esta última no es subcadena de la primera, pero se mantiene el orden por claridad) (#70).
     if best:
         user, secret = best
-        uq, pq = shlex.quote(user), (shlex.quote(secret) if secret else "''")
+        uq, pq = shlex.quote(user), _sec_disp(secret)
         for fpr in footprints:
-            _map_cmds(fpr, lambda n: n.replace("-u USER -p PASS", f"-u {uq} -p {pq}")
+            _map_cmds_tracked(fpr, lambda n: n.replace("-u USER -p PASS", f"-u {uq} -p {pq}")
                       .replace("/u:USER /p:PASS", f"/u:{uq} /p:{pq}")
                       .replace("USER:'PASS'", f"{uq}:{pq}")
-                      .replace("USER:PASS", f"{uq}:{pq}"))
+                      .replace("USER:PASS", f"{uq}:{pq}"), origins[id(fpr)])
         # fp_ldap añade, en el footprint ANÓNIMO (antes de que exista ninguna credencial), dos
         # next-steps GENÉRICOS de roasting con este MISMO placeholder ('DOMINIO/USER:PASS -request
         # ... # AS-REP roast (con creds)'/'# Kerberoast (con creds)'). Con una credencial de VERDAD
@@ -27418,12 +27532,12 @@ def _fill_cred_placeholder(footprints):
     # hay) ya se rellenó antes por _fill_domain_placeholder, así que aquí solo toca USER/HASH.
     if best_hash:
         huser, hsecret = best_hash
-        huq, hhq = shlex.quote(huser), (shlex.quote(hsecret) if hsecret else "''")
+        huq, hhq = shlex.quote(huser), _sec_disp(hsecret)
         for fpr in footprints:
-            _map_cmds(fpr, lambda n: n.replace("-u USER -H HASH", f"-u {huq} -H {hhq}")
+            _map_cmds_tracked(fpr, lambda n: n.replace("-u USER -H HASH", f"-u {huq} -H {hhq}")
                       .replace("/u:USER /pth:HASH", f"/u:{huq} /pth:{hhq}")
                       .replace("-hashes :HASH", f"-hashes :{hhq}")
-                      .replace("USER@", f"{huq}@"))
+                      .replace("USER@", f"{huq}@"), origins[id(fpr)])
     # P3 (operator-asked, bug real Sauna): una línea de pass-the-hash (-H HASH / /pth:HASH /
     # -hashes :HASH) solo debe aparecer si palantir tiene un hash NTLM REAL — aportado (-H) o
     # recuperado de un dump. Si NO lo hay (ni anónimo ni con solo plaintext), se ELIMINA: con la
@@ -27436,17 +27550,18 @@ def _fill_cred_placeholder(footprints):
     _pw_ph = ("-u USER -p PASS", "/u:USER /p:PASS", "USER:'PASS'", "USER:PASS")
     for fpr in footprints:
         pruned = []
-        for n in fpr["next"]:
-            if not best_hash and any(tok in n for tok in _pth_ph):
-                continue   # PtH sin hash real → fuera
-            if best_hash and not best and any(tok in n for tok in _pw_ph):
-                continue   # solo hash, sin plaintext → fuera las de contraseña con placeholder
+        for i, n in enumerate(fpr["next"]):
+            if (not best_hash and any(tok in n for tok in _pth_ph)   # PtH sin hash real → fuera
+                    # solo hash, sin plaintext → fuera las de contraseña con placeholder
+                    or best_hash and not best and any(tok in n for tok in _pw_ph)):
+                drops[id(fpr)].append([i, origins[id(fpr)].get(n, n)])   # vuelve si luego hay con qué
+                continue
             pruned.append(n)
         fpr["next"] = pruned
     cred = best or best_hash
     if domain_cred and cred:
-        _drop_outdated_steps(footprints, f"-u {shlex.quote(cred[0])} " + (
-            f"-p {shlex.quote(cred[1]) if cred[1] else chr(39) * 2}" if best else f"-H {shlex.quote(cred[1])}"))
+        _drop_outdated_steps(footprints, f"-u {shlex.quote(cred[0])} {'-p' if best else '-H'} {_sec_disp(cred[1])}",
+                             origins=origins)
     # NTLM restringido es una política del DC entero: si UNA credencial solo entró por Kerberos,
     # todas las credenciales de dominio confirmadas necesitan '-k'.
     krb_users = {m.group(1) for fpr in footprints for _s, t in fpr["findings"]
@@ -27456,7 +27571,17 @@ def _fill_cred_placeholder(footprints):
         name, domain = _nxc_identity_from_footprints(footprints)
         fqdn = f"{name.lower()}.{domain}" if name and domain else None
         for fpr in footprints:
-            _map_cmds(fpr, lambda n: _kerberos_step(n, users, fqdn, domain))
+            _map_cmds_tracked(fpr, lambda n: _kerberos_step(n, users, fqdn, domain), origins[id(fpr)])
+    for fpr in footprints:
+        cur = set(fpr["next"]) | {c for cmds in (fpr.get("_cmd_for") or {}).values() for c in cmds}
+        back = {**(fpr.get("cred_tmpl") or {}).get("map", {}),
+                **{k: v for k, v in origins[id(fpr)].items() if k in cur}}
+        if back or drops[id(fpr)]:
+            fpr["cred_tmpl"] = {"map": back, "drop": drops[id(fpr)]}
+    if best or best_hash:
+        now = [c for c in (best, best_hash) if c]
+        top = best_hash if best_hash and (not best or best_hash_admin and not best_admin) else best
+        _fold_same_cred_steps(footprints, [(c[0], c[1]) for c in known] + now, top[0])
 
 
 def _combine_relay_opportunity(footprints, ip):
@@ -27701,7 +27826,7 @@ def _norm_fp(f):
 
 _CRED_TAG_RE = re.compile(r"\(cred [^)]+\)")
 # El hallazgo de la lista REAL de usuarios del dominio (no los avisos que solo la mencionan)
-_AD_USERLIST_RE = re.compile(r"AD \(cred [^)]+\): \d+ usuarios del dominio")
+_AD_USERLIST_RE = re.compile(r"AD \(cred [^)]+\): (\d+) usuarios del dominio")
 _SAM_USERLIST_RE = re.compile(r"SAM \(cred [^)]+\): \d+ cuentas locales \(SAM\)")
 
 
@@ -27726,17 +27851,86 @@ def _norm_finding_key(f):
     return (f[0], _CRED_TAG_RE.sub("(cred)", f[1]))
 
 
+def _join_cred_tags(text, other):
+    """`text` citando además las credenciales de `other`: «(cred b)» + «(cred a)» → «(cred b, a)»,
+    como hace _all_findings. Así no se pierde quién ve cada share. Puro."""
+    a, b = _CRED_TAG_RE.search(text), _CRED_TAG_RE.search(other)
+    if not (a and b):
+        return text
+    names = a.group(0)[len("(cred "):-1].split(", ")
+    names += [n for n in b.group(0)[len("(cred "):-1].split(", ") if n not in names]
+    return f"{text[:a.start()]}(cred {', '.join(names)}){text[a.end():]}"
+
+
+# Hallazgos que dicen cómo fue el LOGIN de una credencial (válida, rechazada, sin concluir o solo Kerberos)
+_LOGIN_STATUS_RE = re.compile(r"^[^:]{1,24}: (?:credencial (?:aportada|reutilizada|del spray|CORRECTA|válida \(brutespray\))|"
+                              r"nxc rechazó la credencial|nxc \(CredSSP/aardwolf\) no completó|"
+                              r"STATUS_NOT_SUPPORTED con NTLM|reintento por Kerberos de «)")
+_LOGIN_BAD_RE = re.compile(r"rechazó la credencial|no completó el handshake|NO CONCLUYENTE")
+
+
+def _settle_roast(footprints):
+    """Un «NO CONCLUYENTE» de Kerberoast/AS-REP sobra si otra credencial SÍ obtuvo respuesta: el
+    resultado vale para todo el dominio. Con «No entries found» se dice como hallazgo. Muta."""
+    for tool, label, found, none in (
+            ("GetUserSPNs", "Kerberoast", "hash(es) de Kerberoast (", "sin cuentas con SPN"),
+            ("GetNPUsers", "AS-REP roast", "hash(es) de AS-REP (", "sin cuentas sin preauth")):
+        pending = f"{label} ({tool}) NO CONCLUYENTE"
+        # «no aplica»: un negativo no etiqueta la técnica en el apéndice ATT&CK (_NOT_OBSERVED_RX)
+        negative = f"{label} ({tool}): no aplica, {none} (No entries found)"
+
+        def _has(mark):
+            return any(mark in str(t) for f in footprints for _s, t in f.get("findings", []))
+
+        def _drop(mark):
+            for f in footprints:
+                f["findings"] = [x for x in f.get("findings", []) if mark not in str(x[1])]
+        if _has(found):
+            _drop(pending)
+            _drop(negative)
+        if not _has(pending):
+            continue
+        for f in footprints:
+            for step in f.get("steps", []):
+                cmd, out = str(step.get("cmd", "")), str(step.get("output", ""))
+                m = re.search(rf"{tool}\S*\s+[^\s/]+/([^:]+):", cmd)
+                if (m and " -request " in cmd and "-no-pass" not in cmd and "-usersfile" not in cmd
+                        and "No entries found" in out and not _KRB_SKEW_RE.search(out)):
+                    _drop(pending)
+                    if not _has(negative):
+                        user = m.group(1).strip("'\"")
+                        f["findings"].append(("info", f"LDAP (cred {user}): {negative}"))
+
+
 _CRED_QUOTE_RE = re.compile(r"«([^»]+)»")
 
 
-def _finding_cred_users(f):
-    """Usuarios citados entre «…» en un hallazgo per-credencial («user» o «user:secreto» — dos
-    formatos distintos según el mensaje, p. ej. 'SÍ es credencial VÁLIDA' solo cita «user», pero
-    'credencial aportada válida'/el rechazo STATUS_NOT_SUPPORTED citan «user:secreto»), SIN la
-    parte de contraseña/hash — para poder reconocer que dos hallazgos hablan de la MISMA
-    credencial aunque el texto que la rodea (y lo que va tras los dos puntos) sea distinto.
-    Puro → testeable sin red."""
-    return {tok.split(":", 1)[0] for tok in _CRED_QUOTE_RE.findall(f[1])}
+def _login_superseded(old, new):
+    """¿El hallazgo de login `old` (de un run anterior) queda superado por `new`, de este? Han de hablar de la
+    misma credencial: unos citan «user:secreto» y otros solo «user». La contraseña y el hash de una cuenta son
+    dos credenciales, así que confirmar una no borra la otra; y un rechazo de hoy (puede ser pasajero) no borra
+    un acceso confirmado. Puro → testeable sin red."""
+    was_bad = bool(_LOGIN_BAD_RE.search(old))
+    if _LOGIN_BAD_RE.search(new) and not was_bad:
+        return False
+    then, now = ([tok.partition(":")[::2] for tok in _CRED_QUOTE_RE.findall(t)] for t in (old, new))
+    return any(u == v and (not p or p == q or was_bad and not q) for u, p in then for v, q in now)
+
+
+def _rechecked(text, new):
+    """¿Volvió ESTE run a comprobar de verdad lo que dice `text` (DCSync o ACL de una cuenta)? Solo si sus
+    pasos lo muestran con esa cuenta y con respuesta: volver a validar la credencial, o una enumeración
+    que falló, no quita lo ya visto. Puro → testeable sin red."""
+    m = re.match(r"AD \(cred ([^)]+)\): .*«\1»", text)
+    if not m:
+        return False
+    group = re.search(r"es miembro de '([^']+)'", text)
+    if not group and not re.search(r"» tiene .+ sobre ", text):
+        return False
+    what = f" --groups {shlex.quote(group.group(1))} " if group else " -M daclread "
+    failed = any(str(t).startswith(f"AD (cred {m.group(1)}): daclread NO") for _s, t in new.get("findings", []))
+    return any(what in f"{s.get('cmd')} " and f" -u {shlex.quote(m.group(1))} " in str(s.get("cmd"))
+               and (s.get("ok") if group else not failed) for s in new.get("steps", []))
 
 
 def _merge_creds_provided_footprint(old, new):
@@ -27768,25 +27962,50 @@ def _merge_creds_provided_footprint(old, new):
     # "(cred X)" (la credencial va en «X:...»), así que no se colapsan por texto igual. Se queda
     # el de NEW (más reciente); se descarta el de OLD que normaliza a lo mismo.
     #
-    # PERO el texto exacto de un hallazgo per-credencial puede CAMBIAR de una versión de palantir
-    # a otra (p. ej. v2.30.0→v2.30.1 cambió la redacción del rechazo STATUS_NOT_SUPPORTED) sin que
-    # la credencial deje de ser la MISMA — bug real visto en vivo (HTB Voleur, --resume con
-    # «svc_winrm» recién actualizado a v2.30.1): el hallazgo VIEJO (texto de v2.30.0, cargado del
-    # findings.json de antes) sobrevivía intacto JUNTO al NUEVO (texto de v2.30.1, recién
-    # calculado), mostrando dos versiones contradictorias del MISMO intento como si fueran dos
-    # hallazgos distintos. _norm_finding_key no lo pillaba (el texto entero difiere, no solo un
-    # "(cred X)"). Por eso aquí además se descarta cualquier hallazgo de OLD que cite (entre
-    # «…») el MISMO usuario que algún hallazgo de NEW: si ESTE run ya volvió a analizar esa
-    # credencial para este protocolo, su análisis anterior queda superado entero, sea cual sea
-    # el texto exacto con el que se redactó la vez pasada.
-    new_cred_users = set().union(*(_finding_cred_users(f) for f in new.get("findings", [])))
-    seen_find = {_norm_finding_key(f) for f in new.get("findings", [])}
-    merged["findings"] = list(new.get("findings", [])) + [
-        f for f in old.get("findings", [])
-        if _norm_finding_key(f) not in seen_find and not (_finding_cred_users(f) & new_cred_users)]
-    seen_next = {n.split("   #", 1)[0].rstrip() for n in new.get("next", [])}   # mismo comando, otro comentario
-    merged["next"] = list(new.get("next", [])) + [n for n in old.get("next", [])
-                                                  if n.split("   #", 1)[0].rstrip() not in seen_next]
+    #
+    # «(cred X)» iguales salvo la cuenta se JUNTAN citando todas (quién ve cada share importa). Los de
+    # login se sustituyen solo entre sí y por credencial (la redacción cambia entre versiones), y un
+    # rechazo de hoy no borra un acceso confirmado. Lo ENUMERADO con una cuenta (DCSync, ACL…) solo se
+    # retira si este run lo volvió a comprobar (_rechecked): volver a validarla no basta.
+    findings = list(new.get("findings", []))
+    status = [t for _s, t in findings if _LOGIN_STATUS_RE.search(t)]
+    users_now = max((int(m.group(1)) for _s, t in findings for m in [_AD_USERLIST_RE.match(t)] if m), default=0)
+    at = {_norm_finding_key(f): i for i, f in enumerate(findings)}
+    renamed = {}
+    for f in old.get("findings", []):
+        i = at.get(_norm_finding_key(f))
+        if i is not None:
+            sev, text = findings[i]
+            joined = _join_cred_tags(text, f[1])
+            if joined != text:
+                findings[i] = (sev, joined)
+                renamed[text] = renamed[f[1]] = joined
+            continue
+        if _LOGIN_STATUS_RE.search(f[1]):
+            if any(_login_superseded(f[1], t) for t in status):
+                continue
+        elif _rechecked(f[1], new):
+            continue
+        listed = _AD_USERLIST_RE.match(f[1])
+        if listed and int(listed.group(1)) <= users_now:   # la lista de usuarios se volvió a pedir: basta la nueva
+            continue
+        findings.append(f)
+    merged["findings"] = findings
+    tmpls = [t for t in (old.get("cred_tmpl"), new.get("cred_tmpl")) if t]
+    back = {k: v for t in tmpls for k, v in t["map"].items()}
+
+    def _cmd_key(n):   # mismo comando: sin comentario y sin el relleno de credencial
+        return back.get(n, n).split("   #", 1)[0].rstrip()
+    seen_next = {_cmd_key(n) for n in new.get("next", [])}
+    merged["next"] = list(new.get("next", [])) + [n for n in old.get("next", []) if _cmd_key(n) not in seen_next]
+    if tmpls:
+        merged["cred_tmpl"] = {"map": back, "drop": [d for t in tmpls for d in t["drop"]]}
+    creds = list(new.get("cred_ok") or [])
+    creds += [c for c in old.get("cred_ok") or [] if c not in creds]
+    if creds:
+        merged["cred_ok"] = creds
+    if old.get("palantir_version", __version__) != __version__:   # lleva contenido de otra versión
+        merged["palantir_version"] = old["palantir_version"]
     merged["missing"] = sorted(set(old.get("missing", [])) | set(new.get("missing", [])))
     merged["ports"] = sorted(set(old.get("ports", [])) | set(new.get("ports", [])))
     # Enlace hallazgo→comando: combina el de OLD (recargado del JSON, restaurado por _norm_fp) con el
@@ -27796,10 +28015,83 @@ def _merge_creds_provided_footprint(old, new):
     _old_cf, _new_cf = old.get("_cmd_for") or {}, new.get("_cmd_for") or {}
     if _old_cf or _new_cf:
         merged["_cmd_for"] = {**_old_cf, **_new_cf}
+        for before, after in renamed.items():   # el enlace va por el texto del hallazgo
+            cmds = merged["_cmd_for"].pop(before, None)
+            if cmds:
+                merged["_cmd_for"].setdefault(after, cmds)
     for g in old.get("gaps") or []:
         _add_gap(merged, g)
     _drop_partial_user_lists([merged])
+    _settle_roast([merged])
     return merged
+
+
+_SSH_KEY_STEP_RE = re.compile(r"(ssh -i .+?)(?: -p \d+)? (usuario@\S+)   # úsala para autenticar.*", re.S)
+
+
+def _fill_ssh_key_steps(footprints, services, base):
+    """El «ssh -i CLAVE usuario@IP» del botín, con el puerto SSH que vio nmap y los usuarios conocidos. Se
+    rehace entero en cada run: la lista de usuarios crece."""
+    ports = list(dict.fromkeys(p["port"] for p in services
+                               if p.get("proto") == "tcp" and (p.get("name") == "ssh" or p["port"] == 22)))
+    users = []
+    try:
+        users = [x.strip() for x in (Path(base) / "ad_users.txt").read_text(encoding="utf-8").splitlines() if x.strip()]
+    except (OSError, ValueError) as e:
+        _dbg("sin ad_users.txt para el paso de la clave SSH", e)
+    users = users or list(dict.fromkeys(c[0] for f in footprints for c in f.get("cred_ok") or []))
+    note = "   # úsala para autenticar"
+    if len(ports) > 1:
+        note += f"; SSH también en {', '.join(map(str, ports[1:]))}"
+    if users:
+        note += "; usuarios conocidos: " + ", ".join(map(_vis_line, users[:15])) + (" …" if len(users) > 15 else "")
+
+    def fix(n):
+        m = _SSH_KEY_STEP_RE.fullmatch(n)
+        if not m or not ports:   # sin SSH a la vista se deja como estaba
+            return n
+        return m.group(1) + (f" -p {ports[0]} " if ports[0] != 22 else " ") + m.group(2) + note
+    for fpr in footprints:
+        _map_cmds(fpr, fix)
+        if any(_SSH_KEY_STEP_RE.fullmatch(n) for n in fpr["next"]):
+            fpr["next"] = list(dict.fromkeys(fpr["next"]))
+
+
+def _note_valid_ad_users(base, footprints):
+    """Toda cuenta de dominio cuya credencial se validó entra en ad_users.txt (una restaurada o creada
+    después del primer listado faltaba para siempre). Solo si la lista ya existe."""
+    users = [u.split("\\")[-1].split("@")[0] for f in footprints
+             if re.sub(r"^(?:reuse|creds)-", "", f.get("proto", "")) in ("smb", "ldap", "winrm", "wmi")
+             for u in dict.fromkeys(c[0] for c in f.get("cred_ok") or [])]
+    users = [u for u in users if u and u.lower() not in ("guest", "anonymous") and not u.endswith("$")]
+    if users and (Path(base) / "ad_users.txt").is_file():
+        try:
+            _merge_write_ad_users(base, users)
+        except OSError as e:
+            warn(f"no pude actualizar ad_users.txt: {e}")
+
+
+def _unlisted_cred_user(base, pcreds):
+    """¿Alguna credencial aportada es de una cuenta que NO está en ad_users.txt? Entonces la lista «completa»
+    no lo es y hay que volver a pedirla."""
+    try:
+        known = {x.strip().lower() for x in (Path(base) / "ad_users.txt").read_text(encoding="utf-8").splitlines()}
+    except (OSError, ValueError):
+        return False
+    names = (c[0].split("\\")[-1].split("@")[0].lower() for c in pcreds)
+    return any(n and n not in known and n not in ("guest", "anonymous") and not n.endswith("$") for n in names)
+
+
+def _old_version_note(prev, reuse_ok):
+    """Aviso si este informe mezcla resultados de otra versión de palantir (--resume), o None. Puro."""
+    phases = ("creds_provided", "spray") + (("footprint", "creds_default") if reuse_ok else ())
+    old = sorted({f.get("palantir_version") or "anterior sin número" for f in (prev or {}).get("footprints", [])
+                  if f.get("phase") in phases and f.get("palantir_version") != __version__})
+    if not old:
+        return None
+    return (f"Este informe mezcla resultados de otra versión de palantir ({', '.join(old)}; ahora {__version__}): "
+            "lo reutilizado no se ha vuelto a comprobar y sus comandos pueden llevar una credencial de entonces. "
+            "Para rehacerlo todo, usa otra carpeta con -o.")
 
 
 _INTERRUPTED_NOTE = ("El run se INTERRUMPIÓ (Ctrl-C o error) antes de terminar: informe PARCIAL, lo que "
@@ -27838,7 +28130,10 @@ def run_one(ip, name, args, folder=None):
     scan_failed = []               # escaneos que fallaron: se guardan para que --diff no dé nada por resuelto
     _TLS.failed_phases = []        # fases que reventaron (ver _phase_fail)
     prev = _load_prev_findings(base) if args.resume else None
-    # Lo ya rociado se conserva aunque cambien los puertos: las cuentas son las mismas
+    for f in (prev or {}).get("footprints", []):   # de qué versión es cada bloque reutilizado
+        f.setdefault("palantir_version", prev.get("palantir_version", ""))
+    # Lo ya rociado y lo hecho con credenciales se conserva aunque cambien los puertos: las cuentas son las mismas
+    prev_creds = [f for f in (prev or {}).get("footprints", []) if f.get("phase") == "creds_provided"]
     prev_spray = next((_norm_fp(f) for f in (prev or {}).get("footprints", []) if f.get("phase") == "spray"), None)
 
     forced_ports = _parse_ports(args.port) if args.port else None
@@ -27959,8 +28254,25 @@ def run_one(ip, name, args, folder=None):
              f"aquí, reutilizaría este mismo resultado sin volver a preguntarle al objetivo.")
     want_udp = args.udp   # --no-udp manda también con --default-creds
     udp_problem = None
-    if want_udp and is_root():
-        for u in udp_scan(ip, nmapdir, stealth=args.stealth, source_port=args.source_port, tunnel=args.tunnel):
+    udp_done = bool(want_udp and is_root())
+    udp_ports = []
+    if udp_done:
+        udp_ports = udp_scan(ip, nmapdir, stealth=args.stealth, source_port=args.source_port, tunnel=args.tunnel)
+    elif args.resume and (nmapdir / "udp.xml").is_file():
+        # Sin root (o con --no-udp) el barrido UDP del run anterior sigue valiendo: sin él se perdían sus
+        # puertos y la firma no casaba, así que se rehacía todo el footprint
+        cached = parse_nmap_xml(str(nmapdir / "udp.xml"))
+        if cached is not None:
+            udp_done, udp_ports = True, cached["ports"]
+            print(f"{C_GREY}    $ [--resume] reutilizo el barrido UDP existente: {nmapdir / 'udp.xml'}{C_RESET}", flush=True)
+    elif (nmapdir / "udp.xml").is_file():
+        # Escaneo nuevo sin UDP: el udp.xml que quede es de otro anterior, y un --resume lo daría por de este
+        try:
+            os.replace(nmapdir / "udp.xml", nmapdir / "udp.xml.anterior")
+        except OSError as e:
+            _dbg("no pude apartar el udp.xml anterior", e)
+    if udp_done:
+        for u in udp_ports:
             u["ip"] = ip
             services.append(u)
         udp_problem = _scan_problem("udp", nmapdir / "udp.xml")
@@ -28031,8 +28343,10 @@ def run_one(ip, name, args, folder=None):
         # --resume posterior diera por hechas fases que nunca se hicieron con estos puertos.
         _early_prev = _early_prev_state(prev, _reuse_scan)
         _early_footprints = [_norm_fp(f) for f in _early_prev.get("footprints", [])] if _early_prev else []
-        if prev_spray and not _early_prev:
-            _early_footprints = [dict(prev_spray, phase="spray")]
+        if not _early_prev:
+            _early_footprints = [_norm_fp(dict(f)) for f in prev_creds]
+            if prev_spray:
+                _early_footprints.append(dict(prev_spray, phase="spray"))
         _early_phases_done = list(_early_prev.get("phases_done", [])) if _early_prev else []
         _early_vulns = (_early_prev.get("vulns") or []) if _early_prev else []
         _early_cves = (_early_prev.get("cves") or []) if _early_prev else []
@@ -28065,6 +28379,10 @@ def run_one(ip, name, args, folder=None):
     # tras un spray) y por eso NUNCA se saltan — son "lo nuevo" que sí hay que hacer y mostrar.
     resume_reuse_ok = _resume_reuse_ok(args.resume, prev, _TLS.nmap_fresh_scan, services)
     prev_phases = set(prev.get("phases_done", [])) if resume_reuse_ok else set()
+    _ver_note = _old_version_note(prev, resume_reuse_ok)
+    if _ver_note:
+        warn(_ver_note)
+        scan_gaps.append(("info", _ver_note))
     if resume_reuse_ok:
         info("[--resume] Mismos puertos/servicios que el run anterior: reutilizo footprint/searchsploit/"
              "credenciales por defecto de findings.json (no los repito) — solo relanzo lo nuevo "
@@ -28122,8 +28440,11 @@ def run_one(ip, name, args, folder=None):
             done += [n for n in prev_phases if n in ("footprint", "searchsploit", "cve", "creds_default")
                      and n not in done]
             v, c = (v if v is not None else prev.get("vulns")), (c if c is not None else prev.get("cves"))
-        elif prev_spray and not any(f.get("phase") == "spray" for f in fps):
-            fps.append(dict(prev_spray, phase="spray"))
+        else:
+            present = {f.get("proto") for f in fps if f.get("phase") == "creds_provided"}
+            fps += [_norm_fp(dict(f)) for f in prev_creds if f.get("proto") not in present]
+            if prev_spray and not any(f.get("phase") == "spray" for f in fps):
+                fps.append(dict(prev_spray, phase="spray"))
         return fps, v or [], c or [], done
 
     def _checkpoint():
@@ -28153,7 +28474,8 @@ def run_one(ip, name, args, folder=None):
         fps = [f for f in fps if f.get("phase") not in ("scanmeta", "coverage", "adpath")]
         fps += [meta] if meta else []
         cov = _coverage_from_run(args, services, fps, domains=domains, vulns=vulns,
-                                 udp_ok=bool(want_udp and is_root() and not udp_problem), ffuf_ran=bool(port_live),
+                                 udp_ok=bool(udp_done and not udp_problem),
+                                 udp_why="el barrido UDP no terminó" if udp_problem else "", ffuf_ran=bool(port_live),
                                  creds_given=bool(pcreds_given), port_args=port_args,
                                  gaps=scan_gaps + [("media", _INTERRUPTED_NOTE)])
         if not args.no_html:
@@ -28355,6 +28677,9 @@ def run_one(ip, name, args, folder=None):
     # lista, así que repetirla por cada credencial aportada es coste sin información nueva.
     _known_ad_users = any(_AD_USERLIST_RE.match(t) for f in prev_creds_provided.values()
                           for _s, t in f.get("findings", []))
+    # Una cuenta aportada que no está en esa lista demuestra que no era completa: se vuelve a pedir
+    if _known_ad_users and not args.local_auth and _unlisted_cred_user(base, pcreds):
+        _known_ad_users = False
     fresh_creds_provided = []
     # _win/pcreds YA se calcularon arriba (antes de la Fase 5: footprint_services los necesita
     # para fp_kerberos/has_creds) — no se recalculan aquí.
@@ -28432,6 +28757,9 @@ def run_one(ip, name, args, folder=None):
         if proto not in fresh_by_proto:
             footprints.append(old)
     _drop_partial_user_lists(footprints)
+    _settle_roast(footprints)
+    if not args.local_auth and is_domain_controller(services):
+        _note_valid_ad_users(base, footprints)
     _checkpoint()
     # Fase 5d YA terminada: si fp_kerberos difirió kerbrute por tener credenciales aportadas
     # (has_creds=True), ahora se decide de verdad — ver _run_deferred_kerbrute_fallback. Va
@@ -28609,7 +28937,12 @@ def run_one(ip, name, args, folder=None):
     _spray_all = _merge_spray_footprint(prev_spray, spray_fp)   # lo del run anterior no se pierde
     if _spray_all:
         _spray_all["phase"] = "spray"
+        if prev_spray:   # si trae lo de otra versión, sigue constando
+            _spray_all["palantir_version"] = prev_spray.get("palantir_version", __version__)
         footprints.append(_spray_all)
+    if spray_hits:   # lo que confirmó el spray también rellena los siguientes pasos
+        _fill_cred_placeholder(footprints)
+    _fill_ssh_key_steps(footprints, services, base)
 
     _checkpoint()
     new_vhost_hosts = set()   # vhosts vistos en ESTE run (si no hay, se conserva el fingerprint anterior)
@@ -28991,7 +29324,7 @@ def run_one(ip, name, args, folder=None):
         try:
             footprints[:] = [f for f in footprints if f.get("phase") != "coverage"]
             _cov_fp = _coverage_from_run(args, services, footprints, domains=domains, vulns=vulns,
-                                         udp_ok=bool(want_udp and is_root() and not udp_problem),
+                                         udp_ok=bool(udp_done and not udp_problem),
                                          udp_why="el barrido UDP no terminó" if udp_problem else "",
                                          ffuf_ran=bool(port_live), creds_given=bool(pcreds_given),
                                          gaps=scan_gaps, port_args=port_args)
@@ -29113,7 +29446,7 @@ def _build_argparser():
         "  sudo palantir 10.10.10.5                         # recon básico de una máquina\n"
         "  sudo palantir 10.10.10.5 -D dominio.htb          # AD / Domain Controller (añade -u user -p 'Pass1' si tienes credencial)\n"
         "  proxychains palantir 10.10.10.5 --tunnel         # a través de un pivot/SOCKS (ligolo-ng, chisel…)\n"
-        "  palantir 10.10.10.5 --resume -u user -p 'Pass1'  # reanuda el escaneo y mete una credencial válida\n"
+        "  sudo palantir 10.10.10.5 --resume -u user -p 'Pass1'  # reanuda el escaneo y mete una credencial válida\n"
         "  palantir 10.10.10.5 --port 80,443,8000-8100      # acota el alcance (coma y rangos estilo nmap)\n"
         "  palantir --install-missing                       # instala las herramientas que falten y sale\n")
     ap = argparse.ArgumentParser(description="palantir — recon guiado por Nmap (Kali).",
