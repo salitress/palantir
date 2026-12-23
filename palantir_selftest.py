@@ -1602,7 +1602,152 @@ def _selftest_aud_nxc():
 
 def _selftest_aud_ldap():
     """Regresiones de la auditoría 2.39.2: lote ldap."""
-    pass
+    import contextlib
+
+    @contextlib.contextmanager
+    def _patched(**fakes):
+        saved = {k: globals()[k] for k in fakes if k in globals()}
+        globals().update(fakes)
+        try:
+            yield
+        finally:
+            globals().update(saved)
+
+    def _run_ldap(overrides, cmds=None, **kw):
+        """Ejecuta _creds_enum_ldap con un dispatcher de comandos: `overrides` es una lista de
+        (predicado(cmd_str)->bool, (rc, out)) probada en orden; si ninguna casa, da un login
+        limpio ('[+] LAB\\u:secreto', sin highlights) para que el resto de pasos no mockeados
+        explícitamente no ensucien el test. `cmds`, si se pasa, es una lista donde se vuelca
+        CADA comando ejecutado (como string) — para comprobar el comando exacto construido."""
+        res = {"findings": [], "next": [], "gaps": [], "missing": [], "steps": []}
+
+        def _dispatch(cmd, *a, **k):
+            s = " ".join(str(c) for c in cmd)
+            if cmds is not None:
+                cmds.append(s)
+            for pred, ret in overrides:
+                if pred(s):
+                    return ret
+            return (0, "[+] LAB\\u:secreto\n")
+
+        args = dict(res=res, nxc="nxc", ip="10.0.0.1", u="bob", secret="deadbeefdeadbeefdeadbeefdeadbeef",
+                    is_hash=True, is_dc=False, dc_host=None, seen=set(), domain="lab.local", use_krb=False,
+                    base=None, sec_file=None,
+                    A=lambda: ["-u", "bob", "-H", "deadbeefdeadbeefdeadbeefdeadbeef", "-d", "lab.local"],
+                    shown_sec="-H deadbeefdeadbeefdeadbeefdeadbeef",
+                    shown_auth="-u bob -H deadbeefdeadbeefdeadbeefdeadbeef -d lab.local",
+                    kb="", mask=lambda o: o, ldap_pw=None, pool=None)
+        args.update(kw)
+        with _patched(run_capture=_dispatch, _run_capture_retry=_dispatch,
+                      _run_capture_progressive=_dispatch, have=lambda n: True):
+            _creds_enum_ldap(**args)
+        return res
+
+    # LDAP-1/KRB-2/RETRO-20: con Kerberos, adidnsdump (dnsdump.py 1.5.0) pide el SPN 'ldap/%s' CON
+    # EL HOST TAL CUAL (ldap3_ad_auth bind.py: Principal('ldap/%s' % hostname)) — pasarle
+    # 'ldap://FQDN' pide el SPN roto 'ldap/ldap://FQDN' y revienta. Comprobado contra la fuente
+    # real de adidnsdump 1.5.0: el host va PELADO (sin esquema) cuando hay '-k'.
+    _cmds = []
+    _run_ldap([], cmds=_cmds, use_krb=True, dc_host="dc01.lab.local", is_hash=False, secret="Summer2024!")
+    _adns_cmd = next((c for c in _cmds if c.startswith("adidnsdump ")), None)
+    assert _adns_cmd, "no se lanzó adidnsdump con -k/dc_host"
+    assert _adns_cmd.rstrip().endswith("dc01.lab.local"), _adns_cmd   # SPN correcto: FQDN pelado
+    assert "ldap://" not in _adns_cmd, _adns_cmd   # con el esquema, el SPN pedido no existe en el KDC
+
+    # LDAP-7: el comando MOSTRADO (next-step/step) para GetUserSPNs con -H debe llevar el HASH
+    # REAL, no un '***' literal (impacket no acepta eso como hash: 'not enough values to unpack').
+    _r = _run_ldap([], is_hash=True, secret="aad3b435b51404eeaad3b435b51404ee:8846f7eaee8fb117ad06bdd830b7586c")
+    _spn_step = next((s for s in _r["steps"] if "GetUserSPNs" in s["cmd"]), None)
+    assert _spn_step, "no se lanzó GetUserSPNs"
+    assert "8846f7eaee8fb117ad06bdd830b7586c" in _spn_step["cmd"], _spn_step["cmd"]   # hash real, no '***'
+    assert "-hashes ***" not in _spn_step["cmd"], _spn_step["cmd"]
+
+    # LDAP-13: con contraseña vacía (sin hash), impacket (GetNPUsers/secretsdump) haría getpass()
+    # ANTES de conectar si no se le pasa '-hashes' — se queda esperando teclado. El comando
+    # EJECUTADO (no solo el mostrado) debe llevar el hash NT de la cadena vacía.
+    _cmds2 = []
+    _run_ldap([], cmds=_cmds2, is_hash=False, secret="")
+    _gnp_cmd = next((c for c in _cmds2 if "GetNPUsers" in c), None)
+    assert _gnp_cmd, "no se lanzó GetNPUsers"
+    assert "-hashes" in _gnp_cmd and "31d6cfe0d16ae931b73c59d7e0c089c0" in _gnp_cmd, _gnp_cmd
+
+    # LDAP-11: un módulo del lote is_dc (aquí, MAQ) que da timeout (rc=None) o un login sin '[+]'
+    # real NO dejaba ningún rastro — se leía igual que "limpio, sin MachineAccountQuota". Debe
+    # quedar UN aviso "NO comprobado" (no uno por módulo).
+    _r = _run_ldap([(lambda s: "-M maq" in s, (None, ""))], is_dc=True)
+    assert any("NO se pudieron comprobar" in t and "MachineAccountQuota" in t
+               for _s, t in _r["findings"]), _r["findings"]
+
+    # LDAP-15/RARO-14: nxc marca '(Pwn3d!)' en el login por SID/RID (512/519/544/549/551, con
+    # anidamiento) — vale aunque el DC esté en otro idioma o el grupo esté anidado, cosa que el
+    # bucle de --groups por NOMBRE FIJO EN INGLÉS no ve. Antes ese Pwn3d! de la salida de --users
+    # (ya capturada) se tiraba sin más: ninguna credencial admin por LDAP salía marcada si no
+    # encajaba con uno de los 6 nombres en inglés.
+    _r = _run_ldap([(lambda s: "--users" in s, (0, "[+] LAB\\bob:secreto (Pwn3d!)\n"))])
+    assert any(s == "critica" and "privilegios de administrador de dominio por LDAP" in t
+               for s, t in _r["findings"]), _r["findings"]
+
+    # LDAP-18: msDS-RevealedUsers de un RODC SIEMPRE incluye su PROPIA cuenta de equipo y su
+    # krbtgt_NNNNN (normal, no es un fallo de la PRP) — sin filtrarlos, CUALQUIER RODC sano salía
+    # como "crítico, credenciales cacheadas". Con solo esos dos, debe quedar como 'info' (sin
+    # cuentas de usuario), nunca como 'critica'.
+    _rodc_ldif = (
+        "dn: CN=RODC01,OU=Domain Controllers,DC=lab,DC=local\n"
+        "sAMAccountName: RODC01$\n"
+        "dNSHostName: rodc01.lab.local\n"
+        "userAccountControl: 67108864\n"
+        "msDS-RevealedUsers: CN=RODC01,OU=Domain Controllers,DC=lab,DC=local\n"
+        "msDS-RevealedUsers: CN=krbtgt_12345,CN=Users,DC=lab,DC=local\n")
+    _r = _run_ldap([(lambda s: "objectClass=computer" in s, (0, _rodc_ldif))],
+                   is_dc=True, is_hash=False, secret="Summer2024!", ldap_pw="/tmp/noexiste.pw")
+    assert not any(sev == "critica" and "CACHEADAS" in t for sev, t in _r["findings"]), _r["findings"]
+    assert any(sev == "info" and "no tiene cuentas de USUARIO cacheadas" in t for sev, t in _r["findings"]), _r["findings"]
+
+    # KRB-11: si GetNPUsers cae al plan B ("Cannot authenticate X, getting its TGT" — el bind
+    # LDAP inicial falló y SOLO se prueba X), el motivo mostrado antes citaba el texto genérico
+    # de impacket ("check the hostname and IP address of KDC") como si fuera "el error" — debe
+    # decir que el bind falló y que solo se comprobó X.
+    _r = _run_ldap([(lambda s: "GetNPUsers" in s,
+                     (0, "Cannot authenticate bob, getting its TGT\n"
+                         "If the credentials are valid, check the hostname and IP address of KDC\n"))])
+    assert any("el bind LDAP falló; solo se comprobó bob" in t for _s, t in _r["findings"]), _r["findings"]
+
+    # NXC-17: dns-nonsecure (zona DNS con dynamic update sin firmar) y entra-id (servidor de sync
+    # Entra ID) son de solo lectura y v1.5.1 los trae — antes no se lanzaban nunca, perdiendo dos
+    # hallazgos reales y baratos (consultas LDAP de un solo objeto).
+    def _nxl(mod, msg):
+        """Línea con el formato REAL del logger de nxc (nxc/logger.py v1.5.1): módulo en
+        MAYÚSCULAS (cortado a 8+'...' si mide más de 11), IP, puerto, host, mensaje."""
+        n = mod.upper()
+        n = n[:8] + "..." if len(n) > 11 else n
+        return f"{n:<11} 10.0.0.1        389    DC01             {msg}"
+    _r = _run_ldap([(lambda s: "-M dns-nonsecure" in s and "-M entra-id" in s,
+                     (0, _nxl("dns-nonsecure", "[+] Domain DNS zone(s) allowing nonsecure dynamic updates") + "\n"
+                         + _nxl("dns-nonsecure", "legacy.lab.local") + "\n"
+                         + _nxl("entra-id", "[+] Found Entra ID sync servers:") + "\n"
+                         + _nxl("entra-id", "AADSYNC01: 10.0.0.9 (MSOL Account: MSOL_abcdef123456)") + "\n"))],
+                   is_dc=True)
+    assert any("zona(s) DNS con dynamic update SIN firmar" in t and "legacy.lab.local" in t
+               for _s, t in _r["findings"]), _r["findings"]
+    assert any("sincronización con Entra ID" in t and "AADSYNC01" in t
+               for _s, t in _r["findings"]), _r["findings"]
+
+    # LDAP-9: nxc (gmsa(), protocols/ldap.py) imprime el/los principal(es) que SÍ pueden leer una
+    # gMSA no legible como un nombre SUELTO (puede llevar espacios, p. ej. 'Domain Computers') o,
+    # con varios, el repr de una lista — el regex viejo partía CUALQUIER nombre con espacio.
+    _single = _parse_gmsa_unreadable(
+        "Account: svc_gmsa$  NTLM: <no read permissions>  PrincipalsAllowedToReadPassword: Domain Computers\n")
+    assert _single == [("svc_gmsa$", ["Domain Computers"])], _single
+    _multi = _parse_gmsa_unreadable(
+        "Account: svc2$  NTLM: <no read permissions>  PrincipalsAllowedToReadPassword: ['Web Admins', 'jdoe']\n")
+    assert _multi == [("svc2$", ["Web Admins", "jdoe"])], _multi
+
+    # LDAP-10: una fila '?,nombre,?' de adidnsdump SÍ trae un nombre real (el DN se resolvió, solo
+    # falló el valor) — se perdía entera igual que '?,?,?' (sin nombre de verdad).
+    _csv = "type,name,value\n?,workstation01,?\nA,dc01,10.0.0.5\n?,?,?\n"
+    _rows = _parse_adidnsdump_csv(_csv)
+    assert ("oculto", "workstation01", "?") in _rows, _rows
+    assert len(_rows) == 2, _rows   # la fila SIN nombre ('?,?,?') se sigue descartando
 
     # fin del lote ldap
 
@@ -8924,9 +9069,11 @@ def _selftest_impl():
     assert any("Password123" in n for n in _chfind["next"])   # dacledit.py la lleva en la URL, en claro por defecto
 
     # Mismo escenario pero con is_hash=True: addcomputer.py/rbcd.py/dacledit.py deben llevar
-    # '-hashes ***' — bug real encontrado por inspección: con is_hash=True, el ':' del ident queda
-    # vacío y, SIN '-hashes', el comando sugerido autenticaría con contraseña VACÍA en vez de con
-    # el hash (mismo patrón que shown_hs/k_auth ya usa para GetUserSPNs/secretsdump más abajo).
+    # '-hashes' con el HASH REAL — bug real encontrado por inspección: con is_hash=True, el ':'
+    # del ident queda vacío y, SIN '-hashes', el comando sugerido autenticaría con contraseña
+    # VACÍA en vez de con el hash (mismo patrón que shown_hs/k_auth ya usa para GetUserSPNs/
+    # secretsdump más abajo). LDAP-7: el '***' literal (sin mirar --hide-secrets) se cambia aquí
+    # por el hash real — era el bug, no el comportamiento correcto (impacket revienta con '***').
     # (raiseChild.py NO se prueba aquí: ese next-step vive dentro del 'if domain and sec_file...'
     # del trust lookup, y sec_file solo existe con secreto EN CLARO — con is_hash=True nunca sale.)
     globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"], globals()["_secretsdump_bin"], globals()["have"] = (
@@ -8940,9 +9087,10 @@ def _selftest_impl():
         globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"], globals()["_secretsdump_bin"], globals()["have"] = (
             _real_nxc_bin2, _real_run_capture, _real_certipy_bin, _real_sd_bin, have)
     _chfind_h = next(r for r in _chres_h if r["proto"] == "reuse-ldap")
-    assert any("addcomputer" in n and "-hashes ***" in n for n in _chfind_h["next"])
-    assert any("rbcd" in n and "-hashes ***" in n for n in _chfind_h["next"])
-    assert any("dacledit" in n and "-hashes ***" in n for n in _chfind_h["next"])
+    # LDAP-7: el hash REAL, no '***' literal (impacket revienta con '***' en options.hashes.split(':')).
+    assert any("addcomputer" in n and "-hashes :8846f7eaee8fb117ad06bdd830b7586c" in n for n in _chfind_h["next"])
+    assert any("rbcd" in n and "-hashes :8846f7eaee8fb117ad06bdd830b7586c" in n for n in _chfind_h["next"])
+    assert any("dacledit" in n and "-hashes :8846f7eaee8fb117ad06bdd830b7586c" in n for n in _chfind_h["next"])
     assert not any("raiseChild.py" in n for n in _chfind_h["next"])   # sec_file no existe con is_hash=True → no sale
     assert any("8846f7eaee8fb117ad06bdd830b7586c" in n for n in _chfind_h["next"])   # -M badsuccessor lleva shown_auth, en claro por defecto
 
