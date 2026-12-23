@@ -42,7 +42,8 @@
 | `--vhost-names LISTA` | Vhosts YA CONOCIDOS, separados por coma. |
 | `--vhost-wordlist FICHERO` | Wordlist de subdominios para el vhost fuzzing. |
 | `--no-vhost-fuzz` | Salta SOLO la Fase 7 (adivinar subdominios); mantiene la Fase 6. |
-| `--nikto` / `--cms-scan` / `--crawl` / `--nuclei` | Escáneres web lentos, opt-in. Corren **después** del fuzzing (Fase 5e); `--nuclei` y `--crawl` se siembran con los directorios que ffuf descubrió. |
+| `--nikto` / `--cms-scan` / `--crawl` / `--nuclei` | Escáneres web lentos, opt-in. Corren **en segundo plano** mientras sigue el resto (Fase 5e); `--nuclei` y `--crawl`, cuando ffuf acaba en ese puerto, también sobre los directorios que descubrió. Ninguno prueba contraseñas por defecto: eso queda sugerido. |
+| `--web-sequential` | Los cuatro de uno en uno y **después** del fuzzing, en vez de hasta 3 a la vez en segundo plano. Para un objetivo frágil. Con `--stealth` y `--tunnel` ya es así. [más](#--web-sequential) |
 
 ## Credenciales
 
@@ -104,7 +105,13 @@
 
 ### --resume
 
-Reutiliza los XML de nmap ya existentes Y, si los puertos/servicios no cambiaron, el footprint/searchsploit/credenciales por defecto del `findings.json` anterior: solo relanza fuzzing/informes y las credenciales aportadas nuevas (nunca se saltan). Dos cosas que **no** reutiliza: el vhost fuzzing (la Fase 7 se repite salvo `--no-fuzz`/`--no-vhost-fuzz`) y el footprint cuando añades `--nikto`/`--nuclei`/`--cms-scan`/`--crawl` (necesitan un `whatweb` recién hecho, así que se repite todo el footprint de la Fase 5).
+Reutiliza los XML de nmap ya existentes Y, si los puertos/servicios no cambiaron, el footprint/searchsploit/credenciales por defecto del `findings.json` anterior: solo relanza fuzzing/informes y las credenciales aportadas nuevas (nunca se saltan). Dos cosas que **no** reutiliza: el vhost fuzzing (la Fase 7 se repite salvo `--no-fuzz`/`--no-vhost-fuzz`) y el footprint cuando añades `--nikto`/`--nuclei`/`--cms-scan`/`--crawl` (necesitan un `whatweb` recién hecho, así que se repite todo el footprint de la Fase 5). De esos escáneres, el que terminó con el mismo comando **sí** se reutiliza; el que quedó a medias, o cambió de comando, se repite, y lo de los que no pidas esta vez se conserva. Un run sin `--resume`, o con otros puertos, no aprovecha nada de lo anterior.
+
+### --web-sequential
+
+`nikto`, `nuclei`, el escáner de CMS y `katana` son lo que más tarda, y casi todo ese tiempo es esperar al objetivo. Por defecto corren en segundo plano mientras sigue el resto, hasta **3 a la vez por objetivo** (6 en total con `--jobs`) sin contar `nikto`, que solo usa una conexión. Con este flag van de uno en uno y después del fuzzing.
+
+Si la web deja de contestar o se satura (429/502/503/504), palantir marca esos escáneres como PARCIAL y no los da por terminados: repite con `--resume --web-sequential`.
 
 ### --fuzz-budget
 

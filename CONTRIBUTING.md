@@ -43,7 +43,7 @@ discussing with maintainers in an issue/PR description.
 | Nmap phases | `fast_ports`, `deep_scan`, `udp_scan`, `parse_nmap_xml`, `scan_type()`, `_nmap_run` |
 | `--resume` (skip phases, not just nmap) | `_ports_signature`, `_load_prev_findings`, `_resume_reuse_ok` |
 | Web/vhost fuzzing | `run_ffuf`, `fuzz_dirs`, `fuzz_vhost`, `primary_web_ports`/`_mirror_map` |
-| Per-protocol footprinting | `fp_ftp`, `fp_smb`, `fp_nfs`, `fp_dns`, `fp_snmp`, `fp_kerberos`, `fp_docker`, ... + `fp_generic` (NSE + next-steps only); web split into `fp_web_fast` (seconds) and `fp_web_slow` (nikto/nuclei/wpscan/joomscan/katana, opt-in, minutes) |
+| Per-protocol footprinting | `fp_ftp`, `fp_smb`, `fp_nfs`, `fp_dns`, `fp_snmp`, `fp_kerberos`, `fp_docker`, ... + `fp_generic` (NSE + next-steps only); web split into `fp_web_fast` (seconds) and `footprint_web_slow` (nikto/nuclei/wpscan/joomscan/droopescan/katana, opt-in, minutes), which queues one `_fp_web_*` job per tool and port into `_WebScans`; a job writes to its own footprint and only the main thread merges it |
 | Default credentials (phase 5c) | `creds_check` + `_CC_DISPATCH` + `cc_*`; DB in `DEFAULT_CREDS`/`SNMP_COMMUNITIES`/`IPMI_CREDS` |
 | Provided credentials / reuse (phase 5d) | `_user_pass_combos`, `parse_provided_creds`, `confirm_creds_spray`, `provided_creds_check`, `_dump_sam_lsa`, `_creds_enum` |
 | External binaries outside apt | `nxc_bin`, `_crtsh_bin`, `_impacket_suggest_bin`, `_bin_with_sudo_fallback` |

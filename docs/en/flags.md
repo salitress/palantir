@@ -42,10 +42,11 @@
 | `--vhost-names LIST` | Vhosts you ALREADY KNOW, comma-separated (e.g. `app.x.local,dev.x.local`). Skips phase 7's dictionary fuzzing and goes straight to confirming/fingerprinting each one. |
 | `--vhost-wordlist FILE` | Subdomain wordlist for vhost fuzzing (default: seclists' subdomain list). |
 | `--no-vhost-fuzz` | Skips ONLY phase 7 (guessing subdomains by dictionary); keeps phase 6 (directory fuzzing). For bug-bounty scopes where hostnames are explicitly listed and the rest of the subdomains (`*.domain.com`) are out of scope. |
-| `--nikto` | Actually runs `nikto` against every web service (phase 5e, after fuzzing), not just suggests it. OFF by default: slow (several minutes per service) and noisy. |
-| `--cms-scan` | If `whatweb` detected WordPress/Joomla, runs `wpscan`/`joomscan` (plugins/themes/users/vulns). OFF by default: just as slow/noisy as `--nikto`. |
-| `--crawl` | Real crawling with `katana`: real links/JS/forms (not guessed). Capped (`-d 2`, max 60 pages). Runs after fuzzing, seeded with the directories ffuf discovered. OFF by default. |
-| `--nuclei` | Runs `nuclei` (ProjectDiscovery) against every web service: CVE/exposure/misconfig templates, filtered to `low+` severity (runs after fuzzing, seeded with the directories ffuf discovered). [more](#--nuclei) |
+| `--nikto` | Actually runs `nikto` against every web service (phase 5e, in the background), not just suggests it. Without its default-password guessing or its PUT/DELETE test, which stay as suggestions. OFF by default: slow (several minutes per service) and noisy. |
+| `--cms-scan` | If `whatweb` detected WordPress/Joomla/Drupal, runs `wpscan`/`joomscan`/`droopescan` (plugins/themes/users/vulns, config backups and DB dumps on WordPress). OFF by default: just as slow/noisy as `--nikto`. |
+| `--crawl` | Real crawling with `katana`: real links/JS/forms (not guessed). Capped (`-d 3`, max 60 pages). Runs in the background once ffuf is done with that port, over the root and the directories it discovered. OFF by default. |
+| `--nuclei` | Runs `nuclei` (ProjectDiscovery) against every web service: CVE/exposure/misconfig templates, filtered to `low+` severity (runs in the background once ffuf is done with that port, over the root and the directories it discovered). [more](#--nuclei) |
+| `--web-sequential` | Runs those four one at a time and **after** fuzzing, instead of up to 3 at once in the background. For a fragile target. `--stealth` and `--tunnel` already do this. [more](#--web-sequential) |
 
 ## Credentials
 
@@ -117,7 +118,7 @@ Tunes the scan for **pivoting/tunneling** (ligolo-ng, chisel, sshuttle, `ssh -D`
 
 Reuses existing nmap XML (doesn't rescan) AND, if ports/services didn't change, the previous footprint/searchsploit/default-creds results from `findings.json` too (not repeated): only reruns fuzzing/reports and, crucially, any newly provided credentials (`-u/-p/-H/-U/-P`), which are never skipped.
 
-Useful for iterating on the same box. Two things it does **not** reuse: the vhost fuzzing (phase 7 runs again unless you pass `--no-fuzz`/`--no-vhost-fuzz`), and the footprint when you add `--nikto`/`--nuclei`/`--cms-scan`/`--crawl` (those need a fresh `whatweb`, so the whole phase-5 footprint is repeated).
+Useful for iterating on the same box. Two things it does **not** reuse: the vhost fuzzing (phase 7 runs again unless you pass `--no-fuzz`/`--no-vhost-fuzz`), and the footprint when you add `--nikto`/`--nuclei`/`--cms-scan`/`--crawl` (those need a fresh `whatweb`, so the whole phase-5 footprint is repeated). Each of those scanners that finished with the same command **is** reused; one that was cut short, or whose command changed, runs again, and the results of the ones you don't ask for this time are kept. A run without `--resume`, or with different ports, reuses nothing.
 
 ### --fuzz-budget
 
@@ -171,7 +172,13 @@ Installs whatever's missing without asking: `apt` for what's in the repos, and a
 
 ### --nuclei
 
-Runs `nuclei` (ProjectDiscovery) against every web service: CVE/exposure/misconfig templates, filtered to `low+` severity (runs after fuzzing, seeded with the directories ffuf discovered). OFF by default: a full template scan is slow/noisy — opt-in. **Templates:** auto-downloaded the first time (needs internet; or `nuclei -update-templates` by hand); once on disk, palantir adds `-duc` to skip the update check on every run (no network needed). If it runs with no templates, it warns with the fix. No API key needed.
+Runs `nuclei` (ProjectDiscovery) against every web service: CVE/exposure/misconfig templates, filtered to `low+` severity (runs in the background once ffuf is done with that port, over the root and the directories it discovered). The DoS, fuzzing, brute-force and default-login templates are left out; `-tags default-login` stays as a suggestion. OAST templates contact ProjectDiscovery's `interactsh` servers. OFF by default: a full template scan is slow/noisy — opt-in. **Templates:** auto-downloaded the first time (needs internet; or `nuclei -update-templates` by hand); once on disk, palantir adds `-duc` to skip the update check on every run (no network needed). If it runs with no templates, it warns with the fix. No API key needed.
+
+### --web-sequential
+
+`nikto`, `nuclei`, the CMS scanner and `katana` are the slowest part of a run, and most of that time is spent waiting for the target. By default they run in the background while the rest goes on, up to **3 at once per target** (6 in total with `--jobs`) not counting `nikto`, which only uses one connection. With this flag they run one at a time, after the fuzzing.
+
+If the site stops answering or gets saturated (429/502/503/504), palantir marks those scanners as PARCIAL and doesn't treat them as finished: repeat with `--resume --web-sequential`.
 
 ### --cve
 

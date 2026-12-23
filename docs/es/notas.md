@@ -14,7 +14,7 @@
 
 - **Config `~/.palantirrc`:** si existe, sus líneas se tratan como flags por defecto (uno o más por línea, comentarios con `#`) y se anteponen a los de la CLI → un valor puesto en la línea de comandos gana. Un `#` entre comillas o pegado a una palabra (`-p Pa#ss`) es literal, no un comentario. Si el fichero no se puede leer entero (comillas sin cerrar, no es UTF-8), palantir se para e indica la línea, en vez de escanear sin parte de tus flags. Con `sudo` lee el del usuario real. Ejemplo: una línea con `--profile big --no-udp` y siempre escaneas con ese perfil sin repetirlo.
 
-- **`--resume`:** reutiliza los `*.xml` de nmap existentes y, si los puertos/servicios son EXACTAMENTE los mismos que en el `findings.json` anterior, no repite footprint/searchsploit/credenciales por defecto. Las **credenciales aportadas** (Fase 5d) nunca se saltan.
+- **`--resume`:** reutiliza los `*.xml` de nmap existentes y, si los puertos/servicios son EXACTAMENTE los mismos que en el `findings.json` anterior, no repite footprint/searchsploit/credenciales por defecto. Las **credenciales aportadas** (Fase 5d) nunca se saltan. Un escáner web que terminó con el mismo comando se reutiliza (`web/<herramienta>_<puerto>.log.done`); uno a medias se repite.
 
 - `searchsploit` es una **consulta offline**: no descarga ni lanza nada. Verifica cada `EDB-ID` a mano.
 

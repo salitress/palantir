@@ -141,7 +141,7 @@ El índice se convierte en un menú y las tarjetas se recolocan.
 - Busca directorios y ficheros con `ffuf`, con las extensiones que encajan con ese servidor.
 - Saca los dominios de certificados y redirecciones, y prueba subdominios.
 - Vuelve a buscar dentro de cada subdominio confirmado.
-- `--nikto`, `--cms-scan`, `--crawl` y `--nuclei` añaden escáneres más lentos. Vienen apagados.
+- `--nikto`, `--cms-scan`, `--crawl` y `--nuclei` añaden escáneres más lentos. Vienen apagados y, si los pides, corren en segundo plano mientras sigue el resto. Puedes seguirlos con `tail -F <carpeta de resultados>/web/*.log`.
 
 ### 7. Reutiliza lo que descubre
 
@@ -228,6 +228,7 @@ Las que más se usan. Todas, por temas, en [flags](docs/es/flags.md).
 | Subdominios en un puerto concreto | `sudo palantir 10.129.21.27 --port 8080 --vhost ejemplo.htb` |
 | Solo credenciales de fábrica | `sudo palantir 10.129.21.27 --default-creds` |
 | Todos los escáneres web | `sudo palantir 10.129.21.27 --nikto --cms-scan --crawl --nuclei` |
+| Lo mismo, de uno en uno, con un objetivo frágil | `sudo palantir 10.129.21.27 --nikto --nuclei --web-sequential` |
 | Menos ruido y pasando por Burp | `sudo palantir 10.129.21.27 --stealth --proxy http://127.0.0.1:8080` |
 | Comparar dos escaneos | `palantir --diff ANTERIOR NUEVO` |
 

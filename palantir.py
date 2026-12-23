@@ -62,11 +62,14 @@ Fases (cada una alimenta a la siguiente; el número es el orden real en pantalla
      no solo prueba el login. Un (Pwn3d!) por SMB encadena además un volcado de
      SAM/LSA con esa misma credencial.
   5e. (opcional --nikto/--nuclei/--cms-scan/--crawl) escáneres web LENTOS: nikto/
-     nuclei/wpscan/joomscan/katana, cada uno puede tardar VARIOS MINUTOS. Corren
-     APARTE del footprint normal (5) y DESPUÉS del informe preliminar de la Fase 8
-     — así nunca bloquean el primer vistazo al informe. Al terminar se reescribe
-     el HTML (ya con sus hallazgos) antes del fuzzing. Si ninguno de los 4 flags
-     está encendido, esta fase no hace nada (coste cero).
+     nuclei/wpscan/joomscan/katana, cada uno puede tardar VARIOS MINUTOS. Corren EN
+     SEGUNDO PLANO, hasta 3 a la vez más los nikto, mientras sigue el resto: nikto y el
+     escáner de CMS desde que se conoce el fingerprint web; nuclei y katana al acabar
+     ffuf en ese puerto, sobre la raíz y las rutas que haya descubierto. Su salida se sigue en vivo desde otra
+     terminal (tail -F <outdir>/<ip>/web/nikto_80.log) y va entrando en el informe.
+     Ctrl-C mientras solo se espera por ellos = cortarlos y conservar lo que llevaran
+     (marcado PARCIAL). De uno en uno y tras el fuzzing con --web-sequential, --stealth
+     o --tunnel. Sin ninguno de los 4 flags, coste cero.
   6. Fuzzing web (ffuf) con extensiones deducidas del servidor (IIS→asp/aspx, …).
      Un sitio servido en varios puertos (80/443/8080/8443…) se trata como UNO solo:
      el espejo (el que solo redirige al otro) se detecta ANTES de footprintear (5)
@@ -80,7 +83,7 @@ Fases (cada una alimenta a la siguiente; el número es el orden real en pantalla
      ámbar, hallazgos por severidad, índice de salto a cada sección y botón de
      copiar en cada comando) + <ip>/report.md + <ip>/findings.json (máquina-legible).
      El PRELIMINAR se escribe en cuanto terminan footprint + exploits +
-     credenciales, antes de los escáneres lentos (5e) y del fuzzing (la fase más
+     credenciales, sin esperar a los escáneres lentos (5e) ni al fuzzing (la fase más
      larga): se auto-recarga cada 60 s y va creciendo con cada hallazgo; el
      definitivo (sin banner) lo sustituye al terminar, SIEMPRE, aunque
      interrumpas con Ctrl-C o un comando falle — nunca te quedas sin informe.
@@ -139,8 +142,11 @@ Uso:
 """
 
 import argparse
+import atexit
 import base64
+import collections
 import concurrent.futures
+import contextlib
 import functools
 import hashlib
 import html
@@ -151,13 +157,16 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import unicodedata
+import weakref
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
@@ -688,26 +697,26 @@ class _TaggedStdout:
     def __init__(self, real):
         self._real = real
         self._lock = threading.Lock()
-        self._bol = True            # ¿a principio de línea? (aproximado con entrelazado)
+        self._pend = {}             # hilo → su línea a medias: print() escribe el texto y el \n por separado
 
     def write(self, s):
-        tag = getattr(_TLS, "tag", "")
+        tag, tid = getattr(_TLS, "tag", ""), threading.get_ident()
         with self._lock:
-            if not tag:
-                return self._real.write(s)
-            buf = []
-            for ch in s:
-                if self._bol and ch != "\n":
-                    buf.append(tag)
-                    self._bol = False
-                buf.append(ch)
-                if ch == "\n":
-                    self._bol = True
-            return self._real.write("".join(buf))
+            *lines, rest = (self._pend.pop(tid, "") + s).split("\n")
+            if rest:
+                self._pend[tid] = rest
+            if lines:
+                with contextlib.suppress(BrokenPipeError):     # «| tee» muerto con el mismo Ctrl-C: el informe se escribe igual
+                    self._real.write("".join(f"{tag if ln else ''}{ln}\n" for ln in lines))
+        return len(s)
 
     def flush(self):
         with self._lock:
-            self._real.flush()
+            rest = self._pend.pop(threading.get_ident(), "")
+            with contextlib.suppress(BrokenPipeError):
+                if rest:
+                    self._real.write(getattr(_TLS, "tag", "") + rest)
+                self._real.flush()
 
     def __getattr__(self, n):        # isatty/fileno/encoding… delegan al stdout real
         return getattr(self._real, n)
@@ -1138,7 +1147,7 @@ def _invalidate_tool_caches():
 # katana se descargaría su PROPIO Chromium (~150MB) por la red a mitad del escaneo, cosa que
 # NO queremos hacer a espaldas del operador: por eso --crawl solo va headless si YA hay un
 # navegador instalado; si no, cae al crawl estático y RECOMIENDA instalar chromium (ver
-# fp_web_slow). Orden: el nombre de paquete de Kali/Debian (chromium) primero.
+# _fp_web_crawl). Orden: el nombre de paquete de Kali/Debian (chromium) primero.
 _CHROME_BINS = ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome")
 
 
@@ -1395,6 +1404,8 @@ def _coverage_from_run(args, services, footprints, domains=(), vulns=None, udp_o
     for f in footprints:
         if f.get("failed"):
             extra.append(("media", f"{f['title']}: NO se comprobó (ver su sección)."))
+        # de este run o heredado con --resume: un escáner web a medias no cuenta como «comprobado»
+        extra += [("media", t) for _s, t in f.get("findings", []) if f.get("proto") == "web" and _WEB_GAP_RE.match(str(t))]
     extra += [("media", g) for g in dict.fromkeys(g for f in footprints for g in f.get("gaps", []))]
     # una sola línea agregada: 'missing' trae también auxiliares y una por footprint sería ruido
     lacking = [f for f in footprints if f.get("missing")]
@@ -1425,7 +1436,8 @@ def _coverage_from_run(args, services, footprints, domains=(), vulns=None, udp_o
     if args.no_searchsploit:
         extra.append("No se buscaron exploits conocidos con searchsploit.")
     elif vulns is None and not any(x.startswith("searchsploit") for x in getattr(_TLS, "failed_phases", [])):
-        extra.append("No se buscaron exploits conocidos: searchsploit no está instalado.")
+        extra.append("No se buscaron exploits conocidos: " + ("esa fase no llegó a correr." if shutil.which("searchsploit")
+                                                              else "searchsploit no está instalado."))
     if web_fps and args.no_vhost_fuzz and not args.no_fuzz and domains:
         extra.append("Sin fuzzing de vhosts (--no-vhost-fuzz).")
     if args.no_userenum and is_domain_controller(services):
@@ -1665,6 +1677,7 @@ RESUME = False   # --resume: reutiliza los XML de nmap ya existentes en vez de r
 NIKTO = False    # --nikto: corre nikto de verdad contra cada web (opt-in, lento — si no, solo se sugiere)
 CMS_SCAN = False  # --cms-scan: wpscan/joomscan/droopescan si whatweb detecta WordPress/Joomla/Drupal (opt-in, lento)
 CRAWL = False    # --crawl: katana (crawling real: sigue enlaces/JS/formularios, no adivina) (opt-in)
+WEB_SEQUENTIAL = False   # --web-sequential: esos cuatro de uno en uno y después de ffuf (también con --stealth/--tunnel)
 NUCLEI = False   # --nuclei: plantillas de nuclei (CVEs/exposiciones/misconfig) contra cada web (opt-in)
 SPIDER = False   # --spider: spidering de CONTENIDO de shares SMB con nxc (--spider --content), busca secretos dentro de los ficheros (opt-in, lento)
 SPIDER_PATTERN = None  # --pattern: patrón(es) para --spider (si no, un regex de secretos por defecto)
@@ -2449,6 +2462,9 @@ def _ffuf_rec_to_hit(rec, prefix, allow_fuzz_fallback=True):
     return hit
 
 
+_FFUF_PROCS: weakref.WeakSet = weakref.WeakSet()   # para no dejarlo martilleando al objetivo tras un SIGTERM (ver _install_exit_guards)
+
+
 def _run_ffuf_stream(cmd, timeout, outfile, on_rec):
     """Lanza ffuf (que ya lleva '-json') leyendo su stdout EN VIVO: cada registro válido se pasa a
     `on_rec`. Devuelve (returncode, [registros]). Mismo contrato que run(): muestra el comando,
@@ -2471,6 +2487,7 @@ def _run_ffuf_stream(cmd, timeout, outfile, on_rec):
     except FileNotFoundError:
         err("no se encuentra 'ffuf' en el PATH.")
         return None, records
+    _FFUF_PROCS.add(proc)
 
     def _pump_err():
         """stderr de ffuf, LIMPIO (v2.32.0). ffuf escribe sus avisos ('Maximum running time…',
@@ -2907,7 +2924,7 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
     return _collapse_catchall_hits(list(hits.values()))
 
 
-# Compartida con el bloque de katana (fp_web_slow): una ruta/URL con pinta de admin/backup/
+# Compartida con el bloque de katana (_fp_web_crawl): una ruta/URL con pinta de admin/backup/
 # API/control de versiones vale la pena mirarla primero, tanto si la encontró el crawling real
 # como el diccionario de ffuf.
 _SENSITIVE_PATH_RX = re.compile(r"(?i)(\.git|\.env\b|backup|/api/|admin|config|\.sql\b|\.bak\b)")
@@ -8873,13 +8890,14 @@ def _parse_katana_jsonl(out, base_host=None):
     (cada Form = {method, action, enctype, parameters[]}, parameters = nombres de campo);
     las peticiones XHR/fetch capturadas (sobre todo con -headless) en response.xhr_requests
     (cada una es un Request con endpoint/method/body). Devuelve:
-      urls         — todas las URLs/endpoints (incluye los de XHR)
+      urls         — las URLs/endpoints que existen (incluye los de XHR; sin 404 ni peticiones fallidas)
       forms        — URLs de página que traían algún formulario
       params       — URLs con parámetros GET sobre recurso NO estático (candidatos a SQLi)
+      seen         — todo lo que respondió algo, 404 incluidos (vacío = katana no llegó al sitio)
       form_details — {method, action, parameters, enctype} de cada formulario Y de cada XHR
                      POST con body form-encoded, para construir el --data / -r de sqlmap.
 
-    base_host (el host/IP REAL que se está escaneando, p. ej. `target` en fp_web_slow): si se
+    base_host (el host/IP REAL que se está escaneando, p. ej. `target` en _fp_web_crawl): si se
     da, descarta todo endpoint/acción-de-formulario cuyo host no sea EXACTAMENTE ese (case-
     insensitive). -headless -xhr-extraction captura TODA petición que hace la página, también a
     terceros embebidos (reproductor de vídeo, Google Maps/Fonts…) — sin este filtro acababan como
@@ -8888,7 +8906,7 @@ def _parse_katana_jsonl(out, base_host=None):
     "http://x.com/'+f.id+'") tampoco es atacable de verdad y se descarta igual. Sin base_host
     (compat retro / tests existentes) no se filtra nada."""
     import urllib.parse
-    urls, forms, params, form_details = [], [], [], []
+    urls, forms, params, form_details, seen = [], [], [], [], []
     seen_fd = set()
     _base_host = (base_host or "").lower() or None
 
@@ -8921,11 +8939,19 @@ def _parse_katana_jsonl(out, base_host=None):
             d = json.loads(line)
         except json.JSONDecodeError:
             continue
+        # 'max depth reached' = enlace real que ya no se visitó (sus parámetros valen igual); cualquier otro
+        # error es una petición fallida, que katana lista sin respuesta.
+        unvisited = "max depth" in str(d.get("error") or "")
+        if d.get("error") and not unvisited:
+            continue
         req = d.get("request") or {}
         resp = d.get("response") or {}
         u = req.get("endpoint")
         if u and _in_scope(u):
-            urls.append(u)
+            if not unvisited:
+                seen.append(u)
+            if resp.get("status_code") != 404:   # un enlace roto no es un endpoint real (sus parámetros, quizá)
+                urls.append(u)
             if _url_has_sqli_param(u):
                 params.append(u)
             fobjs = resp.get("forms")
@@ -8955,7 +8981,7 @@ def _parse_katana_jsonl(out, base_host=None):
                 if xparams:
                     _add_form("POST", xu, xu, xparams)
     return {"urls": sorted(set(urls)), "forms": sorted(set(forms)),
-            "params": sorted(set(params)), "form_details": form_details}
+            "params": sorted(set(params)), "form_details": form_details, "seen": sorted(set(seen))}
 
 
 # ══════════════════════════════════════════════════════════════════════════════════════════
@@ -9825,7 +9851,7 @@ _IDOR_VALUE_HEX_RX = re.compile(r"^[0-9a-f]{6,}$", re.I)
 # una vez conocido, el valor "opaco" es derivable y la enum masiva vuelve a ser trivial.
 # OJO: grupos NON-capturing (?:...) a propósito. Con grupos de captura, re.findall() devuelve
 # TUPLAS (una por grupo) en vez del match completo → builders sería lista de tuplas y el
-# ", ".join(builders) del call-site (fp_web_slow) petaba con TypeError, además de perder el nombre
+# ", ".join(builders) del call-site (_fp_web_crawl) petaba con TypeError, además de perder el nombre
 # del builder en las alternancias sin grupo (btoa(/md5(/…). Non-capturing → findall da el match
 # entero como string plano.
 _JS_IDOR_BUILDERS = re.compile(
@@ -11529,7 +11555,7 @@ def _dalfox_recos(param_urls=None, form_details=None, base_url=None, hostname=No
 
 def _wpscan_summary(out):
     """De la salida JSON de wpscan (-f json): (componente, nº vulns) por plugin/tema/core
-    con vulnerabilidades conocidas + usuarios enumerados. Tolerante a JSON roto/parcial
+    con vulnerabilidades conocidas + usuarios enumerados + backups/volcados accesibles. Tolerante a JSON roto/parcial
     (nunca lanza — puro, testable con una salida fija)."""
     # run_capture mezcla stdout+stderr: un aviso de Ruby antes/después del JSON rompe json.loads.
     # Se decodifica el primer objeto JSON que empiece en '{' e ignora lo que sobre.
@@ -11545,16 +11571,20 @@ def _wpscan_summary(out):
     vulns = ver.get("vulnerabilities") or []
     if vulns:
         comps.append((f"core {ver.get('number', '?')}", len(vulns)))
-    for kind in ("plugins", "themes"):
-        for name, info in (data.get(kind) or {}).items():
+    theme = data.get("main_theme") if isinstance(data.get("main_theme"), dict) else {}
+    themes = {**(data.get("themes") or {}), **({str(theme.get("slug") or "tema activo"): theme} if theme else {})}
+    for kind in (data.get("plugins") or {}, themes):
+        for name, info in kind.items():
             vulns = (info or {}).get("vulnerabilities") or []
             if vulns:
                 comps.append((name, len(vulns)))
     users = sorted((data.get("users") or {}).keys())
+    # -e cb,dbe: {url: {...}} — el JSON los traía y no se leían
+    backups, exports = (sorted(data.get(k) or {}) for k in ("config_backups", "db_exports"))
     # wpscan -f json: 'scan_aborted' = no llegó a escanear (p. ej. el sitio redirige a otro host);
     # 'vuln_api.error' = sin --api-token: las listas de vulnerabilidades salen VACÍAS aunque las haya.
     _api = data.get("vuln_api") if isinstance(data.get("vuln_api"), dict) else {}
-    return {"components": comps, "users": users, "total_vulns": sum(n for _, n in comps),
+    return {"components": comps, "users": users, "backups": backups, "exports": exports, "total_vulns": sum(n for _, n in comps),
             "aborted": str(data.get("scan_aborted") or ""),
             "vuln_api_error": str(_api.get("error") or _api.get("http_error") or "")}
 
@@ -11579,6 +11609,8 @@ def _nuclei_summary(out):
             d = json.loads(line)
         except (json.JSONDecodeError, ValueError):
             continue
+        if "startedAt" in d:                 # el recuento de -stats-json, no un hallazgo
+            continue
         info = d.get("info") or {}
         raw = str(info.get("severity", "unknown")).lower()
         found.append({
@@ -11591,22 +11623,15 @@ def _nuclei_summary(out):
     return found
 
 
-def _nuclei_templates_present():
-    """¿Están ya descargadas las plantillas de nuclei? Decide si saltamos el update-check
-    con -duc (si están, no hace falta tocar la red en cada run). Mira las rutas por defecto
-    bajo el home del usuario REAL (bajo sudo, no /root) y respeta NUCLEI_TEMPLATES_DIR."""
-    env = os.environ.get("NUCLEI_TEMPLATES_DIR")
-    cands = [Path(env)] if env else []
-    home = default_outdir_home()
-    cands += [home / "nuclei-templates", home / ".local" / "nuclei-templates",
-              home / ".config" / "nuclei" / "nuclei-templates"]
+def _nuclei_templates_dir(cands):
+    """El primer directorio de `cands` con plantillas de nuclei dentro, o None."""
     for d in cands:
         try:
             if d.is_dir() and next(d.iterdir(), None) is not None:
-                return True
+                return d
         except OSError as _swallowed:
             _dbg('nuclei: no pude listar el directorio de plantillas', _swallowed)
-    return False
+    return None
 
 
 # Señales en la salida de nuclei de que no hay plantillas en disco (para avisar con el fix).
@@ -11995,8 +12020,8 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
     que ya sacó nmap (cabeceras, título, métodos) + comprobaciones de solo lectura
     (OPTIONS, ficheros sensibles, .well-known). Si es IIS, nombres cortos 8.3 y
     WebDAV. Todo lectura y todo RÁPIDO (segundos) — los escáneres opt-in que de
-    verdad tardan (nikto/nuclei/wpscan/joomscan/katana) van en fp_web_slow(), que
-    corre aparte y DESPUÉS del informe HTML preliminar (ver footprint_web_slow()).
+    verdad tardan (nikto/nuclei/wpscan/joomscan/katana) van aparte, en
+    2.º plano (ver footprint_web_slow()).
 
     `hostname`, si se conoce, se usa en vez de `ip` para construir la URL: detrás de
     un WAF/CDN con SNI (Cloudflare, p. ej.) pegarle a la IP desnuda sin el Host
@@ -12004,7 +12029,7 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
     chequeos .git/.env, nikto, wpscan, katana... todos comparten esta `url`) y el
     footprint entero sale "limpio" por error, no porque no haya nada.
 
-    Devuelve (res, whatweb_out): whatweb_out se le pasa luego a fp_web_slow() para
+    Devuelve (res, whatweb_out): whatweb_out se le pasa luego a footprint_web_slow() para
     detectar CMS sin tener que relanzar whatweb."""
     scheme = web_scheme(p)
     port = p["port"]
@@ -12105,8 +12130,7 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
         _fp_web_probes(res, p, url, target, status_root, hdrs_root, _body_root)
 
     # Los escáneres LENTOS y opt-in (nikto/nuclei/wpscan/joomscan/katana) NO corren
-    # aquí — van en fp_web_slow(), llamada aparte DESPUÉS del informe preliminar (ver
-    # footprint_web_slow() en run_one). Si están APAGADOS, al menos dejamos la
+    # aquí — van aparte, en 2.º plano (ver footprint_web_slow() en run_one). Si están APAGADOS, al menos dejamos la
     # sugerencia de "siguiente paso"; si están ENCENDIDOS no hace falta sugerir nada,
     # ya se sabe que van a correr dentro de un momento.
     if not NUCLEI:
@@ -12171,18 +12195,590 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
     return res, whatweb_out
 
 
+# ── Escáneres web en 2.º plano ─────────────────────────────────────────────────────────────────
+# nikto/nuclei/wpscan/katana son lo que más tarda y casi todo es ESPERAR al objetivo. Antes iban uno
+# detrás de otro y después de ffuf. Ahora nikto y el escáner de CMS arrancan en cuanto se conoce el
+# fingerprint web y corren mientras siguen los demás protocolos, las credenciales, ffuf y los vhosts; nuclei y
+# katana arrancan al acabar ffuf en SU puerto, de una sola pasada sobre la raíz y lo que ffuf descubrió. No
+# antes: encima de ffuf hacían perder hallazgos, sin aviso, a un servidor con límite de conexiones (medido).
+# Reglas que evitan carreras:
+#   · cada escáner escribe SOLO en su footprint privado; al real lo vuelca el hilo principal (merge).
+#   · los hilos de fondo no imprimen: dejan sus líneas en `msgs` y salen cuando el hilo principal está
+#     bloqueado en una fase larga (live), nunca en medio de una línea ni de una pregunta.
+#   · nada de 2.º plano toca footprints/web_hits/vhosts fuera de ese live() y sin su `lock`.
+# Cuántos a la vez contra UN objetivo, sin contar nikto. Pico de peticiones simultáneas medido en el servidor:
+# nikto 1, ffuf 42, nuclei 15 (30 con 150 ms de latencia; de fábrica, 150: ver `pace` en _fp_web_nuclei). nikto no
+# ocupa sitio, o con 3 webs pararía al resto.
+WEB_SCANS_PER_TARGET = 3
+# Cuántos a la vez entre TODOS los objetivos de --jobs: aquí el límite es ESTA máquina (nuclei ocupa cientos
+# de MB y katana con navegador abre un Chrome), no el objetivo. nikto es un perl suelto: tiene el suyo, doble.
+WEB_SCANS_TOTAL = 6
+WEB_SCAN_STATUS_S = 60    # cada cuánto se dice qué sigue en marcha
+WEB_SCAN_GRACE_S = 5      # margen tras el SIGINT para que la herramienta vuelque lo suyo antes del SIGKILL
+WEB_HEALTH_S = 30         # cada cuánto se comprueba que el objetivo sigue respondiendo
+WEB_HEALTH_RETRY_S = 2    # un fallo suelto no cuenta: se repite a los 2 s
+_WEB_SLOTS = threading.BoundedSemaphore(WEB_SCANS_TOTAL)
+_NIKTO_SLOTS = threading.BoundedSemaphore(2 * WEB_SCANS_TOTAL)
+_WEB_ACTIVE: set = set()          # _WebScans con procesos posibles: lo que hay que matar al salir
+_WEB_ABORT = threading.Event()    # Ctrl-C con --jobs: los objetivos que siguen no abren escáneres nuevos
+_CLOSING = threading.Event()      # palantir se está cerrando por una señal: lo que se escriba ya es parcial
+_WEB_TOOLS = {"nikto": "Nikto", "nuclei": "Nuclei", "wpscan": "WPScan", "joomscan": "JoomScan",
+              "droopescan": "droopescan", "katana": "Katana"}      # y este es el orden en el informe
+_WEB_SICK = "la web DEJÓ DE RESPONDER o está saturada; lo de ffuf a esa hora tampoco es fiable: repite con --resume --web-sequential"
+# Hallazgo de un escáner que NO terminó (ver _scan_gap y _WebScans.finish): va también al ledger de cobertura.
+_WEB_GAP_RE = re.compile(rf"(?:{'|'.join(_WEB_TOOLS.values())}) \d+: (?:PARCIAL|NO se |ABORTADO)")
+
+
+def _signal_group(proc, sig):
+    """Señal al GRUPO entero del escáner (katana deja un Chrome colgando si solo se mata al padre)."""
+    try:
+        os.killpg(proc.pid, sig)
+    except (OSError, AttributeError):
+        pass
+
+
+def _read_scan_log(log):
+    try:
+        return _ANSI_RE.sub("", Path(log).read_text(encoding="utf-8", errors="replace")).strip()
+    except OSError:
+        return ""
+
+
+def _run_scanner(cmd, timeout, log, job):
+    """Lanza un escáner con el stdout DIRECTO a `log` (se sigue con tail -f) → (rc, salida, por qué se
+    cortó o ''). Va en su propia sesión: el Ctrl-C del terminal corta ffuf, no al escáner. stdin=/dev/null
+    es obligatorio (con un pipe abierto nuclei espera 3 min). El stderr va aparte y se añade al final, para
+    que un aviso no parta en dos el JSON de wpscan."""
+    _log(shlex.join(cmd))
+    why, proc = "", None
+    with open(log, "wb") as fh, tempfile.TemporaryFile() as ferr:
+        _chown_real(log)
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=fh, stderr=ferr, start_new_session=True)
+        except OSError as e:
+            return None, "", f"no se pudo lanzar: {e}"
+        job.proc = proc
+        if job.stopped():                    # el corte llegó mientras se lanzaba
+            _signal_group(proc, signal.SIGKILL)
+        try:
+            proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            why = f"cortado a los {timeout} s"
+            _signal_group(proc, signal.SIGINT)
+            try:
+                proc.wait(WEB_SCAN_GRACE_S)
+            except subprocess.TimeoutExpired:
+                pass
+        _signal_group(proc, signal.SIGKILL)  # él, o lo que haya dejado vivo en su grupo
+        proc.wait()
+        job.proc = None
+        ferr.seek(0)
+        fh.write(ferr.read())
+    if job.stopped():
+        why = job.scans.why
+    return (None if why else proc.returncode), _read_scan_log(log), why
+
+
+def _scan_gap(rc, out, why, found, ok=(0,)):
+    """'' si el escáner terminó; si no, por qué su resultado no vale como completo. Un código de error
+    sin resultados NO es «limpio»: es que no se comprobó. `rc`: el código, o un texto si salió con 0 pero
+    sin dar señales de haber hecho su trabajo."""
+    if why:
+        return f"PARCIAL ({why}) — " + ("falta el resto" if found else "sin resultados hasta ahí, NO es un «limpio»")
+    if rc in ok:
+        return ""
+    fail = f"código {rc}" if isinstance(rc, int) else rc
+    if found:
+        return f"PARCIAL ({fail}) — puede faltar algo"
+    last = next((ln.strip() for ln in reversed((out or "").splitlines()) if ln.strip()), "sin salida")
+    return f"NO se pudo comprobar ({fail}: {sanitize(last)[:150]})"
+
+
+class _WebScan:
+    """Un escáner contra un puerto web. `fn(job)` es su _fp_web_*: llama a scan() y devuelve el hueco
+    de cobertura ('' si terminó entero). `seeds`: URLs que descubrió ffuf, además de la raíz."""
+
+    def __init__(self, scans, tool, port, url, fn, seeds=()):
+        self.scans, self.tool, self.port, self.url, self.fn, self.seeds = scans, tool, port, url, fn, list(seeds)
+        self.name = f"{tool} :{port}" + (f" (+{len(self.seeds)} ruta/s de ffuf)" if seeds else "")
+        self.log = scans.log_of(tool, port)
+        self.fp = _fp("web", "", [port])
+        self.result = None                  # (footprint, hueco) cuando acaba; lo único que lee el hilo principal
+        self.running = self.reused = self.sick = False
+        self.t0 = self.t1 = 0.0
+        self.proc = self.exc = self.current = None
+        self.crawled: dict = {}
+
+    def stopped(self):
+        return self.scans.stop.is_set()
+
+    def scan(self, cmd, timeout, report, note, suffix="", soft=0):
+        """Ejecuta `cmd`, lo apunta como paso y vuelca su salida con report(res, rc, out, why) → (hueco, salida).
+        --resume: si ESE comando ya terminó entero se reutiliza su log. `soft`: tope que la propia herramienta
+        aplica por dentro y del que no avisa (katana -ct)."""
+        log = self.log.with_name(f"{self.log.stem}{suffix}.log")
+        done = Path(f"{log}.done")
+        key = re.sub(r" (-duc|-bs 1)(?= |$)", "", shlex.join(cmd))     # no cambian QUÉ se comprueba
+        rc, why = _scan_done(log, done, key) if self.scans.reuse else None, ""
+        if rc is not None:
+            self.reused, out = True, _read_scan_log(log)
+        elif not self.scans.healthy(self):
+            return f"NO se lanzó ({_WEB_SICK})", ""
+        else:
+            done.unlink(missing_ok=True)
+            self.scans.msgs.append(f"{C_GREY}    $ {shlex.join(cmd)}   (2.º plano → {log}){C_RESET}")
+        self.current = (log, cmd, report, f"{note} Salida completa: {log}")
+        if rc is None:
+            t0, self.reused = time.monotonic(), False
+            rc, out, why = _run_scanner(cmd, timeout, log, self)
+            if soft and not why and time.monotonic() - t0 >= soft:
+                why = f"cortado a los {soft} s"
+            if not why and (self.sick or not self.scans.healthy(self)):
+                why = _WEB_SICK
+        gap = self._apply(self.fp, rc, out, why)
+        if not (gap or self.reused):
+            try:
+                done.write_text(json.dumps({"cmd": key, "rc": rc, "size": log.stat().st_size}))
+                _chown_real(done)
+            except OSError as e:
+                _dbg("no pude escribir el marcador del escáner", e)
+        return gap, out
+
+    def _apply(self, res, rc, out, why):
+        _log_f, cmd, report, note = self.current
+        gap = report(res, rc, out, why)
+        _step(res, shlex.join(cmd), not gap, out, note=note)
+        return gap
+
+    def partial(self, why):
+        """Footprint con lo que haya escrito hasta ahora: el informe en vivo, o un corte a medias."""
+        res = _fp("web", "", [self.port])
+        if self.current:
+            try:
+                self._apply(res, None, _read_scan_log(self.current[0]), why)
+            except Exception as e:          # una salida a medias nunca impide escribir el informe
+                _dbg(f"lectura parcial de {self.log}", e)
+        return res
+
+    def run(self):
+        """(en su hilo) Lo ejecuta y publica el resultado."""
+        try:
+            gap = self.fn(self) or ""
+        except Exception as e:              # un escáner que revienta no tumba a los demás
+            self.exc, gap = e, f"NO se pudo comprobar (fallo interno: {e})"
+        self.scans.finish(self, self.fp, gap)
+
+
+def _scan_done(log, done, key=None):
+    """Código de salida guardado si `log` es la salida COMPLETA de ese mismo comando (`key`; None = de
+    cualquiera); si no, None."""
+    try:
+        d = json.loads(done.read_text())
+        return int(d["rc"]) if key in (None, d["cmd"]) and d["size"] == log.stat().st_size else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _web_status(url):
+    """Código HTTP de `url`; 0 si solo acepta la conexión (colgada, o con un TLS que Python no habla), None si ni eso."""
+    st = _http_get(url, timeout=10, follow=False)[0]
+    if st is not None:
+        return st
+    from urllib.parse import urlsplit
+    u = urlsplit(url)
+    try:
+        socket.create_connection((u.hostname or "", u.port or 80), 5).close()
+        return 0
+    except OSError:
+        return None
+
+
+class _WebScans:
+    """Los escáneres web de UN objetivo: cola, hilos, corte y volcado al informe. `reuse`: se puede aprovechar lo
+    que terminó en el run anterior (--resume con los MISMOS puertos y sin re-escaneo, ver _resume_reuse_ok)."""
+
+    def __init__(self, webdir, serial=False, reuse=False):
+        self.webdir, self.serial, self.reuse = Path(webdir), serial, reuse
+        self.jobs, self.ports, self.why = [], [], ""
+        self.logs: set = set()                  # los que ya preparó log_of
+        self.cv = threading.Condition()         # protege la cola y los resultados
+        self.lock = threading.Lock()            # protege footprints/informe mientras dura live()
+        self.stop = threading.Event()
+        self.closed = self.is_live = self.merged = False
+        self.msgs: collections.deque = collections.deque()
+        self.refresh = lambda: None             # run_one pone aquí «reescribe el informe»
+        self.last_view = self.last_status = time.monotonic()
+        self.seen_sig = None
+        self.pool = 0                           # hilos que sacan trabajos de la cola
+        self.base: dict = {}                    # puerto → la primera respuesta que dio: con ella se compara
+        if not reuse:                           # de un run anterior (¿otra máquina en esa IP?): que nadie lo tome por bueno
+            for f in list(self.webdir.glob("*.log.done")):
+                f.unlink(missing_ok=True)
+
+    # ── cola ──
+    def log_of(self, tool, port):
+        """Ruta del log de esa herramienta, que ya existe (vacío) para que un «tail -F web/*.log» lo siga desde el principio."""
+        log = self.webdir / f"{tool}_{port}.log"
+        try:
+            # una sola vez: vaciarlo de nuevo se llevaría lo que el escáner ya haya escrito
+            if log not in self.logs and not (self.reuse and log.exists()):
+                log.write_bytes(b"")
+                _chown_real(log)
+        except OSError as e:
+            _dbg(f"no pude preparar {log}", e)
+        self.logs.add(log)
+        return log
+
+    def add(self, tool, port, url, fn, seeds=()):
+        if _WEB_ABORT.is_set():
+            self.why = self.why or "cortado con Ctrl-C"
+            self.stop.set()
+        with self.cv:
+            job = _WebScan(self, tool, port, url, fn, seeds)
+            if port not in self.ports:
+                self.ports.append(port)
+            self.jobs.append(job)
+            if len(self.jobs) == 1:
+                _WEB_ACTIVE.add(self)
+                threading.Thread(target=_tls_inherit(self._watch), daemon=True).start()
+            if self._own_thread(job):
+                threading.Thread(target=_tls_inherit(self._work), args=(job,), daemon=True).start()
+            elif self.pool < (1 if self.serial else WEB_SCANS_PER_TARGET):
+                self.pool += 1
+                threading.Thread(target=_tls_inherit(self._work), daemon=True).start()
+            self.cv.notify_all()
+        if self.stop.is_set():
+            self.finish(job, job.fp, f"NO se lanzó ({self.why})")
+
+    def _own_thread(self, job):
+        return job.tool == "nikto" and not self.serial
+
+    def _order(self, j):
+        """Orden de lanzamiento y del informe: puerto y, dentro de él, nikto, nuclei, CMS, katana."""
+        return self.ports.index(j.port), list(_WEB_TOOLS).index(j.tool)
+
+    def _work(self, own=None):
+        """(hilo) Saca trabajos de la cola hasta el cierre; con `own`, hace solo ese (nikto, que no ocupa sitio)."""
+        while True:
+            with self.cv:
+                job = own
+                while job is None and not self.closed:
+                    ready = [j for j in self.jobs if not (j.running or j.result or self._own_thread(j))]
+                    job = min(ready, key=self._order, default=None)
+                    if job is None:
+                        self.cv.wait()
+                if job is None or self.closed:
+                    return
+                job.running = True
+            slots, slot = _NIKTO_SLOTS if job.tool == "nikto" else _WEB_SLOTS, False
+            while not slot and not self.stop.is_set():
+                slot = slots.acquire(timeout=0.5)
+            try:
+                job.t0 = time.monotonic()
+                if slot:
+                    job.run()
+                else:
+                    self.finish(job, job.fp, f"NO se lanzó ({self.why})")
+            finally:
+                if slot:
+                    slots.release()
+            if own:
+                return
+
+    def finish(self, job, fp, gap):
+        with self.cv:
+            if job.result:                      # ya lo dio por cortado el hilo principal
+                return
+            job.t1 = time.monotonic()
+            if gap:
+                fp["findings"].append(("media", f"{_WEB_TOOLS[job.tool]} {job.port}: {gap}"))
+            job.result = (fp, gap)
+            self.cv.notify_all()
+        n = sum(1 for s, _t in fp["findings"] if s != "info")
+        self.msgs.append(f"{C_YELLOW}[!]{C_RESET} {job.name}: {gap}" if gap else
+                         f"{C_GREEN}[+]{C_RESET} {job.name} " + (
+                             "reutilizado del run anterior (--resume)" if job.reused else
+                             f"terminó en {_fmt_elapsed(job.t1 - job.t0)}") + f" — {n} hallazgo(s) a revisar")
+
+    def healthy(self, job):
+        """¿Contesta su web, y no con un «estoy saturado»? Se compara con lo primero que respondió: un sitio que
+        SIEMPRE da 503, o que no habla HTTP con Python, no está caído. Se mira antes, durante y después de cada escáner."""
+        for last in (False, True):
+            st = _web_status(job.url)
+            if st is not None and (st == self.base.setdefault(job.port, st) or st not in (0, 429, 502, 503, 504)):
+                return True
+            if self.stop.is_set():              # lo han cortado a propósito: eso ya se dice
+                return True
+            if not last:
+                self.stop.wait(WEB_HEALTH_RETRY_S)
+        return False
+
+    # ── espera, corte y cierre ──
+    def _wait(self, timeout=None):
+        """Espera a que acaben todos. Con timeout, True si acabaron."""
+        end = None if timeout is None else time.monotonic() + timeout
+        with self.cv:
+            while not all(j.result for j in self.jobs):
+                if end is not None and time.monotonic() >= end:
+                    return False
+                self.cv.wait(0.2)
+        return True
+
+    def join(self):
+        """Espera a los escáneres. El primer Ctrl-C los corta y CONSERVA lo que llevaran; el segundo aborta."""
+        try:
+            with self.live():
+                self._wait()
+        except KeyboardInterrupt:
+            if self.stop.is_set():
+                raise
+            self.stop.set()                 # antes de imprimir: con «| tee», el mismo Ctrl-C ya mató al que lee
+            self.why = "cortado con Ctrl-C"
+            warn("Ctrl-C: corto los escáneres web y CONSERVO lo que llevaban; sigo con el informe "
+                 "(Ctrl-C otra vez = abortar el run entero).")
+            self.cut(self.why, grace=True)
+        self._say()
+
+    def kill(self, sig):
+        for proc in [j.proc for j in list(self.jobs)]:
+            if proc:
+                _signal_group(proc, sig)
+
+    def cut(self, why, grace=None):
+        """Corta todo: SIGINT (nikto/wpscan/katana vuelcan lo suyo), margen, SIGKILL. Lo que ni así acabe
+        se cierra con lo que haya en su log. Un segundo corte ya no da margen."""
+        if grace is None and _ABORT.is_set() and self.stop.is_set():
+            self._wait(WEB_SCAN_GRACE_S + 2)      # --jobs: el hilo principal ya los está cortando, con margen
+        grace, self.why = not self.stop.is_set() if grace is None else grace, self.why or why
+        self.stop.set()
+        for j in self.jobs:
+            if not (j.running or j.result):
+                self.finish(j, j.fp, f"NO se lanzó ({self.why})")
+        try:
+            if grace:
+                self.kill(signal.SIGINT)
+                self._wait(WEB_SCAN_GRACE_S)
+        finally:
+            self.kill(signal.SIGKILL)
+            self._wait(1)
+            for j in self.jobs:
+                if not j.result:
+                    self.finish(j, j.partial(self.why), f"PARCIAL ({self.why})")
+
+    def close(self):
+        """Fin del objetivo, por la vía que sea: ni un proceso ni un hilo vivos."""
+        self.stop.set()
+        self.kill(signal.SIGKILL)
+        with self.cv:
+            self.closed = True
+            self.cv.notify_all()
+        _WEB_ACTIVE.discard(self)
+
+    # ── pantalla e informe en vivo ──
+    @contextlib.contextmanager
+    def live(self):
+        """Mientras el hilo principal está bloqueado aquí dentro (sin tocar footprints, o con `lock`), el
+        vigilante puede imprimir y refrescar el informe."""
+        with self.lock:
+            self.is_live = True
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.is_live = False
+
+    def _say(self):
+        while self.msgs:
+            print(self.msgs.popleft(), flush=True)
+
+    def _watch(self):
+        """(hilo vigilante) Mensajes, línea de estado, salud del objetivo y refresco del informe."""
+        next_probe = time.monotonic() + WEB_HEALTH_S
+        while not self.closed:
+            time.sleep(0.5)
+            now = time.monotonic()
+            running = [j for j in self.jobs if j.t0 and not j.result]
+            if running and not self.serial and now >= next_probe:
+                self._probe(running)
+                next_probe = time.monotonic() + WEB_HEALTH_S
+            with self.lock:
+                if not self.is_live:
+                    continue
+                self._say()
+                if running and now - self.last_status >= WEB_SCAN_STATUS_S:
+                    self.last_status = now
+                    queued = [j.name for j in self.jobs if not (j.t0 or j.result)]
+                    info("Escáneres web en marcha: " + ", ".join(f"{j.name} ({_fmt_elapsed(now - j.t0)})" for j in running)
+                         + (f" · en cola: {', '.join(queued)}" if queued else ""))
+                # mismo ritmo que ffuf en vivo, y solo si acabó alguno o escribió algo nuevo
+                if now - self.last_view >= FFUF_LIVE_REFRESH_S and self._sig() != self.seen_sig:
+                    self.seen_sig = self._sig()
+                    try:
+                        self.refresh()
+                    except (Exception, KeyboardInterrupt) as e:     # _check_abort, con --jobs
+                        _dbg("refresco del informe con los escáneres web", e)
+
+    def _sig(self):
+        try:
+            return [bool(j.result) or j.log.stat().st_size for j in self.jobs]
+        except OSError:
+            return None
+
+    def _probe(self, running):
+        """Los escáneres que pillan a su web sin contestar quedan marcados: aunque terminen, será PARCIAL."""
+        for port, url in {j.port: j.url for j in running}.items():
+            mine = [j for j in running if j.port == port and j.current and not j.sick]
+            if mine and not self.healthy(mine[0]):
+                for j in mine:
+                    j.sick = True
+                self.msgs.append(f"{C_YELLOW}[!]{C_RESET} {datetime.now():%H:%M} {url} no contesta: caída o saturada, "
+                                 f"con {', '.join(j.name for j in mine)} en marcha. Se marcará PARCIAL.")
+
+    def _parts(self, port):
+        return [j for j in sorted(self.jobs, key=self._order) if j.port == port]
+
+    def view(self, footprints):
+        """`footprints` con lo que llevan los escáneres SIN modificarlos: para los informes intermedios."""
+        self.last_view = time.monotonic()
+        if self.merged or not self.jobs:
+            return list(footprints)
+        out = []
+        for f in footprints:
+            if f.get("proto") == "web" and self._parts(f["ports"][0]):
+                f = {**f, **{k: list(f[k]) for k in ("steps", "findings", "next", "missing")},
+                     **{k: dict(f.get(k) or {}) for k in ("_cmd_for", "by_tool")}}
+                for j in self._parts(f["ports"][0]):
+                    if j.result:
+                        _merge_tool(f, j.tool, *j.result)
+                    elif j.t0:
+                        _merge_tool(f, j.tool, j.partial("en curso"), "en curso")
+                        f["findings"].append(("info", f"{_WEB_TOOLS[j.tool]} {j.port}: en curso — resultado provisional"))
+            out.append(f)
+        return out
+
+    def merge(self, footprints, base, ip):
+        """Volcado DEFINITIVO a los footprints reales (hilo principal, todos terminados o cortados)."""
+        if self.merged:
+            return
+        self.merged = True
+        for f in footprints:
+            if f.get("proto") != "web":
+                continue
+            for j in self._parts(f["ports"][0]):
+                fp, gap = j.result or (j.partial(self.why), f"PARCIAL ({self.why})")
+                _merge_tool(f, j.tool, fp, gap)
+                if j.exc:
+                    try:
+                        raise j.exc
+                    except Exception as e:
+                        _phase_fail(j.name, e, base, record=False)
+                emails = fp.get("_emails")
+                if emails:                      # ad_users.txt lo escribe también la Fase 5d: solo desde aquí
+                    _merge_extra_identities(str(base), emails, label=f"web@{ip}:{j.port}")
+
+
+def _tool_part(fp, tool):
+    """Lo que `tool` aportó a un footprint web, en la forma de otro footprint: así un --resume lo conserva entero, y
+    si se repite se SUSTITUYE en vez de duplicarse. `by_tool` ({herramienta: textos de hallazgos y de siguientes
+    pasos}) se guarda en findings.json; en uno anterior a esa marca, los hallazgos se reconocen por su prefijo."""
+    mark = (fp.get("by_tool") or {}).get(tool)
+    texts = mark["findings"] if mark else [t for _s, t in fp["findings"] if str(t).startswith(_WEB_TOOLS[tool] + " ")]
+    return {"findings": [tuple(x) for x in fp["findings"] if x[1] in texts],
+            "next": [n for n in fp["next"] if mark and n in mark["next"]],
+            "steps": [st for st in fp["steps"] if str(st.get("cmd", "")).split(" ", 1)[0] == tool],
+            "_cmd_for": {t: c for t, c in (fp.get("_cmd_for") or {}).items() if t in texts}}
+
+
+def _put_tool(fp, tool, src):
+    """Deja en `fp` lo de `src` como la aportación de `tool`, en lugar de la que hubiera."""
+    old = _tool_part(fp, tool)
+    fp["steps"] = [x for x in fp["steps"] if x not in old["steps"]] + src["steps"]
+    for k in ("findings", "next"):
+        fp[k] = [x for x in fp[k] if (tuple(x) if k == "findings" else x) not in old[k]]
+    new = {k: [x for x in dict.fromkeys(src[k]) if x not in fp[k]] for k in ("findings", "next")}
+    fp["findings"] += new["findings"]
+    fp["next"] += new["next"]
+    fp.setdefault("by_tool", {})[tool] = {"findings": [t for _s, t in new["findings"]], "next": new["next"]}
+    links = fp["_cmd_for"] = {t: c for t, c in (fp.get("_cmd_for") or {}).items() if t not in old["_cmd_for"]}
+    for text, cmds in (src.get("_cmd_for") or {}).items():
+        links.setdefault(text, cmds)
+
+
+def _merge_tool(fp, tool, src, gap):
+    """_put_tool, salvo que este intento quedara a medias SIN sacar nada: entonces se conserva lo que hubiera de un
+    run anterior, y se dice que es de antes."""
+    def _real(part):
+        return [x for x in part["findings"] if not _WEB_GAP_RE.match(x[1]) and "de un run ANTERIOR" not in x[1]]
+    if gap and not _real(src):
+        old = _tool_part(fp, tool)
+        if _real(old):
+            note = ("info", f"{_WEB_TOOLS[tool]} {fp['ports'][0]}: este intento no dio resultados; los de arriba son de un run ANTERIOR")
+            src = {"findings": _real(old) + [note] + src["findings"], "next": old["next"] + src["next"],
+                   "steps": old["steps"] + src["steps"], "_cmd_for": {**old["_cmd_for"], **(src.get("_cmd_for") or {})}}
+    _put_tool(fp, tool, src)
+
+
+def _kill_web_scans(why="palantir se cerró"):
+    """Salida brusca del proceso: que no quede ningún escáner huérfano (van en su propia sesión)."""
+    for scans in list(_WEB_ACTIVE):
+        scans.why = scans.why or why
+        scans.stop.set()
+        scans.kill(signal.SIGKILL)
+
+
+def _install_exit_guards():
+    """Los escáneres no reciben nada del terminal: hay que matarlos a mano también con SIGTERM/SIGHUP/SIGQUIT
+    (después palantir muere de esa misma señal, como siempre) y pararlos con él en un Ctrl-Z."""
+    atexit.register(_kill_web_scans)
+
+    def _die(sig, _frame):
+        _CLOSING.set()
+        _WEB_ABORT.set()
+        _kill_web_scans("palantir recibió una señal de cierre")
+        for proc in list(_FFUF_PROCS):
+            if proc.poll() is None:
+                proc.kill()
+        if _WEB_ACTIVE:
+            time.sleep(0.2)                     # uno que se estuviera lanzando justo ahora
+            _kill_web_scans()
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+
+    def _pause(sig, _frame):
+        paused = list(_WEB_ACTIVE)
+        for scans in paused:
+            scans.kill(signal.SIGSTOP)
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)               # aquí se queda hasta el «fg»
+        signal.signal(sig, _pause)
+        for scans in paused:
+            scans.kill(signal.SIGCONT)
+    for name, handler in (("SIGTERM", _die), ("SIGHUP", _die), ("SIGQUIT", _die), ("SIGTSTP", _pause)):
+        sig = getattr(signal, name, None)       # con nohup SIGHUP viene ignorada: se respeta
+        if sig is not None and signal.getsignal(sig) == signal.SIG_DFL:
+            signal.signal(sig, handler)
+
+
+def _resolves(name):
+    """¿Resuelve ese nombre en ESTA máquina? Sin entrada en /etc/hosts los escáneres web irían a ciegas."""
+    if not name:
+        return True
+    try:
+        return bool(socket.getaddrinfo(name, None))
+    except (OSError, UnicodeError):
+        return False
+
+
 # BUG real reportado en vivo (operador: nikto corrió 55s, "✓", y el informe no sacó NI UN
-# hallazgo de nikto — "porque no ha tirado nikto???"): el regex de recuento vivía INLINE en
-# fp_web_slow y exigía la frase EXACTA 'N item(s) reported on remote host' (con los paréntesis
-# literales de '(s)' y SIN 'the' antes de 'remote host') — el formato de una versión vieja de
-# nikto. nikto v2.6.1 real (confirmado contra la salida real del operador) dice 'N items
-# reported on THE remote host' (plural llano, sin paréntesis, CON 'the') — ninguna de esas tres
-# diferencias casaba con el regex viejo, así que el hallazgo entero (17 ítems reales, incluido
-# un HTTP TRACE/XST) se perdía en silencio pese a que nikto SÍ encontró cosas. Extraído a
-# función propia + tolerante a AMBOS formatos (viejo Y nuevo) — mismo patrón que cualquier otro
-# parser de este fichero: no asumas que la herramienta externa no cambia su salida entre
-# versiones.
+# hallazgo de nikto — "porque no ha tirado nikto???"): el regex exigía la frase EXACTA de una versión
+# vieja, 'N item(s) reported on remote host'; nikto 2.6.1 dice 'N items reported on THE remote host' y
+# se perdía entero. Tolerante a AMBOS formatos: no asumas que la herramienta no cambia su salida.
 _NIKTO_ITEMS_RE = re.compile(r"(\d+)\s+items?(?:\(s\))?\s+reported\s+on\s+(?:the\s+)?remote\s+host", re.I)
+# Una línea de ítem: '+ [013587] /: …' (2.6) o '+ /ruta: …' / '+ GET /ruta: …' (2.5 y anteriores).
+_NIKTO_LINE_RE = re.compile(r"^\+ (?:\[\d+\] |(?:OSVDB-\d+: )?(?:[A-Z]+ )?/\S*: ).*", re.M)
+# nikto que se rinde solo (-maxtime, o 20 errores seguidos) imprime su resumen igual y sale con 0.
+_NIKTO_CUT_RE = re.compile(r"maximum execution time|Error limit \(|Scan terminated", re.I)
+_NIKTO_HOT_RE = re.compile(r"directory indexing|mod_status|server-status|might be interesting|phpinfo", re.I)
 # HTTP TRACE activo → XST (Cross-Site Tracing): a diferencia de /server-status, /icons/ o las
 # cabeceras de seguridad que faltan (todo eso palantir YA lo comprueba por su cuenta, ver
 # WEB_SENSITIVE/fp_web_fast — nikto solo lo repite), esto es señal NUEVA que ningún otro check
@@ -12192,12 +12788,11 @@ _NIKTO_TRACE_RE = re.compile(r"HTTP TRACE method is active.*?vulnerable to XST",
 
 
 def _parse_nikto_items(out):
-    """Nº de ítems que nikto reportó, de la línea resumen final ('N item(s) reported on
-    remote host' en versiones viejas, 'N items reported on the remote host' en nikto 2.6.1+)
-    — ver _NIKTO_ITEMS_RE. 0 si no hay línea resumen (nikto no llegó a terminar/crasheó antes).
+    """Nº de ítems que nikto reportó: el de su línea resumen final (ver _NIKTO_ITEMS_RE) o, si lo
+    cortaron antes de escribirla, los que ya había impreso — un nikto a medias no son «0 ítems».
     Puro → testeable sin red."""
     m = _NIKTO_ITEMS_RE.search(out or "")
-    return int(m.group(1)) if m else 0
+    return int(m.group(1)) if m else len(_NIKTO_LINE_RE.findall(out or ""))
 
 
 def _nikto_trace_xst(out):
@@ -12207,60 +12802,110 @@ def _nikto_trace_xst(out):
     return bool(_NIKTO_TRACE_RE.search(out or ""))
 
 
-def _fp_web_nikto(res, url, port):
-    if have("nikto"):
-        info(f"nikto contra {url} — puede tardar VARIOS MINUTOS (escaneo completo de vulnerabilidades/configuración conocidas)")
-        rc, out = run_capture(["nikto", "-h", url, "-ask", "no"], timeout=1200)
-        _step(res, f"nikto -h {url}", rc == 0, out,
-              note="escaneo completo de vulnerabilidades/configuración conocidas (--nikto: opt-in, lento — varios minutos)")
+def _fp_web_nikto(job):
+    """Sin los plugins 'auth' (ante un 401 prueba cientos de contraseñas por defecto: bloquea cuentas) y
+    'put_del_test' (sube ficheros con PUT): palantir ni fuerza ni escribe por su cuenta, se sugieren a mano.
+    -maxtime por debajo del timeout: así cierra él y escribe su resumen."""
+    url, port = job.url, job.port
+    cmd = ["nikto", "-h", url, "-ask", "no", "-nointeractive", "-maxtime", "1140s",
+           "-Plugins", "@@DEFAULT;-auth;-put_del_test"]
+
+    def _report(res, rc, out, why):
         n_items = _parse_nikto_items(out)
         if n_items:
             res["findings"].append(("media", f"Nikto {port}: {n_items} ítem(s) reportados (detalle completo en los pasos de esta sección)"))
+        hot = [sanitize(re.sub(r"^\+ (?:\[\d+\] )?", "", ln))[:110] for ln in _NIKTO_LINE_RE.findall(out)
+               if (_NIKTO_HOT_RE.search(ln) or _SENSITIVE_PATH_RX.search(ln)) and "robots.txt: Entry" not in ln]
+        if hot:
+            res["findings"].append(("media", f"Nikto {port}: {len(hot)} ítem(s) con pinta interesante — "
+                                             + "; ".join(hot[:5]) + (" …" if len(hot) > 5 else "")))
         if _nikto_trace_xst(out):
             _trace_f = (f"Nikto {port}: método HTTP TRACE activo — vulnerable a XST (Cross-Site Tracing): "
                 "una página con un script vulnerable a XSS en OTRO sitio puede usar TRACE para leer "
                 "cookies HttpOnly, saltándose esa protección")
             res["findings"].append(("alta", _trace_f))
-            _trace_cmd = (
+            _attach_cmd(res, _trace_f, [
                 f"curl -X TRACE -v {url}   # confirma el método TRACE activo (nikto ya lo marcó arriba) — "
-                "deshabilítalo en la config del servidor (Apache: 'TraceEnable off')")
-            res["next"].append(_trace_cmd)
-            _attach_cmd(res, _trace_f, [_trace_cmd])
-    else:
-        res["missing"].append("nikto")
+                "deshabilítalo en la config del servidor (Apache: 'TraceEnable off')"])
+        res["next"].append(f"nikto -h {url}   # MANUAL: nikto sin recortar — añade contraseñas por defecto ante un 401 "
+                           "(ojo con los bloqueos de cuenta) y la prueba de PUT/DELETE (escribe en el servidor)")
+        finished = bool(_NIKTO_ITEMS_RE.search(out))
+        if not why and _NIKTO_CUT_RE.search(out):
+            why = "nikto se cortó solo: límite de tiempo o demasiados errores"
+        return _scan_gap(0 if finished else rc or "salió sin su resumen final", out, why, bool(n_items))
+    return job.scan(cmd, 1200, _report, "vulnerabilidades/configuración web conocidas (--nikto: opt-in, lento). Sin "
+                                        "prueba de contraseñas por defecto ni de PUT/DELETE.")[0]
 
 
-def _fp_web_nuclei(res, url, port, xu):
-    if have("nuclei"):
-        info(f"nuclei contra {url} — plantillas de la comunidad, puede tardar varios minutos")
-        # -or (sin req/resp, salida compacta), -silent/-nc (solo hallazgos, sin color),
-        # severidad low+ (se descarta el ruido 'info' de detección de tecnología).
-        cmd = ["nuclei", "-u", url] + xu + ["-jsonl", "-silent", "-nc", "-or",
-               "-severity", "low,medium,high,critical", "-timeout", "10"]
-        # Si las plantillas ya están en disco, -duc salta el update-check de cada run
-        # (no toca la red — útil tras la VPN de HTB). Si NO están, se omite para que
-        # nuclei las autodescargue esta primera vez (necesita internet).
-        if _nuclei_templates_present():
-            cmd.append("-duc")
-        rc, out = run_capture(cmd, timeout=1800)
-        _step(res, shlex.join(cmd), rc == 0, out,
-              note="nuclei: plantillas de la comunidad (CVEs, exposiciones, misconfig) — --nuclei: opt-in, lento/ruidoso")
-        hits = _nuclei_summary(out)
+def _nuclei_template_args():
+    """Flags de plantillas. Si ya están en disco, -duc se ahorra el update-check (red). Bajo sudo nuclei mira
+    en el home de root: si solo las tiene el usuario real hay que pasárselas con -t, o no carga ninguna."""
+    if os.environ.get("NUCLEI_TEMPLATES_DIR"):
+        return ["-duc"] if _nuclei_templates_dir([Path(os.environ["NUCLEI_TEMPLATES_DIR"])]) else []
+    for home in (Path.home(), default_outdir_home()):
+        found = _nuclei_templates_dir([home / "nuclei-templates", home / ".local" / "nuclei-templates",
+                                       home / ".config" / "nuclei" / "nuclei-templates"])
+        if found:
+            return ["-duc"] if home == Path.home() else ["-t", str(found), "-duc"]
+    return []
+
+
+def _nuclei_stats(out):
+    """(peticiones, errores) del resumen de -stats-json, o None si nuclei no llegó a escribirlo. Puro."""
+    for line in reversed((out or "").splitlines()):
+        if '"requests"' in line and '"startedAt"' in line:
+            try:
+                d = json.loads(line)
+                return int(d["requests"]), int(d.get("errors") or 0)
+            except (ValueError, KeyError, TypeError):
+                continue
+    return None
+
+
+def _fp_web_nuclei(job):
+    """Una pasada sobre la raíz y lo que descubrió ffuf (`job.seeds`)."""
+    url, port = job.url, job.port
+    # La raíz, sin la '/' final: con ella las plantillas 'raw' piden '//ruta' (medido con -debug-req).
+    # -or (sin req/resp), -silent/-nc (solo hallazgos, sin color), low+ (sin el ruido 'info').
+    # -nmhe: sin él, una plantilla que no resuelve un dominio externo (VPN sin internet) hace que nuclei
+    # dé el objetivo por muerto y deje de probarlo. -etags: ni DoS, ni fuzzing, ni prueba de contraseñas.
+    # -stats: con la web caída o saturada nuclei sale con 0 y sin hallazgos; su recuento de errores lo delata.
+    cmd = ["nuclei"] + [a for u in [url.rstrip("/")] + job.seeds for a in ("-u", u)] + [
+        "-jsonl", "-silent", "-nc", "-or", "-severity", "low,medium,high,critical", "-timeout", "10",
+        "-nmhe", "-etags", "dos,fuzz,bruteforce,default-login", "-stats", "-stats-json", "-stats-interval", "60"]
+    # Las mismas 150 peticiones/s de fábrica, pero repartidas: de fábrica las suelta de golpe cada segundo y un
+    # servidor con límite de conexiones rechaza parte (medido con límite 45: 205-335 rechazadas de 1.900 y hallazgos
+    # perdidos; así, ninguna, en el mismo tiempo). Un 503 no cuenta como error para nuclei: no hay otra forma de verlo.
+    pace = ["-rl", "15", "-rld", "100ms"]
+    if job.scans.serial:
+        # URL a URL: 25 peticiones en vuelo y no 25 por URL. Un servidor de un solo hilo no llegaba a contestarlas en los
+        # 10 s y nuclei no encontraba nada. Siempre no: a partir de 170 ms de latencia tarda más (23 s frente a 14 con 300).
+        pace += ["-bs", "1"]
+
+    def _report(res, rc, out, why):
+        hits, stats = _nuclei_summary(out), _nuclei_stats(out)
         if hits:
-            worst = hits[0]["sev"]
-            res["findings"].append((worst,
+            res["findings"].append((hits[0]["sev"],
                 f"Nuclei {port}: {len(hits)} hallazgo(s) de plantilla (peor: {hits[0]['raw']}) — detalle en los pasos"))
             for h in hits[:25]:
                 res["findings"].append((h["sev"],
                     f"Nuclei {port}: [{h['raw']}] {h['id']}{(' — ' + h['name']) if h['name'] else ''} ({h['at']})"))
         elif _NUCLEI_NO_TPL_RE.search(out):
-            # nuclei corrió pero no tenía plantillas (típico de -duc en la 1ª vez, o un
-            # objetivo offline donde no pudo autodescargarlas). Avisamos con el fix.
-            warn("nuclei no tiene plantillas descargadas — corre 'nuclei -update-templates' "
-                 "una vez (con internet) y reintenta con --nuclei.")
             res["next"].append("nuclei -update-templates   # descarga las plantillas de nuclei (una vez, necesita internet)")
-    else:
-        res["missing"].append("nuclei")
+            return "NO se pudo comprobar (nuclei no tiene plantillas: 'nuclei -update-templates' una vez, con internet)"
+        res["next"].append(f"nuclei -u {url.rstrip('/')} -tags default-login   # MANUAL: prueba credenciales por defecto "
+                           "de cientos de productos — ojo con los bloqueos de cuenta")
+        # contra una web sana falla un 0,5 % con todas las plantillas (las de red, a puertos cerrados)
+        if not why and stats and stats[1] >= max(20, stats[0] * 0.1):
+            why = f"más del 10 % de sus peticiones fallaron: {_WEB_SICK}"
+        return _scan_gap(rc if rc or stats or hits else "salió sin su resumen final", out, why, bool(hits))
+    note = ("nuclei: plantillas de la comunidad (CVEs, exposiciones, misconfig) — --nuclei: opt-in, lento/ruidoso. "
+            "Sin las de contraseñas por defecto; las OAST contactan con servidores interactsh de terceros (-ni las quita).")
+    gap, out = job.scan(cmd + pace + _nuclei_template_args(), 1800, _report, note)
+    if gap and "not defined: -rld" in out:           # nuclei de antes de la 3.2
+        job.fp = _fp("web", "", [port])
+        gap, _ = job.scan(cmd + _nuclei_template_args(), 1800, _report, note)
+    return gap
 
 
 def _joomscan_refs(out):
@@ -12308,386 +12953,425 @@ def _droopescan_summary(out):
     return {"versions": versions, "modules": modules, "urls": urls}
 
 
-def _fp_web_cms(res, url, port, whatweb_out):
-    cms = _detect_cms(whatweb_out)
-    if CMS_SCAN and cms == "wordpress":
-        if have("wpscan"):
-            info(f"wpscan contra {url} — puede tardar varios minutos")
-            # cb = config backups (wp-config.php.bak/.save/.swp → DB_USER/DB_PASSWORD en claro),
-            # dbe = db exports (volcados .sql accesibles). Ambos son de los mayores botines de WP y
-            # wpscan tiene detectores dedicados. Son GET read-only y van tras el opt-in --cms-scan.
-            rc, out = run_capture(["wpscan", "--url", url, "--no-banner", "--random-user-agent",
-                                   "-e", "vp,vt,u,cb,dbe", "-f", "json"], timeout=600)
-            _step(res, f"wpscan --url {url} -e vp,vt,u,cb,dbe -f json", rc == 0, out,
-                  note="WPScan: versión/plugins/temas/usuarios + backups de config (cb) + exports de BD (dbe) + vulns conocidas (--cms-scan: opt-in)")
-            summary = _wpscan_summary(out)
-            if summary:
-                if summary["aborted"]:
-                    res["findings"].append(("info", f"WPScan {port}: ABORTADO ({summary['aborted'][:150]}) — "
-                                                    "NO es 'sin hallazgos': no se escaneó nada"))
-                elif summary["vuln_api_error"] and not summary["total_vulns"]:
-                    res["findings"].append(("info", f"WPScan {port}: sin API token de WPScan, no hay datos de "
-                                                    "vulnerabilidades — 0 vulns NO es fiable (wpscan --api-token)"))
-                if summary["total_vulns"]:
-                    comps_s = "; ".join(f"{n} ({c} vuln)" for n, c in summary["components"][:5])
-                    _wps_f = f"WPScan {port}: {summary['total_vulns']} vulnerabilidad(es) conocida(s) — {comps_s}"
-                    res["findings"].append(("alta", _wps_f))
-                    _wps_comp = summary["components"][0][0] if summary["components"] else "wordpress"
-                    _attach_cmd(res, _wps_f, [
-                        f"searchsploit {_wps_comp}   # PoC local del componente WP vulnerable que WPScan listó arriba (ajusta a la versión exacta)"])
-                if summary["users"]:
-                    res["findings"].append(("media", f"WPScan {port}: usuarios enumerados — {', '.join(summary['users'][:10])}"))
-        else:
-            res["missing"].append("wpscan")
-    elif CMS_SCAN and cms == "joomla":
-        if have("joomscan"):
-            info(f"joomscan contra {url} — puede tardar varios minutos")
-            rc, out = run_capture(["joomscan", "--url", url], timeout=600)
-            _step(res, f"joomscan --url {url}", rc == 0, out,
-                  note="JoomScan: versión/componentes/vulnerabilidades conocidas de Joomla (--cms-scan: opt-in)")
-            n = _joomscan_refs(out)
-            if n:
-                _joom_f = f"JoomScan {port}: {n} referencia(s) a vulnerabilidad en la salida (revisar detalle en los pasos)"
-                res["findings"].append(("alta", _joom_f))
-                _attach_cmd(res, _joom_f, [
-                    f"joomscan --url {url} | tee joom.txt ; grep -iE 'CVE|vulnerab|exploit' joom.txt   # lee el detalle; luego 'searchsploit joomla <componente/versión>'"])
-        else:
-            res["missing"].append("joomscan")
-    elif CMS_SCAN and cms == "drupal":
-        if have("droopescan"):
-            info(f"droopescan contra {url} — puede tardar varios minutos")
-            rc, out = run_capture(["droopescan", "scan", "drupal", "-u", url], timeout=600)
-            _step(res, f"droopescan scan drupal -u {url}", rc == 0, out,
-                  note="droopescan: versión/módulos/temas de Drupal + rutas interesantes (--cms-scan: opt-in)")
-            _ds = _droopescan_summary(out)
-            if _ds["versions"] or _ds["modules"] or _ds["urls"]:
-                _droop_f = (f"droopescan {port}: Drupal versión(es) posible(s) {', '.join(_ds['versions']) or '?'}; "
-                            f"{_ds['modules']} módulo(s)/tema(s), {_ds['urls']} URL(s) interesante(s) (detalle en los pasos)")
-                res["findings"].append(("info", _droop_f))
-                _attach_cmd(res, _droop_f, [
-                    f"droopescan scan drupal -u {url} | tee droop.txt   # lee la versión/módulos; luego 'searchsploit drupal {(_ds['versions'] or ['<versión>'])[-1]}'"])
-        else:
-            res["missing"].append("droopescan")
+def _fp_web_wpscan(job):
+    url, port = job.url, job.port
+    # cb = config backups (wp-config.php.bak/.save/.swp → DB_USER/DB_PASSWORD en claro),
+    # dbe = db exports (volcados .sql accesibles). Ambos son de los mayores botines de WP y
+    # wpscan tiene detectores dedicados. Son GET read-only y van tras el opt-in --cms-scan.
+    cmd = ["wpscan", "--url", url, "--no-banner", "--random-user-agent", "-e", "vp,vt,u,cb,dbe", "-f", "json"]
+    if url.startswith("https"):
+        cmd.append("--disable-tls-checks")   # certificado autofirmado (lo normal en un lab): sin esto aborta
+
+    def _report(res, rc, out, why):
+        summary = _wpscan_summary(out)
+        if not summary:
+            return _scan_gap(rc or "no devolvió un JSON", out, why, False)
+        if summary["aborted"] and not why:
+            return f"ABORTADO ({sanitize(summary['aborted'])[:150]}) — NO es 'sin hallazgos': no se escaneó nada"
+        if summary["vuln_api_error"] and not summary["total_vulns"]:
+            res["findings"].append(("info", f"WPScan {port}: sin API token de WPScan, no hay datos de "
+                                            "vulnerabilidades — 0 vulns NO es fiable (wpscan --api-token)"))
+        if summary["total_vulns"]:
+            comps_s = "; ".join(f"{n} ({c} vuln)" for n, c in summary["components"][:5])
+            _wps_f = f"WPScan {port}: {summary['total_vulns']} vulnerabilidad(es) conocida(s) — {comps_s}"
+            res["findings"].append(("alta", _wps_f))
+            _attach_cmd(res, _wps_f, [
+                f"searchsploit {summary['components'][0][0]}   # PoC local del componente WP vulnerable que WPScan listó arriba (ajusta a la versión exacta)"])
+        for what, urls in (("backup(s) de configuración (credenciales de la BD en claro)", summary["backups"]),
+                           ("volcado(s) de base de datos", summary["exports"])):
+            if urls:
+                _loot_f = f"WPScan {port}: {len(urls)} {what} accesible(s) — {', '.join(sanitize(u) for u in urls[:5])}"
+                res["findings"].append(("alta", _loot_f))
+                _attach_cmd(res, _loot_f, [f"curl -sk {_shq(u)}   # léelo" for u in urls[:3]])
+        if summary["users"]:
+            res["findings"].append(("media", f"WPScan {port}: usuarios enumerados — {', '.join(summary['users'][:10])}"))
+        return _scan_gap(rc, out, why, True, ok=(0, 5))       # 5 = terminó y hay vulnerabilidades
+    return job.scan(cmd, 600, _report, "WPScan: versión/plugins/temas/usuarios + backups de config (cb) + exports de BD "
+                                       "(dbe) + vulns conocidas (--cms-scan: opt-in).")[0]
 
 
-def _fp_web_crawl(res, url, port, ip, target, hostname, _xu, whatweb_out):
-    if CRAWL:
-        if have("katana"):
-            # --crawl ya va PROFUNDO sin flags de más: si hay un navegador real (Chrome/Chromium) en el
-            # sistema, katana crawlea HEADLESS (ejecuta JS y llena response.xhr_requests con los XHR/fetch
-            # de APIs/SPAs que el crawl estático jamás ve). Se fuerza -system-chrome para NO descargar un
-            # Chromium propio (~150MB) por la red a espaldas del operador; -no-sandbox porque en Kali/HTB
-            # se corre como root. Si NO hay navegador, cae al crawl estático y luego RECOMIENDA instalar
-            # chromium (nunca lo descarga solo). -d 3 (vs 2) porque el headless aguanta más profundidad.
-            chrome = _chrome_bin()
-            if chrome:
-                info(f"katana contra {url} — crawling real HEADLESS ({chrome}: ejecuta JS y captura XHR/fetch), puede tardar unos minutos")
-                cmd = ["katana", "-u", url] + _xu + ["-d", "3", "-jc", "-fx", "-kf", "all",
-                       "-headless", "-no-sandbox", "-system-chrome", "-xhr-extraction",
-                       "-mdp", "60", "-or", "-ob", "-silent", "-jsonl", "-timeout", "15"]
-                rc, out = run_capture(cmd, timeout=300)
+def _fp_web_joomscan(job):
+    url, port = job.url, job.port
+    cmd = ["joomscan", "--url", url, "-nr"]                   # -nr: sin su propio informe en el disco
+
+    def _report(res, rc, out, why):
+        n = _joomscan_refs(out)
+        if n:
+            _joom_f = f"JoomScan {port}: {n} referencia(s) a vulnerabilidad en la salida (revisar detalle en los pasos)"
+            res["findings"].append(("alta", _joom_f))
+            _attach_cmd(res, _joom_f, [
+                f"joomscan --url {url} -ec | tee joom.txt ; grep -iE 'CVE|vulnerab|exploit' joom.txt   # con componentes; luego 'searchsploit joomla <componente/versión>'"])
+        # con el sitio caído imprime «The target is not alive!» y sale con 0: ese apartado solo sale si llegó a mirar algo
+        return _scan_gap(rc if rc or "Core Joomla Vulnerability" in out else "no llegó a comprobar nada", out, why, bool(n))
+    return job.scan(cmd, 600, _report, "JoomScan: versión/vulnerabilidades conocidas de Joomla (--cms-scan: opt-in; sin "
+                                       "enumerar componentes: joomscan -ec).")[0]
+
+
+def _fp_web_droopescan(job):
+    url, port = job.url, job.port
+    cmd = ["droopescan", "scan", "drupal", "-u", url]
+
+    def _report(res, rc, out, why):
+        _ds = _droopescan_summary(out)
+        found = bool(_ds["versions"] or _ds["modules"] or _ds["urls"])
+        if found:
+            _droop_f = (f"droopescan {port}: Drupal versión(es) posible(s) {', '.join(_ds['versions']) or '?'}; "
+                        f"{_ds['modules']} módulo(s)/tema(s), {_ds['urls']} URL(s) interesante(s) (detalle en los pasos)")
+            res["findings"].append(("info", _droop_f))
+            _attach_cmd(res, _droop_f, [
+                f"droopescan scan drupal -u {url} | tee droop.txt   # lee la versión/módulos; luego 'searchsploit drupal {(_ds['versions'] or ['<versión>'])[-1]}'"])
+        # cada apartado se cierra con «[+] No plugins found.» o «[+] Plugins found:»: sin ninguno, no comprobó nada
+        ran = found or re.search(r"\[\+\] No .* found", out)
+        return _scan_gap(rc if rc or ran else "no llegó a comprobar nada", out, why, found)
+    return job.scan(cmd, 600, _report, "droopescan: versión/módulos/temas de Drupal + rutas interesantes (--cms-scan: opt-in).")[0]
+
+
+def _crawl_findings(res, crawled, port):
+    """Lo que se sabe del crawl SIN tocar la red (también con el crawl a medias)."""
+    js = sum(1 for u in crawled["urls"] if u.split("?")[0].endswith(".js"))
+    if crawled["urls"]:
+        res["findings"].append(("info", f"Katana {port}: {len(crawled['urls'])} URL(s)/endpoint(s) reales descubiertos ({js} .js) — ver detalle en los pasos"))
+    sensitive = [u for u in crawled["urls"] if _SENSITIVE_PATH_RX.search(u)]
+    if sensitive:
+        res["findings"].append(("media", f"Katana {port}: {len(sensitive)} URL(s) con pinta interesante — {', '.join(sensitive[:5])}"))
+    if crawled["forms"]:
+        res["findings"].append(("info", f"Katana {port}: formularios en {len(crawled['forms'])} URL(s) — superficie de entrada de datos"))
+
+
+def _fp_web_crawl(job, ip, hostname):
+    """--crawl ya va PROFUNDO sin flags de más: si hay un navegador real (Chrome/Chromium) en el sistema,
+    katana crawlea HEADLESS (ejecuta JS y llena response.xhr_requests con los XHR/fetch de APIs/SPAs que el
+    crawl estático jamás ve). Se fuerza -system-chrome para NO descargar un Chromium propio (~150MB) por la
+    red a espaldas del operador; -no-sandbox porque en Kali/HTB se corre como root. Sin navegador, crawl
+    estático y se RECOMIENDA instalar chromium. Si el headless falla o se corta, se hace ADEMÁS el estático
+    y se juntan los dos: lo que el navegador llegó a ver no se tira."""
+    chrome, outs = _chrome_bin(), []
+    # -ct: katana cierra solo antes de nuestro timeout. '-kf all' fuerza -d 3 (pide menos y lo sube él).
+    common = [a for u in [job.url] + job.seeds for a in ("-u", u)] + [
+        "-d", "3", "-jc", "-fx", "-kf", "all", "-mdp", "60", "-or", "-ob", "-silent", "-jsonl", "-duc"]
+
+    def _run(headless):
+        ct = 270 if headless else 160
+        cmd = ["katana"] + common + ["-ct", f"{ct}s", "-timeout", "15" if headless else "10"]
+        if headless:
+            cmd += ["-headless", "-no-sandbox", "-system-chrome", "-xhr-extraction"]
+
+        def _report(res, rc, out, why):
+            crawled = _parse_katana_jsonl("\n".join(outs + [out]), base_host=hostname or ip)
+            res["findings"].clear()          # el estático de respaldo recalcula la unión
+            _crawl_findings(res, crawled, job.port)
+            if res is job.fp:                # no la vista provisional del informe en vivo
+                job.crawled = crawled
+            if not (why or rc or _parse_katana_jsonl(out)["seen"]):
+                return "NO se pudo comprobar (katana no obtuvo ni la primera página)"
+            return _scan_gap(rc, out, why, bool(crawled["urls"]))
+        gap, out = job.scan(cmd, ct + 30, _report,
+                            "crawling real: sigue enlaces/JS/formularios de verdad (no adivina rutas como ffuf)" +
+                            (" — HEADLESS: ejecuta JS y captura XHR/fetch" if headless else "") + " — --crawl: opt-in.",
+                            suffix="" if headless or not chrome else "_estatico", soft=ct)
+        outs.append(out)
+        return gap
+
+    gap = _run(headless=bool(chrome))
+    did_headless = bool(chrome) and bool(job.crawled.get("urls"))
+    if chrome and gap and not job.stopped():
+        static_gap = _run(headless=False)
+        if did_headless:
+            gap = gap if static_gap else f"PARCIAL (crawl con navegador: {gap}; el estático sí terminó)"
+        else:
+            gap = static_gap
+    if any(job.crawled.values()) and not job.stopped():
+        _crawl_analyze(job, job.crawled, ip, hostname, chrome, did_headless)
+        if job.stopped():
+            gap = gap or f"PARCIAL ({job.scans.why}) — crawl hecho, análisis de las páginas a medias"
+    return gap
+
+
+def _crawl_analyze(job, crawled, ip, hostname, chrome, did_headless):
+    """Segunda vuelta sobre lo crawleado (GETs de solo lectura): correos, comentarios, parámetros y
+    candidatos a inyección. Escribe en el footprint privado del escáner."""
+    res, url, port = job.fp, job.url, job.port
+    # katana no guarda el body (-or -ob: una página pequeña ya pesaba
+    # 585KB de JSON sin esto) así que para emails/comentarios HTML hay
+    # que re-pedir las URLs descubiertas (acotado a 40) y pasarles regex
+    # — lo que hace ReconSpider con Scrapy, sin añadir esa dependencia.
+    # UNA vez por URL: correos, JS y cloud leen de aquí (antes se pedían tres veces).
+    pages = []
+    for u in crawled["urls"][:40]:
+        if job.stopped():
+            return
+        pages.append((u, _http_get(u)[2]))
+    all_emails, all_comments, js_params = set(), [], []
+    for u, cbody in pages:
+        em, co = _extract_emails_comments(cbody)
+        all_emails.update(em)
+        for c in co:
+            if (u, c) not in all_comments:
+                all_comments.append((u, c))
+        if u.split("?")[0].endswith(".js"):
+            for pair in _extract_js_params(cbody):
+                if pair not in js_params:
+                    js_params.append(pair)
+    if all_emails:
+        res["findings"].append(
+            ("media", f"Katana {port}: email(s) crawleados — {', '.join(sorted(all_emails)[:10])}"))
+    if all_comments:
+        res["findings"].append(
+            ("alta", f"Katana {port}: {len(all_comments)} comentario(s) HTML — " +
+                     "; ".join(f"{u}: {sanitize(c)[:150]}" for u, c in all_comments[:5])))
+    # Con el crawl ya hecho, el siguiente paso natural NO es rockyou genérica: es construir
+    # una wordlist A MEDIDA con lo que el propio sitio acaba de destapar (CeWL raspa sus
+    # palabras; Username Anarchy/CUPP perfilan usuario/contraseña) y cerrar con hydra contra
+    # el login que vio katana. Ver _wordlist_recos / módulo HTB 'Custom Wordlists'.
+    # A#5b: ya le pasamos los form_details REALES (con campos y CSRF detectado) para
+    # que _hydra_form_string construya la cadena http-post-form correcta — no el
+    # placeholder genérico 'username=^USER^&password=^PASS^'. policy/failure_probe
+    # son opcionales: se enriquecerán cuando crucemos esto con la pass-policy del AD
+    # (fp_smb/ldap ya la deja en res["findings"]) o cuando se haga un probe del form.
+    res["next"] += _wordlist_recos(url, crawled["forms"], all_emails,
+                                   form_details=crawled["form_details"])
+    # A#6 unified identity pool: emails crawleados → ad_users.txt (lo vuelca el hilo principal, ver _WebScans.merge)
+    res["_emails"] = sorted(all_emails)
+    # A#11 cloud-storage passivo: escanea el source HTML descargado buscando S3/Azure Blob/GCS.
+    _cloud_all = set()
+    for _u, _cb in pages:
+        for _hit in _cloud_storage_hits(_cb):
+            _cloud_all.add((_hit["provider"], _hit["bucket"]))
+    if _cloud_all:
+        for _prov, _bk in sorted(_cloud_all):
+            _bk_disp = _bk or "?"
+            _cloud_f = (f"Cloud storage detectado: {_prov.upper()} bucket '{_bk_disp}' referenciado en el HTML — "
+                "revisa si es público (NoSuchBucket / listado sin auth)")
+            res["findings"].append(("alta", _cloud_f))
+            if _prov == "s3":
+                _cl_cmd = f"curl -sI https://{_bk_disp}.s3.amazonaws.com/   # bucket S3: HEAD read-only"
+            elif _prov == "azure":
+                _cl_cmd = f"curl -s 'https://{_bk_disp}.blob.core.windows.net/?comp=list'   # Azure Blob: listar read-only"
+            elif _prov == "gcs":
+                _cl_cmd = f"curl -s 'https://storage.googleapis.com/{_bk_disp}?prefix='   # GCS: listar read-only"
             else:
-                info(f"katana contra {url} — crawling real (estático, sin navegador), puede tardar un par de minutos")
-                cmd = ["katana", "-u", url] + _xu + ["-d", "2", "-jc", "-fx", "-kf", "all",
-                       "-mdp", "60", "-or", "-ob", "-silent", "-jsonl", "-timeout", "10"]
-                rc, out = run_capture(cmd, timeout=180)
-            # Red de seguridad: si el headless falló (chrome roto, flag no soportado, timeout o 0 salida),
-            # NO nos quedamos sin crawl — reintentamos el estático, que siempre funciona si katana está.
-            headless_failed = bool(chrome) and (rc != 0 or not (out or "").strip())
-            if headless_failed:
-                info("katana -headless no produjo salida — reintento con crawl estático")
-                cmd = ["katana", "-u", url] + _xu + ["-d", "2", "-jc", "-fx", "-kf", "all",
-                       "-mdp", "60", "-or", "-ob", "-silent", "-jsonl", "-timeout", "10"]
-                rc, out = run_capture(cmd, timeout=180)
-            did_headless = bool(chrome) and not headless_failed
-            _step(res, shlex.join(cmd), rc == 0, out,
-                  note="crawling real: sigue enlaces/JS/formularios de verdad (no adivina rutas como ffuf)" +
-                       (" — HEADLESS: ejecuta JS y captura XHR/fetch" if did_headless else "") + " — --crawl: opt-in")
-            crawled = _parse_katana_jsonl(out, base_host=target)
-            if crawled["urls"]:
-                js = sum(1 for u in crawled["urls"] if u.split("?")[0].endswith(".js"))
-                res["findings"].append(("info", f"Katana {port}: {len(crawled['urls'])} URL(s)/endpoint(s) reales descubiertos ({js} .js) — ver detalle en los pasos"))
-                sensitive = [u for u in crawled["urls"] if _SENSITIVE_PATH_RX.search(u)]
-                if sensitive:
-                    res["findings"].append(("media", f"Katana {port}: {len(sensitive)} URL(s) con pinta interesante — {', '.join(sensitive[:5])}"))
-                if crawled["forms"]:
-                    res["findings"].append(("info", f"Katana {port}: formularios en {len(crawled['forms'])} URL(s) — superficie de entrada de datos"))
-
-                # katana no guarda el body (-or -ob: una página pequeña ya pesaba
-                # 585KB de JSON sin esto) así que para emails/comentarios HTML hay
-                # que re-pedir las URLs descubiertas (acotado a 40) y pasarles regex
-                # — lo que hace ReconSpider con Scrapy, sin añadir esa dependencia.
-                all_emails, all_comments, js_params = set(), [], []
-                for u in crawled["urls"][:40]:
-                    _cst, _ch, cbody = _http_get(u)
-                    em, co = _extract_emails_comments(cbody)
-                    all_emails.update(em)
-                    for c in co:
-                        if (u, c) not in all_comments:
-                            all_comments.append((u, c))
-                    if u.split("?")[0].endswith(".js"):
-                        for pair in _extract_js_params(cbody):
-                            if pair not in js_params:
-                                js_params.append(pair)
-                if all_emails:
-                    res["findings"].append(
-                        ("media", f"Katana {port}: email(s) crawleados — {', '.join(sorted(all_emails)[:10])}"))
-                if all_comments:
-                    res["findings"].append(
-                        ("alta", f"Katana {port}: {len(all_comments)} comentario(s) HTML — " +
-                                 "; ".join(f"{u}: {sanitize(c)[:150]}" for u, c in all_comments[:5])))
-                # Con el crawl ya hecho, el siguiente paso natural NO es rockyou genérica: es construir
-                # una wordlist A MEDIDA con lo que el propio sitio acaba de destapar (CeWL raspa sus
-                # palabras; Username Anarchy/CUPP perfilan usuario/contraseña) y cerrar con hydra contra
-                # el login que vio katana. Ver _wordlist_recos / módulo HTB 'Custom Wordlists'.
-                # A#5b: ya le pasamos los form_details REALES (con campos y CSRF detectado) para
-                # que _hydra_form_string construya la cadena http-post-form correcta — no el
-                # placeholder genérico 'username=^USER^&password=^PASS^'. policy/failure_probe
-                # son opcionales: se enriquecerán cuando crucemos esto con la pass-policy del AD
-                # (fp_smb/ldap ya la deja en res["findings"]) o cuando se haga un probe del form.
-                res["next"] += _wordlist_recos(url, crawled["forms"], all_emails,
-                                               form_details=crawled["form_details"])
-                # A#6 unified identity pool: emails crawleados → ad_users.txt (parte local). base viene
-                # del arg hostname; usamos el directorio padre de commands.log si no tenemos uno dedicado.
-                try:
-                    _base = Path(_commands_log() or ".").parent if _commands_log() else None
-                    if _base and all_emails:
-                        _merge_extra_identities(str(_base), list(all_emails), label=f"web@{ip}:{port}")
-                except (OSError, AttributeError) as _swallowed:
-                    _dbg('no pude calcular la carpeta base de resultados', _swallowed)
-                # A#11 cloud-storage passivo: escanea el source HTML descargado buscando S3/Azure Blob/GCS.
-                _cloud_all = set()
-                for _u in crawled["urls"][:40]:
-                    _cs, _ch, _cb = _http_get(_u)
-                    for _hit in _cloud_storage_hits(_cb):
-                        _cloud_all.add((_hit["provider"], _hit["bucket"]))
-                if _cloud_all:
-                    for _prov, _bk in sorted(_cloud_all):
-                        _bk_disp = _bk or "?"
-                        _cloud_f = (f"Cloud storage detectado: {_prov.upper()} bucket '{_bk_disp}' referenciado en el HTML — "
-                            "revisa si es público (NoSuchBucket / listado sin auth)")
-                        res["findings"].append(("alta", _cloud_f))
-                        if _prov == "s3":
-                            _cl_cmd = f"curl -sI https://{_bk_disp}.s3.amazonaws.com/   # bucket S3: HEAD read-only"
-                        elif _prov == "azure":
-                            _cl_cmd = f"curl -s 'https://{_bk_disp}.blob.core.windows.net/?comp=list'   # Azure Blob: listar read-only"
-                        elif _prov == "gcs":
-                            _cl_cmd = f"curl -s 'https://storage.googleapis.com/{_bk_disp}?prefix='   # GCS: listar read-only"
-                        else:
-                            _cl_cmd = ""
-                        if _cl_cmd:
-                            res["next"].append(_cl_cmd)
-                            _attach_cmd(res, _cloud_f, [_cl_cmd])
-                # A#14 upload-form bypass recommender: pasiva, flag multipart+file.
-                _up_forms = [fd for fd in crawled["form_details"] if _is_upload_form(fd)]
-                for _fd in _up_forms[:3]:
-                    _up_f = (f"Upload form {port}: {_fd.get('action', '?')} (multipart + campo file) — matriz de bypass en los pasos")
-                    res["findings"].append(("alta", _up_f))
-                    _up_tips = _upload_bypass_tips(_fd.get("action", url))
-                    res["next"] += _up_tips
-                    _attach_cmd(res, _up_f, _up_tips[:3])
-                # A#15 verb tampering: UN OPTIONS a la raíz + flags si GET da 401/403.
-                _opt_status, _opt_hdrs, _ = _http_get(url, method="OPTIONS")
-                _opt_allow = (_opt_hdrs or {}).get("allow", "")
-                _root_status, _root_hdrs, _root_body = _http_get(url)
-                _vt = _verb_tamper_tips(url, _root_status, _opt_allow)
-                if _vt:
-                    res["findings"].append(("media",
-                        f"HTTP methods {port}: OPTIONS→{_opt_status}, Allow='{_opt_allow[:80]}'; raíz GET→{_root_status} — ver verb-tampering en los pasos"))
-                    res["next"] += _vt
-                # SQL injection (SOLO recomienda sqlmap, NUNCA lo ejecuta ni lanza consultas): los
-                # parámetros GET que vio el crawl + los 'script.php?param=' escondidos DENTRO del JS
-                # (que katana no visita solo) son puntos de inyección candidatos; los formularios POST,
-                # también. Ver _sqli_recos / módulos HTB 'SQL Injection Fundamentals' + 'SQLMap Essentials'.
-                import urllib.parse as _up
-                get_cands = list(crawled["params"])
-                for _script, _param in js_params[:20]:
-                    _cand = _up.urljoin(url, f"{_script}?{_param}=1")
-                    if _cand not in get_cands:
-                        get_cands.append(_cand)
-                if get_cands:
-                    res["findings"].append(("info",
-                        f"Katana {port}: {len(get_cands)} endpoint(s) con parámetros GET — candidatos a "
-                        "SQL injection (sqlmap recomendado en los pasos, NO ejecutado)"))
-                res["next"] += _sqli_recos(get_cands, crawled["form_details"], crawled["forms"], base_url=url)
-                # N7 XSS: Dalfox (hahwul/dalfox) sobre los MISMOS puntos reflejados — recomienda, no
-                # ejecuta. Minería de params reflejados + blind XSS; v3 `dalfox scan` (apt en Kali).
-                # Solo si hay superficie reflejable (params GET o formularios): sin ella, el XSS no
-                # aporta y solo sería ruido (ver N4) — Dalfox minería params, pero sin forms/params
-                # el crawl no vio nada por donde entre un reflejo.
-                if get_cands or crawled["forms"]:
-                    res["next"] += _dalfox_recos(get_cands, crawled["form_details"], base_url=url, hostname=hostname or ip)
-                # N7b nuclei -dast: sqlmap/dalfox/arjun cubren UNA clase cada uno; el motor DAST de
-                # nuclei v3 fuzza los MISMOS parámetros descubiertos contra un abanico mucho más amplio
-                # (SSTI/SSRF/SQLi/XSS/CRLF/LFI/open-redirect) en una sola pasada autorizada. Recomendado,
-                # no ejecutado (igual que sqlmap/dalfox) — manda payloads, así que lo lanza el operador.
-                if get_cands:
-                    _dast_urls = " ".join(shlex.quote(u) for u in get_cands[:15])
-                    res["next"].append(
-                        f"printf '%s\\n' {_dast_urls} > params.txt; nuclei -l params.txt -dast -rl 50 "
-                        "-severity low,medium,high,critical   # fuzz DAST de parámetros (SSTI/SSRF/SQLi/XSS/CRLF/LFI) sobre las URLs que vio katana")
-                # A#13 IDOR candidates: params con pinta de ref + valor seq/hash + JS crawleado.
-                _js_bodies = []
-                for _u in crawled["urls"][:40]:
-                    if _u.split("?")[0].endswith(".js"):
-                        _cs, _ch, _cb = _http_get(_u)
-                        if _cb:
-                            _js_bodies.append(_cb)
-                _idor = _idor_candidates(get_cands, _js_bodies)
-                if _idor:
-                    _brief = ", ".join(sorted({f"{h['param']}({h['value_type']})" for h in _idor[:6]}))
-                    res["findings"].append(("media",
-                        f"IDOR candidates {port}: {len(_idor)} param(s) con pinta de referencia — {_brief}"))
-                    _has_seq = any(h["value_type"] == "seq" for h in _idor)
-                    _has_opaque = any(h["value_type"] in ("md5", "sha1", "b64", "hex", "uuid") for h in _idor)
-                    if _has_seq:
-                        res["next"].append(
-                            "# IDOR mass-enum (seq): mkdir -p out; for i in $(seq 1 1000); do "
-                            f"curl -s -o out/$i.html {_idor_seq_url(next(h for h in _idor if h['value_type'] == 'seq'))} ; "
-                            "done   # autorizado → diff para encontrar privs")
-                    if _has_opaque:
-                        _bld_hit = next((h for h in _idor if h.get("builders")), None)
-                        _bld = ", ".join(_bld_hit["builders"]) if _bld_hit else ""
-                        res["next"].append(
-                            f"# IDOR opaco: busca el builder en JS {'(' + _bld + ' detectado)' if _bld else ''} → "
-                            "reversa el esquema (e.g. md5(btoa(uid))) y genera la lista de refs antes del bucle")
-                # A#17 cmdi candidates: params con nombre sink + context de la raíz. _root_body
-                # lo trae el bloque de verb-tampering (unas líneas arriba, dentro del mismo `if`).
-                _cmdi = _cmdi_candidates(get_cands, crawled["form_details"], _root_body or "")
-                if _cmdi:
-                    _br = ", ".join(sorted({h["name"] for h in _cmdi[:6]}))
-                    res["findings"].append(("media",
-                        f"CmdI candidates {port}: {len(_cmdi)} param(s) sospechoso(s) — {_br}"))
-                    res["next"] += _cmdi_tips(_cmdi)
-                # W8 (pasivo): params con pinta de renderizarse en plantilla (SSTI) o de recibir una
-                # URL/host (SSRF). Mismo modelo que _cmdi_candidates — NO envía payloads, solo marca
-                # candidatos y deja el polyglot de detección / las pruebas OOB+metadata.
-                _ssti = _ssti_candidates(get_cands, crawled["form_details"])
-                if _ssti:
-                    _sstib = ", ".join(sorted({h["name"] for h in _ssti[:6]}))
-                    res["findings"].append(("media",
-                        f"SSTI candidates {port}: {len(_ssti)} param(s) con pinta de plantilla — {_sstib}"))
-                    res["next"] += _ssti_tips(_ssti)
-                _ssrf = _ssrf_candidates(get_cands, crawled["form_details"])
-                if _ssrf:
-                    _ssrfb = ", ".join(sorted({h["name"] for h in _ssrf[:6]}))
-                    res["findings"].append(("media",
-                        f"SSRF candidates {port}: {len(_ssrf)} param(s) que reciben URL/host — {_ssrfb}"))
-                    res["next"] += _ssrf_tips(_ssrf)
-                # W7 (crawl): JWTs hardcodeados en los bundles JS que crawleó katana (patrón típico:
-                # token de API/demo embebido). Mismo detector pasivo que fp_web_fast, ahora sobre el JS real.
-                for _jsev, _jtxt, _jcmd in _jwt_findings("\n".join(_js_bodies))[:5]:
-                    _jft = f"Web {port} (JS): {_jtxt}"
-                    res["findings"].append((_jsev, _jft))
-                    _attach_cmd(res, _jft, [_jcmd])   # paso concreto (jwt_tool con el token real), no genérico
-                # W5: parámetros OCULTOS (los que no aparecen en HTML/JS) — arjun los fuerza por diffing
-                # de respuestas, paramspider los saca de Wayback (sin tocar el objetivo). Recomendación.
-                if get_cands or crawled["forms"]:
-                    _ptgt = (get_cands[0].split("?")[0] if get_cands else url)
-                    res["next"].append(
-                        f"arjun -u '{_ptgt}'   # fuerza parámetros GET/POST ocultos por diffing → amplía la superficie (sqlmap/SSTI/IDOR)")
-                    res["next"].append(
-                        f"paramspider -d {hostname or ip}   # parámetros históricos desde archivos web (Wayback) — pasivo, no toca el objetivo")
-                # W9 (pistas pasivas): según cabeceras/stack, vectores que necesitan herramienta dedicada.
-                _rh9 = _root_hdrs or {}
-                _w9 = []
-                _cache_hdrs = [k for k in ("x-cache", "age", "cf-cache-status", "x-cache-hits") if k in _rh9]
-                if _cache_hdrs:
-                    _w9.append(f"# cache: hay caché delante ({', '.join(_cache_hdrs)}) → web-cache-vulnerability-scanner "
-                               f"-u '{url}' / Param Miner (Burp) para cache poisoning/deception")
-                if (any(k in _rh9 for k in ("via", "x-forwarded-for", "x-forwarded-host"))
-                        or "cloudflare" in str(_rh9.get("server", "")).lower()):
-                    _w9.append(f"# request smuggling: hay proxy/CDN intermedio → smuggler.py -u '{url}' / h2csmuggler "
-                               "(HTTP/2 downgrade) — autorizado y con cuidado, puede afectar a otras peticiones")
-                _ws_src = "\n".join(_js_bodies) + "\n" + "\n".join(crawled["urls"])
-                if re.search(r"wss?://|socket\.io|/websocket", _ws_src, re.I):
-                    _w9.append("# websocket: la app usa WS → revisa CSWSH (falta validación de Origin en el handshake) "
-                               "y autorización por-mensaje (wsrepl / Burp repeater WS)")
-                res["next"] += _w9
-                # --crawl ya intentó ir headless solo (ver arriba). Si NO se pudo (no había navegador, o el
-                # headless falló y caímos al estático), el crawl no ejecutó JS ni capturó XHR/fetch: en apps
-                # JS-heavy/SPA (hay formularios o NO salió ningún parámetro GET) eso deja superficie sin ver.
-                # Sin navegador → OFRECEMOS instalar chromium (no lo descargamos). Con navegador roto → damos
-                # el comando headless a mano. Siempre se RECOMIENDA, nunca se descarga/ejecuta solo.
-                if not did_headless and (crawled["forms"] or not get_cands):
-                    if chrome is None:
-                        res["next"].append(
-                            "sudo apt install -y chromium   # instala un navegador real → con él `palantir "
-                            "--crawl` crawlea HEADLESS automáticamente: ejecuta JS y captura XHR/fetch "
-                            "(endpoints de APIs/SPAs que el crawl estático no ve) → más params/formularios para sqlmap")
-                    else:
-                        res["next"].append(
-                            f"katana -u {url} -headless -no-sandbox -system-chrome -xhr-extraction -jc -fx -kf all "
-                            "-d 3 -mdp 60 -or -ob -silent -jsonl -timeout 20   # el crawl headless falló aquí "
-                            f"(¿{chrome} roto/incompatible?): reláncalo a mano para ejecutar JS y capturar XHR/fetch")
-                # LFI confirmado contra parámetros vistos DENTRO del JS (ver _extract_js_params):
-                # katana no ejecuta JS, así que 'script.php?param=' solo como string literal
-                # nunca se visita como URL por sí solo — caso real: index.php?referer= hallado
-                # leyendo un .js a mano, confirmado LFI con ?referer=/etc/passwd. Acotado a 20
-                # candidatos, 1-2 GETs de solo lectura cada uno, firma REAL de /etc/passwd exigida.
-                for script, param in js_params[:20]:
-                    hit = _lfi_probe(url, script, param, host=hostname)
-                    if hit:
-                        hit_url, payload = hit
-                        _lfi_f = (f"Katana {port}: LFI CONFIRMADO en '{script}' por el parámetro '{param}' "
-                            f"(visto en un .js, no por el crawling) — {hit_url}")
-                        res["findings"].append(("critica", _lfi_f))
-                        _lfi_cmd = (
-                            f"curl -s '{hit_url}'   # LFI confirmado arriba — prueba wrappers PHP "
-                            f"(php://filter/convert.base64-encode/resource=...) para leer fuentes, "
-                            f"o log poisoning (access.log/mail/SSH) para RCE")
-                        res["next"].append(_lfi_cmd)
-                        _attach_cmd(res, _lfi_f, [_lfi_cmd])
-                        # A#2 LFI→RCE decision chain: UNA extra, lee php.ini → clasifica la rama.
-                        _flags = _lfi_php_rce_probe(url, script, param, host=hostname)
-                        if _flags:
-                            _ini = _flags.get("_php_ini_path", "?")
-                            _flag_summary = (
-                                f"allow_url_include={'On' if _flags['allow_url_include'] else 'Off'}, "
-                                f"expect_loaded={_flags['expect_loaded']}, "
-                                f"disable_functions={('sí' if _flags['disable_functions'] else 'no')}")
-                            _lfirce_f = (f"LFI → php.ini leído desde '{_ini}' ({_flag_summary}) — rama de RCE en los pasos")
-                            res["findings"].append(("critica", _lfirce_f))
-                            _rce_plan = _lfi_rce_plan(_flags)
-                            res["next"] += _rce_plan
-                            _attach_cmd(res, _lfirce_f, _rce_plan[:3])
-                        else:
-                            res["next"].append(
-                                "# LFI → no se pudo leer php.ini vía php://filter sobre rutas comunes "
-                                "(ruta no estándar o filtro); prueba a mano: "
-                                f"curl '{hit_url.rsplit('=', 1)[0]}=php://filter/convert.base64-encode/resource=/etc/php/<ver>/apache2/php.ini'"
-                                " y decodifica con 'base64 -d'")
+                _cl_cmd = ""
+            if _cl_cmd:
+                res["next"].append(_cl_cmd)
+                _attach_cmd(res, _cloud_f, [_cl_cmd])
+    # A#14 upload-form bypass recommender: pasiva, flag multipart+file.
+    _up_forms = [fd for fd in crawled["form_details"] if _is_upload_form(fd)]
+    for _fd in _up_forms[:3]:
+        _up_f = (f"Upload form {port}: {_fd.get('action', '?')} (multipart + campo file) — matriz de bypass en los pasos")
+        res["findings"].append(("alta", _up_f))
+        _up_tips = _upload_bypass_tips(_fd.get("action", url))
+        res["next"] += _up_tips
+        _attach_cmd(res, _up_f, _up_tips[:3])
+    # A#15 verb tampering: UN OPTIONS a la raíz + flags si GET da 401/403.
+    _opt_status, _opt_hdrs, _ = _http_get(url, method="OPTIONS")
+    _opt_allow = (_opt_hdrs or {}).get("allow", "")
+    _root_status, _root_hdrs, _root_body = _http_get(url)
+    _vt = _verb_tamper_tips(url, _root_status, _opt_allow)
+    if _vt:
+        res["findings"].append(("media",
+            f"HTTP methods {port}: OPTIONS→{_opt_status}, Allow='{_opt_allow[:80]}'; raíz GET→{_root_status} — ver verb-tampering en los pasos"))
+        res["next"] += _vt
+    # SQL injection (SOLO recomienda sqlmap, NUNCA lo ejecuta ni lanza consultas): los
+    # parámetros GET que vio el crawl + los 'script.php?param=' escondidos DENTRO del JS
+    # (que katana no visita solo) son puntos de inyección candidatos; los formularios POST,
+    # también. Ver _sqli_recos / módulos HTB 'SQL Injection Fundamentals' + 'SQLMap Essentials'.
+    import urllib.parse as _up
+    get_cands = list(crawled["params"])
+    for _script, _param in js_params[:20]:
+        _cand = _up.urljoin(url, f"{_script}?{_param}=1")
+        if _cand not in get_cands:
+            get_cands.append(_cand)
+    if get_cands:
+        res["findings"].append(("info",
+            f"Katana {port}: {len(get_cands)} endpoint(s) con parámetros GET — candidatos a "
+            "SQL injection (sqlmap recomendado en los pasos, NO ejecutado)"))
+    res["next"] += _sqli_recos(get_cands, crawled["form_details"], crawled["forms"], base_url=url)
+    # N7 XSS: Dalfox (hahwul/dalfox) sobre los MISMOS puntos reflejados — recomienda, no
+    # ejecuta. Minería de params reflejados + blind XSS; v3 `dalfox scan` (apt en Kali).
+    # Solo si hay superficie reflejable (params GET o formularios): sin ella, el XSS no
+    # aporta y solo sería ruido (ver N4) — Dalfox minería params, pero sin forms/params
+    # el crawl no vio nada por donde entre un reflejo.
+    if get_cands or crawled["forms"]:
+        res["next"] += _dalfox_recos(get_cands, crawled["form_details"], base_url=url, hostname=hostname or ip)
+    # N7b nuclei -dast: sqlmap/dalfox/arjun cubren UNA clase cada uno; el motor DAST de
+    # nuclei v3 fuzza los MISMOS parámetros descubiertos contra un abanico mucho más amplio
+    # (SSTI/SSRF/SQLi/XSS/CRLF/LFI/open-redirect) en una sola pasada autorizada. Recomendado,
+    # no ejecutado (igual que sqlmap/dalfox) — manda payloads, así que lo lanza el operador.
+    if get_cands:
+        _dast_urls = " ".join(_shq(u) for u in get_cands[:15])
+        res["next"].append(
+            f"printf '%s\\n' {_dast_urls} > params.txt; nuclei -l params.txt -dast -rl 50 "
+            "-severity low,medium,high,critical   # fuzz DAST de parámetros (SSTI/SSRF/SQLi/XSS/CRLF/LFI) sobre las URLs que vio katana")
+    # A#13 IDOR candidates: params con pinta de ref + valor seq/hash + JS crawleado.
+    _js_bodies = [_cb for _u, _cb in pages if _cb and _u.split("?")[0].endswith(".js")]
+    _idor = _idor_candidates(get_cands, _js_bodies)
+    if _idor:
+        _brief = ", ".join(sorted({f"{h['param']}({h['value_type']})" for h in _idor[:6]}))
+        res["findings"].append(("media",
+            f"IDOR candidates {port}: {len(_idor)} param(s) con pinta de referencia — {_brief}"))
+        _has_seq = any(h["value_type"] == "seq" for h in _idor)
+        _has_opaque = any(h["value_type"] in ("md5", "sha1", "b64", "hex", "uuid") for h in _idor)
+        if _has_seq:
+            res["next"].append(
+                "# IDOR mass-enum (seq): mkdir -p out; for i in $(seq 1 1000); do "
+                f"curl -s -o out/$i.html {_idor_seq_url(next(h for h in _idor if h['value_type'] == 'seq'))} ; "
+                "done   # autorizado → diff para encontrar privs")
+        if _has_opaque:
+            _bld_hit = next((h for h in _idor if h.get("builders")), None)
+            _bld = ", ".join(_bld_hit["builders"]) if _bld_hit else ""
+            res["next"].append(
+                f"# IDOR opaco: busca el builder en JS {'(' + _bld + ' detectado)' if _bld else ''} → "
+                "reversa el esquema (e.g. md5(btoa(uid))) y genera la lista de refs antes del bucle")
+    # A#17 cmdi candidates: params con nombre sink + context de la raíz. _root_body
+    # lo trae el bloque de verb-tampering (unas líneas arriba, dentro del mismo `if`).
+    _cmdi = _cmdi_candidates(get_cands, crawled["form_details"], _root_body or "")
+    if _cmdi:
+        _br = ", ".join(sorted({h["name"] for h in _cmdi[:6]}))
+        res["findings"].append(("media",
+            f"CmdI candidates {port}: {len(_cmdi)} param(s) sospechoso(s) — {_br}"))
+        res["next"] += _cmdi_tips(_cmdi)
+    # W8 (pasivo): params con pinta de renderizarse en plantilla (SSTI) o de recibir una
+    # URL/host (SSRF). Mismo modelo que _cmdi_candidates — NO envía payloads, solo marca
+    # candidatos y deja el polyglot de detección / las pruebas OOB+metadata.
+    _ssti = _ssti_candidates(get_cands, crawled["form_details"])
+    if _ssti:
+        _sstib = ", ".join(sorted({h["name"] for h in _ssti[:6]}))
+        res["findings"].append(("media",
+            f"SSTI candidates {port}: {len(_ssti)} param(s) con pinta de plantilla — {_sstib}"))
+        res["next"] += _ssti_tips(_ssti)
+    _ssrf = _ssrf_candidates(get_cands, crawled["form_details"])
+    if _ssrf:
+        _ssrfb = ", ".join(sorted({h["name"] for h in _ssrf[:6]}))
+        res["findings"].append(("media",
+            f"SSRF candidates {port}: {len(_ssrf)} param(s) que reciben URL/host — {_ssrfb}"))
+        res["next"] += _ssrf_tips(_ssrf)
+    # W7 (crawl): JWTs hardcodeados en los bundles JS que crawleó katana (patrón típico:
+    # token de API/demo embebido). Mismo detector pasivo que fp_web_fast, ahora sobre el JS real.
+    for _jsev, _jtxt, _jcmd in _jwt_findings("\n".join(_js_bodies))[:5]:
+        _jft = f"Web {port} (JS): {_jtxt}"
+        res["findings"].append((_jsev, _jft))
+        _attach_cmd(res, _jft, [_jcmd])   # paso concreto (jwt_tool con el token real), no genérico
+    # W5: parámetros OCULTOS (los que no aparecen en HTML/JS) — arjun los fuerza por diffing
+    # de respuestas, paramspider los saca de Wayback (sin tocar el objetivo). Recomendación.
+    if get_cands or crawled["forms"]:
+        _ptgt = (get_cands[0].split("?")[0] if get_cands else url)
+        res["next"].append(
+            f"arjun -u {_shq(_ptgt)}   # fuerza parámetros GET/POST ocultos por diffing → amplía la superficie (sqlmap/SSTI/IDOR)")
+        res["next"].append(
+            f"paramspider -d {hostname or ip}   # parámetros históricos desde archivos web (Wayback) — pasivo, no toca el objetivo")
+    # W9 (pistas pasivas): según cabeceras/stack, vectores que necesitan herramienta dedicada.
+    _rh9 = _root_hdrs or {}
+    _w9 = []
+    _cache_hdrs = [k for k in ("x-cache", "age", "cf-cache-status", "x-cache-hits") if k in _rh9]
+    if _cache_hdrs:
+        _w9.append(f"# cache: hay caché delante ({', '.join(_cache_hdrs)}) → web-cache-vulnerability-scanner "
+                   f"-u '{url}' / Param Miner (Burp) para cache poisoning/deception")
+    if (any(k in _rh9 for k in ("via", "x-forwarded-for", "x-forwarded-host"))
+            or "cloudflare" in str(_rh9.get("server", "")).lower()):
+        _w9.append(f"# request smuggling: hay proxy/CDN intermedio → smuggler.py -u '{url}' / h2csmuggler "
+                   "(HTTP/2 downgrade) — autorizado y con cuidado, puede afectar a otras peticiones")
+    _ws_src = "\n".join(_js_bodies) + "\n" + "\n".join(crawled["urls"])
+    if re.search(r"wss?://|socket\.io|/websocket", _ws_src, re.I):
+        _w9.append("# websocket: la app usa WS → revisa CSWSH (falta validación de Origin en el handshake) "
+                   "y autorización por-mensaje (wsrepl / Burp repeater WS)")
+    res["next"] += _w9
+    # --crawl ya intentó ir headless solo (ver arriba). Si NO se pudo (no había navegador, o el
+    # headless falló y caímos al estático), el crawl no ejecutó JS ni capturó XHR/fetch: en apps
+    # JS-heavy/SPA (hay formularios o NO salió ningún parámetro GET) eso deja superficie sin ver.
+    # Sin navegador → OFRECEMOS instalar chromium (no lo descargamos). Con navegador roto → damos
+    # el comando headless a mano. Siempre se RECOMIENDA, nunca se descarga/ejecuta solo.
+    if not did_headless and (crawled["forms"] or not get_cands):
+        if chrome is None:
+            res["next"].append(
+                "sudo apt install -y chromium   # instala un navegador real → con él `palantir "
+                "--crawl` crawlea HEADLESS automáticamente: ejecuta JS y captura XHR/fetch "
+                "(endpoints de APIs/SPAs que el crawl estático no ve) → más params/formularios para sqlmap")
         else:
-            res["missing"].append("katana")
+            res["next"].append(
+                f"katana -u {url} -headless -no-sandbox -system-chrome -xhr-extraction -jc -fx -kf all "
+                "-d 3 -mdp 60 -or -ob -silent -jsonl -timeout 20   # el crawl headless falló aquí "
+                f"(¿{chrome} roto/incompatible?): reláncalo a mano para ejecutar JS y capturar XHR/fetch")
+    # LFI confirmado contra parámetros vistos DENTRO del JS (ver _extract_js_params):
+    # katana no ejecuta JS, así que 'script.php?param=' solo como string literal
+    # nunca se visita como URL por sí solo — caso real: index.php?referer= hallado
+    # leyendo un .js a mano, confirmado LFI con ?referer=/etc/passwd. Acotado a 20
+    # candidatos, 1-2 GETs de solo lectura cada uno, firma REAL de /etc/passwd exigida.
+    for script, param in js_params[:20]:
+        if job.stopped():
+            return
+        hit = _lfi_probe(url, script, param, host=hostname)
+        if hit:
+            hit_url, payload = hit
+            _lfi_f = (f"Katana {port}: LFI CONFIRMADO en '{script}' por el parámetro '{param}' "
+                f"(visto en un .js, no por el crawling) — {hit_url}")
+            res["findings"].append(("critica", _lfi_f))
+            _lfi_cmd = (
+                f"curl -s {_shq(hit_url)}   # LFI confirmado arriba — prueba wrappers PHP "
+                f"(php://filter/convert.base64-encode/resource=...) para leer fuentes, "
+                f"o log poisoning (access.log/mail/SSH) para RCE")
+            res["next"].append(_lfi_cmd)
+            _attach_cmd(res, _lfi_f, [_lfi_cmd])
+            # A#2 LFI→RCE decision chain: UNA extra, lee php.ini → clasifica la rama.
+            _flags = _lfi_php_rce_probe(url, script, param, host=hostname)
+            if _flags:
+                _ini = _flags.get("_php_ini_path", "?")
+                _flag_summary = (
+                    f"allow_url_include={'On' if _flags['allow_url_include'] else 'Off'}, "
+                    f"expect_loaded={_flags['expect_loaded']}, "
+                    f"disable_functions={('sí' if _flags['disable_functions'] else 'no')}")
+                _lfirce_f = (f"LFI → php.ini leído desde '{_ini}' ({_flag_summary}) — rama de RCE en los pasos")
+                res["findings"].append(("critica", _lfirce_f))
+                _rce_plan = _lfi_rce_plan(_flags)
+                res["next"] += _rce_plan
+                _attach_cmd(res, _lfirce_f, _rce_plan[:3])
+            else:
+                res["next"].append(
+                    "# LFI → no se pudo leer php.ini vía php://filter sobre rutas comunes "
+                    "(ruta no estándar o filtro); prueba a mano: "
+                    f"curl {_shq(hit_url.rsplit('=', 1)[0] + '=php://filter/convert.base64-encode/resource=/etc/php/<ver>/apache2/php.ini')}"
+                    " y decodifica con 'base64 -d'")
 
 
-def fp_web_slow(ip, p, res, whatweb_out, host, deep, hostname=None, extra_urls=None):
-    """Escáneres web LENTOS y opt-in (--nikto/--nuclei/--cms-scan/--crawl): cada uno
-    puede tardar varios minutos. Se llaman aparte y DESPUÉS del informe HTML
-    preliminar (ver footprint_web_slow() en run_one) para no bloquearlo con algo que
-    puede ser la parte más lenta de todo el recon. Muta `res` (el footprint que ya
-    dejó fp_web_fast()) en su sitio — no crea uno nuevo ni devuelve nada.
-    `extra_urls`: directorios/rutas que ffuf ya descubrió (ver _seed_urls) — nuclei y katana los
-    reciben como objetivos ADEMÁS de la raíz (antes solo veían '/', y lo que vive en un directorio
-    no enlazado —el /cgi-bin/ de Shocker— quedaba fuera). nikto sigue en la raíz."""
-    scheme = web_scheme(p)
-    port = p["port"]
-    target = hostname or ip
-    url = f"{scheme}://{target}:{port}/"
-    _xu = [a for u in (extra_urls or []) for a in ("-u", u)]   # '-u' repetido: nuclei y katana aceptan varios
+def _web_banner_cves(footprints, whatweb_cache):
+    """A#4 version→CVE: la salida de whatweb contra la tabla curada (PRTG/CF/vsftpd…). Sin red y sin depender
+    de que ningún escáner llegue a lanzarse."""
+    for res in footprints:
+        port = res["ports"][0] if res["proto"] == "web" else None
+        for _hit in (_banner_cves(whatweb_cache.get(port, "")) if port else []):
+            res["findings"].append((_hit["severity"],
+                f"Web {port}: {_hit['desc']} (versión detectada: {_hit['version']}) — {_hit['cve']}{_hit['cvss']}"))
+            res["next"].append(f"{_hit['cmd']}   # CVE {_hit['cve']}")
 
-    if NIKTO:
-        _fp_web_nikto(res, url, port)
-    if NUCLEI:
-        _fp_web_nuclei(res, url, port, _xu)
-    _fp_web_cms(res, url, port, whatweb_out)
-    # A#4 version→CVE: whatweb_out contra la tabla curada (PRTG/CF/vsftpd/etc. detectables aquí).
-    # NO depende del crawl: antes solo corría anidado dentro de katana (--crawl + URLs halladas).
-    for _hit in _banner_cves(whatweb_out):
-        res["findings"].append((_hit["severity"],
-            f"Web {port}: {_hit['desc']} (versión detectada: {_hit['version']}) — {_hit['cve']}{_hit['cvss']}"))
-        res["next"].append(f"{_hit['cmd']}   # CVE {_hit['cve']}")
-    _fp_web_crawl(res, url, port, ip, target, hostname, _xu, whatweb_out)
+
+def footprint_web_slow(scans, ip, webs_fp, footprints, whatweb_cache, hostname=None, seeds=None, stage=None):
+    """Encola en `scans` los escáneres web opt-in (--nikto/--nuclei/--cms-scan/--crawl) de los puertos con
+    footprint web. No espera a nadie. `stage`: «raiz» = los que solo miran la raíz (nikto y CMS), «rutas» = los que
+    necesitan además `seeds` ({puerto: [URLs]}, los directorios/rutas que descubrió ffuf, ver _seed_urls): lo que
+    vive en un directorio no enlazado (el /cgi-bin/ de Shocker) nuclei y katana no lo ven desde '/'. None = todos."""
+    by_port = {fpr["ports"][0]: fpr for fpr in footprints if fpr["proto"] == "web"}
+    crawl = functools.partial(_fp_web_crawl, ip=ip, hostname=hostname)
+    for p in webs_fp:
+        port = p["port"]
+        res = by_port.get(port)
+        if res is None:
+            continue
+        cms = _CMS_TOOL.get(_detect_cms(whatweb_cache.get(port, "")) or "")
+        cms_fn = {"wpscan": _fp_web_wpscan, "joomscan": _fp_web_joomscan, "droopescan": _fp_web_droopescan}.get(cms)
+        # en el orden en que corren con --web-sequential
+        for on, tool, fn, when in ((NIKTO, "nikto", _fp_web_nikto, "raiz"), (NUCLEI, "nuclei", _fp_web_nuclei, "rutas"),
+                                   (CMS_SCAN and cms, cms, cms_fn, "raiz"), (CRAWL, "katana", crawl, "rutas")):
+            if not on:
+                continue
+            log = scans.webdir / f"{tool}_{port}.log"
+            # sin la herramienta aún vale lo que dejó terminado en el run anterior
+            if not (have(tool) or (scans.reuse and _scan_done(log, Path(f"{log}.done")) is not None)):
+                if tool not in res["missing"]:
+                    res["missing"].append(tool)
+                continue
+            scans.log_of(tool, port)
+            if stage in (None, when):
+                scans.add(tool, port, f"{web_scheme(p)}://{hostname or ip}:{port}/", fn,
+                          (seeds or {}).get(port, []) if when == "rutas" else [])
 
 
 def fp_elastic(ip, ports, services, host, deep):
@@ -13797,7 +14481,7 @@ def _footprint_failed(out, proto, ports, exc, base):
 
 
 def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=None, has_creds=False,
-                       no_vhost_fuzz=False, vhost_wordlist=None):
+                       no_vhost_fuzz=False, vhost_wordlist=None, on_web=None):
     """Agrupa los puertos abiertos por protocolo y lanza su footprint una sola vez.
 
     `webs_fp`: puertos web ya deduplicados por espejo (80→443, 8080→8443…; ver
@@ -13814,10 +14498,12 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
     fp_subdomains_active (fuzzing DE VERDAD por DNS, misma wordlist que la Fase 7 usa
     para el vhost fuzzing por Host: — se salta con el mismo flag, ver esa función).
 
+    `on_web(footprints web, whatweb_cache)`: se llama en cuanto acaba la web, que va la
+    primera: run_one lanza ahí nikto y el escáner de CMS (footprint_web_slow(), en 2.º
+    plano) sin esperar a que terminen SMB/LDAP/Kerberos.
+
     Devuelve (footprints, whatweb_cache): whatweb_cache es {puerto: salida de
-    whatweb} para que footprint_web_slow() (nikto/nuclei/cms-scan/crawl, que corre
-    DESPUÉS del informe preliminar) no tenga que relanzar whatweb solo para saber
-    si hay WordPress/Joomla."""
+    whatweb} para no tener que relanzar whatweb solo para saber si hay WordPress/Joomla."""
     buckets = {}
     skipped_udp = []
     for p in services:
@@ -13840,6 +14526,19 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
         return [], {}
     phase("Fase 5 — footprinting por protocolo",
           "por cada servicio se lanza la enumeración manual del path CPTS: credenciales por defecto y lecturas sin autenticar (solo lectura)")
+    # Web: no entra en los buckets (classify lo deja para el fuzzing). Solo el pase RÁPIDO (fp_web_fast), y
+    # el PRIMERO, para que on_web pueda lanzar ya los escáneres lentos; en el informe sigue yendo al final.
+    web_out: list = []
+    whatweb_cache = {}
+    for p in webs_fp:
+        try:
+            res, whatweb_out = fp_web_fast(ip, p, services, host, deep, hostname=extra_domain)
+            web_out.append(res)
+            whatweb_cache[p["port"]] = whatweb_out
+        except Exception as e:
+            _footprint_failed(web_out, "web", [p["port"]], e, base)
+    if on_web and web_out:
+        on_web(web_out, whatweb_cache)
     out = []
     if domains or extra_domain:
         # Los 4 lookups PASIVOS (whois/crt.sh/subdominios/wayback) pegan a 4 servicios externos
@@ -14048,43 +14747,7 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
                 out.append(_s)
         except Exception as e:                     # un protocolo que peta no tumba el resto
             _footprint_failed(out, proto, [p["port"] for p in ports], e, base)
-    # Web: no entra en los buckets (classify lo deja para el fuzzing), se trata aparte.
-    # Solo el pase RÁPIDO (fp_web_fast) — nikto/nuclei/cms-scan/crawl van en
-    # footprint_web_slow(), llamada aparte desde run_one DESPUÉS del informe preliminar.
-    whatweb_cache = {}
-    for p in webs_fp:
-        try:
-            res, whatweb_out = fp_web_fast(ip, p, services, host, deep, hostname=extra_domain)
-            out.append(res)
-            whatweb_cache[p["port"]] = whatweb_out
-        except Exception as e:
-            _footprint_failed(out, "web", [p["port"]], e, base)
-    return out, whatweb_cache
-
-
-def footprint_web_slow(ip, webs_fp, footprints, whatweb_cache, host, deep, hostname=None, seeds_by_port=None,
-                       base=None):
-    """Lanza los escáneres web LENTOS y opt-in (fp_web_slow: nikto/nuclei/cms-scan/
-    crawl) sobre los footprints 'web' que ya dejó footprint_services() (pase rápido)
-    — llamada DESPUÉS de que el informe HTML preliminar se haya escrito, para no
-    bloquearlo con algo que puede ser la fase más lenta del recon entero. Muta los
-    footprints existentes en su sitio (no crea ni devuelve nada nuevo). Si ninguno de
-    los 4 flags está activado, no hace nada (ni un print) — coste cero."""
-    if not (NIKTO or NUCLEI or CMS_SCAN or CRAWL):
-        return
-    by_port = {fpr["ports"][0]: fpr for fpr in footprints if fpr["proto"] == "web"}
-    for p in webs_fp:
-        res = by_port.get(p["port"])
-        if res is None:
-            continue
-        try:
-            fp_web_slow(ip, p, res, whatweb_cache.get(p["port"], ""), host, deep, hostname=hostname,
-                        extra_urls=(seeds_by_port or {}).get(p["port"]))
-        except Exception as e:
-            if base is None:
-                warn(f"footprint web (escáneres lentos) {p['port']} falló: {e}")
-            else:
-                _phase_fail(f"escáneres web :{p['port']}", e, base)
+    return out + web_out, whatweb_cache
 
 
 # ═══════════════════════ Credenciales por defecto (Fase 5c) ═══════════════════════
@@ -15753,6 +16416,8 @@ def _arg_problems(args):
             warns.append(f"{', '.join(dead)}: necesitan el footprint web, que "
                          f"{'--default-creds' if args.default_creds else '--no-footprint'} omite (salvo que "
                          "--resume reutilice uno anterior).")
+    if args.web_sequential and not (args.nikto or args.nuclei or args.cms_scan or args.crawl):
+        warns.append("--web-sequential no hace nada sin --nikto/--nuclei/--cms-scan/--crawl.")
     return errors, warns
 
 
@@ -25141,15 +25806,21 @@ def _add_vhosts(vhosts, dom, hits):
 
 
 def _carry_web_findings(footprints, prev_footprints):
-    """Un footprint web RECALCULADO en --resume conserva los hallazgos de fuzzing del run anterior."""
+    """Un footprint web RECALCULADO en --resume conserva del run anterior los hallazgos de fuzzing y todo lo de los
+    escáneres web («--nikto» ayer y «--resume --nuclei» hoy). El que se repita sustituye a lo suyo (_merge_tool)."""
     for fpr in footprints:
-        if fpr.get("proto") != "web" or any(str(t).startswith(("ffuf ", "CGI ")) for _s, t in fpr["findings"]):
-            continue
         old = next((o for o in prev_footprints if o.get("proto") == "web" and o.get("ports") == fpr.get("ports")), None)
-        for sev, text in (old or {}).get("findings", []):
-            if str(text).startswith(("ffuf ", "CGI ")):
-                fpr["findings"].append((sev, text))
-                _attach_cmd(fpr, text, (old.get("_cmd_for") or {}).get(text) or [])
+        if fpr.get("proto") != "web" or old is None or old is fpr:
+            continue
+        for tool in _WEB_TOOLS:
+            part = _tool_part(old, tool)
+            if part["findings"] or part["steps"]:
+                _put_tool(fpr, tool, part)
+        if not any(str(t).startswith(("ffuf ", "CGI ")) for _s, t in fpr["findings"]):
+            for sev, text in old.get("findings", []):
+                if str(text).startswith(("ffuf ", "CGI ")):
+                    fpr["findings"].append((sev, text))
+                    _attach_cmd(fpr, text, (old.get("_cmd_for") or {}).get(text) or [])
 
 
 def _whatweb_from_footprints(footprints):
@@ -26901,6 +27572,7 @@ def _norm_fp(f):
     a la que le faltaba alguna → evita KeyError al pintar/agregar."""
     for k in ("findings", "next", "steps", "missing", "ports"):
         f.setdefault(k, [])
+    f["findings"] = [tuple(x) if isinstance(x, list) else x for x in f["findings"]]   # JSON no tiene tuplas: sin esto no deduplican
     f.setdefault("proto", "")
     f.setdefault("title", (f.get("proto") or "").upper())
     # Restaura el enlace hallazgo→comando persistido por _fp_for_json ('cmd_for' → '_cmd_for'), para
@@ -27309,12 +27981,16 @@ def run_one(ip, name, args, folder=None):
     domains: list = []
     port_live: dict = {}   # puerto → _FuzzLive: estado EN VIVO del fuzzing de ese puerto
     web_hits, vhosts = _prev_web_state(prev) if resume_reuse_ok else ({}, [])
+    # Fase 5e: escáneres web en 2.º plano (ver _WebScans). De uno en uno y tras ffuf si el objetivo o el camino no dan para más.
+    scans = _TLS.web_scans = _WebScans(webdir, serial=bool(args.stealth or TUNNEL or WEB_SEQUENTIAL), reuse=resume_reuse_ok)
+    web_started, web_seeded = False, set()
+    fuzz_on = bool(not args.no_fuzz and webs and shutil.which("ffuf"))
 
     def _partial_state():
         """(footprints, vulns, cves, phases_done) de lo obtenido HASTA AHORA, conservando del run
         anterior (--resume) lo de las fases que aún no se han rehecho."""
         _combine_relay_opportunity(footprints, ip)     # su metadata '_...' no sobrevive al JSON
-        fps = list(footprints)
+        fps = scans.view(footprints)
         done = ["banner"] if banners_done else []
         # con kerbrute diferido pendiente, el footprint no está completo: --resume lo rehace
         if footprint_ok and not any(f.get("_pending_kerbrute") for f in fps):
@@ -27352,6 +28028,7 @@ def run_one(ip, name, args, folder=None):
     def _on_interrupt():
         """Ctrl-C (o un fallo interno) a media faena: informe DEFINITIVO marcado como parcial (no un preliminar «en curso»
         que se auto-refresca para siempre)."""
+        scans.cut("run interrumpido")
         fps, v, c, done = _partial_state()
         meta = _scan_meta_footprint(ip, missing=missing, fase2_truncada=_fase2_truncada, port_args=port_args)
         fps = [f for f in fps if f.get("phase") not in ("scanmeta", "coverage", "adpath")]
@@ -27368,9 +28045,62 @@ def run_one(ip, name, args, folder=None):
             warn(f"En {base} queda un informe PARCIAL con lo obtenido (--resume lo continúa).")
 
     _TLS.on_interrupt = _on_interrupt
+    scans.refresh = _checkpoint
 
     def _prev_footprint_phase():
         return [_norm_fp(f) for f in (prev.get("footprints", []) if prev else []) if f.get("phase") == "footprint"]
+
+    def _launch_web(last_chance=False):
+        """Arranca la Fase 5e. A la vez que el resto: nikto y el escáner de CMS en cuanto hay fingerprint, salvo que
+        el hostname aún no resuelva (--add-hosts lo escribe más abajo). En serie: todos, y solo cuando toca, tras ffuf."""
+        nonlocal web_started
+        if web_started or not (NIKTO or NUCLEI or CMS_SCAN or CRAWL) or (scans.serial and not last_chance) \
+                or not (webs_fp and any(f["proto"] == "web" for f in footprints)):
+            return
+        if not _resolves(extra_dom):
+            if last_chance:
+                web_started = True
+                web_seeded.update(p["port"] for p in webs_fp)
+                warn(f"'{extra_dom}' no resuelve en esta máquina: NO lanzo los escáneres web. Añade «{ip} {extra_dom}» a "
+                     "/etc/hosts y repite con --resume.")
+                scan_gaps.append(("media", f"Escáneres web NO lanzados: '{extra_dom}' no resuelve (añade «{ip} {extra_dom}» a /etc/hosts)."))
+            return
+        web_started = True
+        phase("Fase 5e — escáneres web opt-in (nikto/nuclei/cms-scan/crawl), " + (
+              "de uno en uno" if scans.serial else "en 2.º plano mientras sigue el resto"),
+              "son lo que más tarda y casi todo es esperar al objetivo; nuclei y katana van además sobre lo que descubre ffuf")
+        info(f"Su salida en vivo, desde otra terminal:  tail -F {shlex.quote(str(webdir))}/*.log")
+        if not scans.serial:
+            footprint_web_slow(scans, ip, webs_fp, footprints, whatweb_cache, extra_dom, stage="raiz")
+        if scans.serial or not fuzz_on:          # nada que esperar de ffuf en este run
+            for p in webs_fp:
+                _seed_web(p)
+
+    def _seed_web(p):
+        """ffuf ya no toca ESE puerto: nuclei y katana, sobre la raíz y lo descubierto (en serie, los cuatro)."""
+        if not web_started or p["port"] in web_seeded:
+            return
+        web_seeded.add(p["port"])
+        urls = _seed_urls(web_scheme(p), extra_dom or ip, p["port"], web_hits.get(p["port"]))
+        if urls and (NUCLEI or CRAWL):
+            info(f"nuclei/katana: :{p['port']} +{len(urls)} URL(s) descubiertas por ffuf")
+        footprint_web_slow(scans, ip, [p], footprints, whatweb_cache, extra_dom, {p["port"]: urls},
+                           stage=None if scans.serial else "rutas")
+
+    def _web_ready(web_fps, cache):
+        """(en plena Fase 5) La web ya tiene fingerprint. `footprints` pasa a tenerla ya: si el run se aborta en
+        otro protocolo, el informe parcial lleva lo que nikto haya encontrado."""
+        nonlocal footprints, whatweb_cache
+        for f in web_fps:
+            f["phase"] = "footprint"
+        if resume_reuse_ok:
+            _carry_web_findings(web_fps, _prev_footprint_phase())
+        footprints, whatweb_cache = list(web_fps), cache
+        try:
+            _launch_web()
+        except Exception as e:
+            _phase_fail("escáneres web (nikto/nuclei/cms/crawl)", e, base)
+
     will_need_fresh_whatweb = NIKTO or NUCLEI or CMS_SCAN or CRAWL   # necesitan el whatweb_cache recién hecho de footprint_services, no el de un run viejo
     _fp_off = args.no_footprint or args.default_creds
     if _reuse_prev_phase(prev_phases, "footprint", _fp_off, will_need_fresh_whatweb):
@@ -27383,7 +28113,7 @@ def run_one(ip, name, args, folder=None):
             footprints, whatweb_cache = footprint_services(ip, services, host, extra_dom, args.aggressive, webs_fp,
                                                             base=base, has_creds=bool(pcreds),
                                                             no_vhost_fuzz=args.no_vhost_fuzz,
-                                                            vhost_wordlist=args.vhost_wordlist)
+                                                            vhost_wordlist=args.vhost_wordlist, on_web=_web_ready)
             for f in footprints:
                 f["phase"] = "footprint"
             if resume_reuse_ok:   # lo que falla ahora pero salió bien la otra vez se conserva
@@ -27399,6 +28129,16 @@ def run_one(ip, name, args, folder=None):
             if resume_reuse_ok:
                 footprints = _prev_footprint_phase()
                 footprint_partial = bool(footprints)
+
+    will_slow_web = bool(webs_fp) and (NIKTO or NUCLEI or CMS_SCAN or CRAWL) \
+        and any(f["proto"] == "web" for f in footprints)
+    if will_slow_web:
+        _web_banner_cves(footprints, whatweb_cache)
+
+    try:
+        _launch_web()
+    except Exception as e:
+        _phase_fail("escáneres web (nikto/nuclei/cms/crawl)", e, base)
 
     # Fase 5b — búsqueda de exploits conocidos (searchsploit, offline). No depende
     # del footprint/credenciales (solo lee 'services'), así que va aquí, justo tras
@@ -27464,7 +28204,8 @@ def run_one(ip, name, args, folder=None):
         creds_default_ok = True
     elif not args.no_creds:
         try:
-            cc = creds_check(ip, services, host, args.aggressive, pool=_default_cred_pool)
+            with scans.live():
+                cc = creds_check(ip, services, host, args.aggressive, pool=_default_cred_pool)
             for f in cc:
                 f["phase"] = "creds_default"
             footprints += cc
@@ -27528,11 +28269,12 @@ def run_one(ip, name, args, folder=None):
                 # Sin AD, _early_ad_domain sale None — pero nxc SIGUE necesitando un '-d' correcto
                 # para NTLM (ver provided_creds_check): el WORKGROUP NetBIOS es el valor que toca
                 # en ese caso (mismo fallback que ya usa creds_check en Fase 5c).
-                newcreds = provided_creds_check(ip, services, pcreds, bulk=bulk, local_auth=args.local_auth,
-                                                is_hash=bool(args.hash), base=base,
-                                                domain=_early_ad_domain or netbios_workgroup(services, host),
-                                                known_ad_users=_known_ad_users, dc_host=_dc_host_guess,
-                                                extra_pool=_default_cred_pool)
+                with scans.live():
+                    newcreds = provided_creds_check(ip, services, pcreds, bulk=bulk, local_auth=args.local_auth,
+                                                    is_hash=bool(args.hash), base=base,
+                                                    domain=_early_ad_domain or netbios_workgroup(services, host),
+                                                    known_ad_users=_known_ad_users, dc_host=_dc_host_guess,
+                                                    extra_pool=_default_cred_pool)
                 for f in newcreds:
                     f["phase"] = "creds_provided"
                 fresh_creds_provided += newcreds
@@ -27545,7 +28287,8 @@ def run_one(ip, name, args, folder=None):
             # pass-the-hash — pasarle un hash NTLM como si fuera contraseña sería un error.
             if not args.hash:
                 try:
-                    bs_creds = brutespray_extra_creds_check(ip, services, pcreds, bulk=bulk, base=base)
+                    with scans.live():
+                        bs_creds = brutespray_extra_creds_check(ip, services, pcreds, bulk=bulk, base=base)
                     for f in bs_creds:
                         f["phase"] = "creds_provided"
                     fresh_creds_provided += bs_creds
@@ -27674,6 +28417,11 @@ def run_one(ip, name, args, folder=None):
         # salida en vivo de arriba, ya impresa) en vez de dejar el placeholder para siempre.
         ad_domain = _pick_ad_domain(domains, extra_dom, getattr(args, "domain", None))
         _fill_domain_placeholder(footprints, ad_domain)
+    if not scans.serial:                     # si el hostname no resolvía antes, /etc/hosts ya puede tenerlo
+        try:
+            _launch_web(last_chance=True)
+        except Exception as e:
+            _phase_fail("escáneres web (nikto/nuclei/cms/crawl)", e, base)
     # Igual que el placeholder "DOMINIO" de arriba, pero para el next-step de Zerologon (ver
     # fp_smb): se genera con "NETBIOS-DEL-DC" porque en ese punto del run SIN credenciales no
     # está garantizado el nombre NetBIOS del DC — pero nbstat/rdp-ntlm-info/smb-os-discovery
@@ -27754,36 +28502,42 @@ def run_one(ip, name, args, folder=None):
     # evita inundar la pantalla con un 'good()' por fichero en cada refresco del fuzzing.
     def _write_report(preliminary, quiet=False):
         if not args.no_html:
-            write_reports(base, ip, services, host, footprints, vulns, domains, web_hits, vhosts,
+            write_reports(base, ip, services, host, scans.view(footprints), vulns, domains, web_hits, vhosts,
                           extra_dom, preliminary=preliminary, quiet=quiet, phases_done=phases_done,
                           name=name, no_fuzz=args.no_fuzz, cves=cves,
                           incomplete=scan_failed)
 
     # Primer informe HTML: en cuanto el footprint RÁPIDO (SMB/WinRM/RDP/NFS/DNS/SNMP/…
-    # + fingerprint web básico) + exploits + credenciales están listos — y ANTES de
-    # nikto/nuclei/cms-scan/crawl (--nikto/--nuclei/--cms-scan/--crawl, de lejos lo más
-    # lento si están encendidos) y del fuzzing (Fase 6/7, la otra fase larga). Así
-    # tienes algo que mirar ya mismo en vez de esperar a que todo eso termine; cada
-    # hallazgo de ahí en adelante refresca la página, y al terminar se regenera el
-    # informe DEFINITIVO (sin banner ni auto-refresh).
-    will_slow_web = bool(webs_fp) and (NIKTO or NUCLEI or CMS_SCAN or CRAWL) \
-        and any(f["proto"] == "web" for f in footprints)
-    will_fuzz = (not args.no_fuzz) and bool(webs) and bool(shutil.which("ffuf"))
-    if (will_slow_web or will_fuzz) and not args.no_html:
+    # + fingerprint web básico) + exploits + credenciales están listos — y ANTES del fuzzing
+    # (Fase 6/7), la fase más larga. Así tienes algo que mirar ya mismo; cada hallazgo de ahí en
+    # adelante (ffuf, vhosts y los escáneres web de fondo) refresca la página, y al terminar se
+    # regenera el informe DEFINITIVO (sin banner ni auto-refresh).
+    scans.refresh = lambda: _write_report(preliminary=True, quiet=True)
+    if (will_slow_web or fuzz_on) and not args.no_html:
         info("Footprint rápido + exploits + credenciales completos → informe HTML preliminar")
         _write_report(preliminary=True)
         chown_results(base)   # bajo sudo: que puedas abrir el HTML preliminar ya mismo
 
-    # ORDEN (descubrimiento antes que escaneo): Fase 6 (ffuf, dirs) → Fase 5e (nikto/nuclei/cms-scan/
-    # katana, SEMBRADOS con lo que ffuf descubrió) → Fase 7/7b (vhosts). Antes iban los escáneres
-    # primero, pero solo veían '/': lo que vive en un directorio no enlazado (el /cgi-bin/ de Shocker)
-    # quedaba fuera de nuclei/katana. Con el fuzzing EN VIVO en report.html ya no hay que esperar para
-    # verlo, y un Ctrl-C durante ffuf corta SOLO el fuzzing (conserva lo hallado) y el run sigue.
+    # ORDEN: nikto y el escáner de CMS (Fase 5e) ya corren en 2.º plano sobre la raíz de cada web. Fase 6 (ffuf,
+    # dirs) → según acaba cada puerto, nuclei/katana en 2.º plano sobre la raíz y lo que ffuf descubrió (lo que vive en
+    # un directorio no enlazado, el /cgi-bin/ de Shocker) → Fase 7/7b (vhosts) → esperar a los escáneres. En serie
+    # (--stealth/--tunnel/--web-sequential): Fase 6 → 5e entera → 7. Un Ctrl-C durante ffuf corta SOLO
+    # el fuzzing (los escáneres van en otra sesión y no lo reciben) y el run sigue.
+    def _finish_web():
+        """Espera a los escáneres web y vuelca lo suyo al informe."""
+        if scans.merged or not scans.jobs:
+            return
+        if not all(j.result for j in scans.jobs):
+            info("Espero a los escáneres web (Ctrl-C = cortarlos y seguir con lo que lleven).")
+        scans.join()
+        scans.merge(footprints, base, ip)
+        render_footprint([f for f in footprints if f["proto"] == "web"])
+        _write_report(preliminary=True, quiet=True)
+
     completed = False
     try:
-        _fuzz_on = bool(not args.no_fuzz and webs and shutil.which("ffuf"))
         wls, ext = [], None
-        if _fuzz_on:
+        if fuzz_on:
             wls = pick_wordlists(args.wordlist, args.profile, add_always=not args.no_big_wordlist)
             if _target_is_windows(services, host):
                 lc = _lowercase_wordlists(wls)
@@ -27797,12 +28551,11 @@ def run_one(ip, name, args, folder=None):
                       "prueba rutas/ficheros web de un diccionario para encontrar contenido no enlazado: paneles, backups, APIs, .git…")
                 # Un puerto web = una tarea. El lock protege web_hits + el refresco del
                 # informe en vivo cuando varios puertos se fuzzean a la vez (ver abajo).
-                fuzz_lock = threading.Lock()
+                fuzz_lock = scans.lock       # el mismo que usa el informe en vivo de los escáneres web
                 _FUZZ_STOP.clear()           # un Ctrl-C de un objetivo anterior no debe cortar este
-                # Hallazgos de ffuf → el footprint 'web' de CADA puerto (mismo lookup que ya usa
-                # footprint_web_slow para katana/nikto/nuclei), para que entren en Quick Wins/
-                # Hallazgos accionables igual que cualquier otro hallazgo — antes ffuf solo
-                # rellenaba la tabla pasiva de 'Fuzzing web/vhosts', invisible ahí.
+                # Hallazgos de ffuf → el footprint 'web' de CADA puerto (como los de los escáneres web),
+                # para que entren en Quick Wins/Hallazgos accionables igual que cualquier otro — antes
+                # ffuf solo rellenaba la tabla pasiva de 'Fuzzing web/vhosts', invisible ahí.
                 by_port_web = {fpr["ports"][0]: fpr for fpr in footprints if fpr["proto"] == "web"}
 
                 def _publish_port(p, live):
@@ -27906,6 +28659,8 @@ def run_one(ip, name, args, folder=None):
                                  "NO es un «sin resultados».")
                         else:
                             info(f"{tag} — sin resultados.")
+                    if not scans.serial:
+                        _seed_web(p)
 
                 # ffuf corre en modo silencioso (-s): fuzzear VARIOS puertos web del mismo
                 # objetivo a la vez no ensucia la pantalla y ahorra tiempo. En --stealth NO
@@ -27913,17 +28668,18 @@ def run_one(ip, name, args, folder=None):
                 # --tunnel TAMPOCO: N puertos × hilos de ffuf a la vez sobre-suscriben el pivot y
                 # devuelven resultados parciales (#7) — mejor secuencial (run_ffuf ya baja hilos).
                 try:
-                    if args.stealth or TUNNEL or len(webs_fuzz) <= 1:
-                        for p in webs_fuzz:
-                            _fuzz_one_port(p)
-                    else:
-                        info(f"Fuzzeo {len(webs_fuzz)} puertos web en paralelo (--stealth los haría de uno en uno)")
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(webs_fuzz), 4)) as _wex:
-                            try:
-                                list(_wex.map(_tls_inherit(_fuzz_one_port), webs_fuzz))
-                            except KeyboardInterrupt:
-                                _FUZZ_STOP.set()   # ANTES de que el 'with' espere a los hilos: que no abran listas nuevas
-                                raise
+                    with scans.live():
+                        if args.stealth or TUNNEL or len(webs_fuzz) <= 1:
+                            for p in webs_fuzz:
+                                _fuzz_one_port(p)
+                        else:
+                            info(f"Fuzzeo {len(webs_fuzz)} puertos web en paralelo (--stealth los haría de uno en uno)")
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(webs_fuzz), 4)) as _wex:
+                                try:
+                                    list(_wex.map(_tls_inherit(_fuzz_one_port), webs_fuzz))
+                                except KeyboardInterrupt:
+                                    _FUZZ_STOP.set()   # ANTES de que el 'with' espere a los hilos: que no abran listas nuevas
+                                    raise
                 except KeyboardInterrupt:
                     # Ctrl-C durante el fuzzing de directorios: se corta SOLO ese fuzzing (ffuf ya recibió el
                     # mismo SIGINT del terminal y escribió lo suyo), se CONSERVA lo encontrado (ya está en
@@ -27931,7 +28687,9 @@ def run_one(ip, name, args, folder=None):
                     # Un segundo Ctrl-C ya aborta todo el run, como siempre.
                     _FUZZ_STOP.set()
                     warn("Ctrl-C: corto el fuzzing de directorios y CONSERVO lo encontrado hasta ahora; sigo "
-                         "con las demás fases (Ctrl-C otra vez = abortar el run entero).")
+                         "con las demás fases (Ctrl-C otra vez = abortar el run entero" + (
+                             "; cuando solo quede esperar a los escáneres web, cortarlos y seguir con el informe)."
+                             if will_slow_web else ")."))
                     with fuzz_lock:
                         for _pp in webs_fuzz:
                             _lv = port_live.get(_pp["port"])
@@ -27951,39 +28709,23 @@ def run_one(ip, name, args, folder=None):
             else:
                 warn("No hay wordlist de directorios (instala seclists o pasa -w).")
 
-        # Fase 5e — escáneres web LENTOS y opt-in (nikto/nuclei/cms-scan/crawl): ahora DESPUÉS del
-        # fuzzing (descubrimiento primero) y SEMBRADOS con los directorios/rutas que ffuf encontró:
-        # nuclei y katana los reciben como objetivos extra (nikto sigue en la raíz). Se lanzan aparte
-        # del informe preliminar, justo para no bloquearlo con algo que puede tardar varios minutos
-        # por puerto (nikto sobre todo). No hacen nada si ninguno de los 4 flags está encendido.
-        if will_slow_web:
-            phase("Fase 5e — escáneres web opt-in (nikto/nuclei/cms-scan/crawl, tras el fuzzing y sembrados con lo "
-                  "que ffuf descubrió; pueden tardar varios minutos)")
-            _seeds = {}
+        # Fase 5e en serie: ahora, de uno en uno. A la vez: nuclei/katana de los puertos que falten (sin fuzzear, o
+        # cortados con Ctrl-C).
+        try:
+            _launch_web(last_chance=True)
             for _sp in webs_fp:
-                _sh = web_hits.get(_sp["port"])
-                if _sh:
-                    _su = _seed_urls(web_scheme(_sp), extra_dom or ip, _sp["port"], _sh)
-                    if _su:
-                        _seeds[_sp["port"]] = _su
-            if _seeds:
-                info("nuclei/katana sembrados con lo que descubrió ffuf: " +
-                     ", ".join(f":{k} +{len(v)} URL(s)" for k, v in _seeds.items()))
-            try:
-                footprint_web_slow(ip, webs_fp, footprints, whatweb_cache, host, args.aggressive,
-                                   hostname=extra_dom, seeds_by_port=_seeds, base=base)
-                render_footprint([f for f in footprints if f["proto"] == "web"])
-            except Exception as e:
-                _phase_fail("escáneres web (nikto/nuclei/cms/crawl)", e, base)
-            if not args.no_html:
-                _write_report(preliminary=True)   # refresco: ya con nikto/nuclei/cms-scan/crawl
-                chown_results(base)
+                _seed_web(_sp)
+        except Exception as e:
+            _phase_fail("escáneres web (nikto/nuclei/cms/crawl)", e, base)
+        if scans.serial:
+            _finish_web()
 
-        if _fuzz_on:
+        if fuzz_on:
 
             def _vhost_noted(p, dom, wordlist):
                 why = []
-                vh = fuzz_vhost(ip, p, dom, wordlist, webdir, stealth=args.stealth, proxy=args.proxy, problems=why)
+                with scans.live():
+                    vh = fuzz_vhost(ip, p, dom, wordlist, webdir, stealth=args.stealth, proxy=args.proxy, problems=why)
                 if why:
                     warn(f"vhost fuzzing :{p['port']} ({dom}) incompleto — {why[0]}: NO es un «sin vhosts».")
                     scan_gaps.append(("media", f"Vhost fuzzing de :{p['port']} (Host: FUZZ.{dom}) incompleto — "
@@ -28062,8 +28804,9 @@ def run_one(ip, name, args, folder=None):
                         exts = ext if ext is not None else guess_extensions(p, whatweb_cache.get(p["port"], ""))
                         tag = f"{web_scheme(p)}://{fqdn}:{p['port']} (Host:)"
                         _p7 = []
-                        hits = fuzz_dirs(ip, p, wls, exts, webdir, stealth=args.stealth,
-                                         proxy=args.proxy, host_header=fqdn, partial=_p7)
+                        with scans.live():
+                            hits = fuzz_dirs(ip, p, wls, exts, webdir, stealth=args.stealth,
+                                             proxy=args.proxy, host_header=fqdn, partial=_p7)
                         if _p7:
                             warn(f"{tag} — fuzzing PARCIAL ({', '.join(_p7)})")
                             scan_gaps.append(("media", f"Fuzzing del vhost {fqdn}:{p['port']} PARCIAL — {', '.join(_p7)}."))
@@ -28101,6 +28844,7 @@ def run_one(ip, name, args, folder=None):
             render_footprint([vw])
             footprints.append(vw)
 
+        _finish_web()
         render_quick_wins(quick_wins(footprints, vulns))   # lo más accionable, al final y bien visible
         _check_abort()   # el fuzzing se traga el Ctrl-C: que un run abortado no conste como completo
         completed = True
@@ -28109,8 +28853,13 @@ def run_one(ip, name, args, folder=None):
         # interrumpe (Ctrl-C) o un comando peta — nunca te quedas sin informe. La
         # excepción, si la hubo, se re-propaga sola a main() al salir del finally.
         _TLS.on_interrupt = None      # de aquí en adelante el informe final lo escribe este bloque
-        if not completed:
+        if not completed or _CLOSING.is_set():
+            try:
+                scans.cut("run interrumpido")
+            except KeyboardInterrupt:     # con prisa: ya están muertos y su log se lee igual
+                pass
             scan_gaps.append(("media", _INTERRUPTED_NOTE))
+        scans.merge(footprints, base, ip)
         # Ledger de cobertura ('ausente ≠ limpio'): AL FINAL, con lo que de verdad corrió.
         try:
             footprints[:] = [f for f in footprints if f.get("phase") != "coverage"]
@@ -28177,6 +28926,10 @@ def _run_one_guarded(ip, name, args, folder=None):
             _dbg('no pude escribir error.log', _swallowed)
         _save_partial(base, before, f"fallo interno: {type(e).__name__}")
         return False
+    finally:
+        scans, _TLS.web_scans = getattr(_TLS, "web_scans", None), None
+        if scans:
+            scans.close()
 
 
 # ───────────────────────── main ─────────────────────────
@@ -28495,7 +29248,8 @@ def _build_argparser():
                          "están tasados y el resto de subdominios (p. ej. '*.dominio.com') está fuera de "
                          "scope explícitamente.")
     g_lentas.add_argument("--nikto", action="store_true",
-                    help="Lanza nikto DE VERDAD contra cada servicio web (Fase 5e, tras el fuzzing), no solo lo sugiere. "
+                    help="Lanza nikto DE VERDAD contra cada servicio web (Fase 5e, en 2.º plano), no solo lo sugiere. "
+                         "Sin su prueba de contraseñas por defecto ni la de PUT/DELETE (quedan sugeridas). "
                          "OFF por defecto: es un escaneo completo de vulnerabilidades/config conocidas, "
                          "lento (varios minutos por servicio web) y ruidoso — opt-in a propósito.")
     g_lentas.add_argument("--cms-scan", action="store_true",
@@ -28505,15 +29259,20 @@ def _build_argparser():
                          "fingerprint normal — opt-in a propósito.")
     g_lentas.add_argument("--crawl", action="store_true",
                     help="Crawling real con katana contra cada servicio web: sigue enlaces/JS/formularios "
-                         "DE VERDAD (no adivina rutas como el diccionario de ffuf). Acotado (profundidad 2, "
-                         "máx. 60 páginas) para no dispararse. Corre DESPUÉS del fuzzing y se siembra con "
-                         "los directorios que ffuf descubrió (p. ej. /cgi-bin/). OFF por defecto — opt-in.")
+                         "DE VERDAD (no adivina rutas como el diccionario de ffuf). Acotado (profundidad 3, "
+                         "máx. 60 páginas) para no dispararse. Corre en 2.º plano (Fase 5e) al acabar ffuf, "
+                         "también sobre los directorios que descubra (p. ej. /cgi-bin/). OFF por defecto — opt-in.")
     g_lentas.add_argument("--nuclei", action="store_true",
                     help="Lanza nuclei (ProjectDiscovery) contra cada servicio web: plantillas de la "
                          "comunidad para CVEs conocidos, exposiciones y malas configuraciones. Filtra la "
                          "salida a severidad low+ (descarta el ruido 'info' de detección de tecnología). "
-                         "Corre DESPUÉS del fuzzing y se siembra con los directorios que ffuf descubrió. "
+                         "Corre en 2.º plano (Fase 5e) al acabar ffuf, también sobre los directorios que descubra. Sin las "
+                         "plantillas de contraseñas por defecto (quedan sugeridas). "
                          "OFF por defecto: escaneo completo de plantillas, lento y ruidoso — opt-in.")
+    g_lentas.add_argument("--web-sequential", action="store_true",
+                    help="Escáneres web (--nikto/--nuclei/--cms-scan/--crawl) de uno en uno y DESPUÉS del fuzzing, "
+                         f"en vez de en 2.º plano (hasta {WEB_SCANS_PER_TARGET} a la vez) mientras sigue el resto. "
+                         "Para un objetivo frágil que se cae con varios encima. Con --stealth/--tunnel ya es así.")
     g_lentas.add_argument("--cve", action="store_true",
                     help="Fase 5b-bis: por cada producto+versión que nmap detectó, consulta la API pública "
                          "de NVD (services.nvd.nist.gov) por CVEs conocidos — complementa searchsploit "
@@ -28568,6 +29327,7 @@ def _build_argparser():
 def main():
     ap = _build_argparser()
     _ABORT.clear()
+    _WEB_ABORT.clear()
     try:
         rc_args = _load_rc_args()
     except (OSError, ValueError) as e:
@@ -28622,7 +29382,7 @@ def main():
 
     global RESUME, SNMP_WORDLIST, NIKTO, CMS_SCAN, CRAWL, CONNECT, NUCLEI, SPIDER, SPIDER_PATTERN, TUNNEL
     global USERENUM_WORDLIST, NO_USERENUM, SPRAY_PASSWORDS, SHOW_SECRETS, VERBOSE, LOOT, LOOT_MAX_MB
-    global FUZZ_BUDGET_S
+    global FUZZ_BUDGET_S, WEB_SEQUENTIAL
     SHOW_SECRETS = not args.hide_secrets
     # Registra la credencial aportada (una sola --pass/--hash) para enmascararla en commands.log y el
     # eco de --verbose si --hide-secrets. Las wordlists -U/-P NO se registran (serían miles de
@@ -28642,6 +29402,7 @@ def main():
     TUNNEL = args.tunnel
     CONNECT = args.connect or args.tunnel   # por túnel/pivot, connect scan (-sT) siempre: el SYN raw no pasa fiable
     NUCLEI = args.nuclei
+    WEB_SEQUENTIAL = args.web_sequential
     SPIDER = args.spider or bool(args.pattern)   # --pattern implica --spider
     SPIDER_PATTERN = [s.strip() for s in args.pattern.split(",") if s.strip()] if args.pattern else None
     LOOT = not args.no_loot                  # BOTÍN activo por defecto; --no-loot lo apaga
@@ -28820,6 +29581,8 @@ def main():
 
     # Secuencial (--jobs 1, por defecto): comportamiento de siempre, salida limpia y prompts.
     if jobs <= 1:
+        if NIKTO or NUCLEI or CMS_SCAN or CRAWL:
+            sys.stdout = _TaggedStdout(sys.stdout)     # sin etiqueta: solo para que cada línea salga ENTERA
         rc = 0
         for tip, tname in targets:
             if len(targets) > 1:
@@ -28862,17 +29625,27 @@ def main():
             if not fut.result():
                 rc = 1
     except KeyboardInterrupt:
-        _ABORT.set()
-        _FUZZ_STOP.set()
-        err("interrumpido por el usuario; no lanzo nada más. Espero a los objetivos en curso: dejan informe "
-            "parcial si ya habían terminado el escaneo; si no, solo los XML de nmap (repite con --resume)…")
-        # Hay que esperarlos: un hilo vivo al apagar el intérprete ya no puede crear pools y revienta.
+        # Avisar ANTES de cortar: si no, un objetivo que acaba mientras tanto abre el siguiente de la cola.
+        for ev in (_ABORT, _FUZZ_STOP, _WEB_ABORT):
+            ev.set()
         running = [f for f in futs if not f.cancel()]
+        # Los escáneres web van en su propia sesión: el Ctrl-C del terminal no les llega.
+        cutters = [threading.Thread(target=scans.cut, args=("cortado con Ctrl-C", True), daemon=True) for scans in list(_WEB_ACTIVE)]
+        for t in cutters:
+            t.start()
+        said = False
+        # Hay que esperarlos: un hilo vivo al apagar el intérprete ya no puede crear pools y revienta.
         while True:
             try:
+                if not said:
+                    said = True
+                    err("interrumpido por el usuario; no lanzo nada más y corto los escáneres web. Espero a los objetivos en "
+                        "curso: dejan informe parcial si ya habían terminado el escaneo; si no, solo los XML de nmap (repite "
+                        "con --resume)…")
                 concurrent.futures.wait(running)
                 break
-            except KeyboardInterrupt:
+            except KeyboardInterrupt:        # con prisa: los escáneres, sin margen
+                _kill_web_scans("cortado con Ctrl-C")
                 warn("aún guardando los informes parciales, un momento…")
         ex.shutdown(wait=True)
         _index_on_abort()
@@ -28886,6 +29659,7 @@ def main():
 def _cli():
     """Punto de entrada único: lo usan tanto `python3 palantir.py` como el ejecutable
     'palantir' que instala pip (console_scripts → palantir:_cli). Traduce Ctrl-C a 130."""
+    _install_exit_guards()
     try:
         return main()
     except KeyboardInterrupt:

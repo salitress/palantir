@@ -141,7 +141,7 @@ The index becomes a menu and the cards rearrange themselves.
 - It looks for directories and files with `ffuf`, using the extensions that fit that server.
 - It takes domains from certificates and redirects, and tries subdomains.
 - It searches again inside each confirmed subdomain.
-- `--nikto`, `--cms-scan`, `--crawl` and `--nuclei` add slower scanners. They're off by default.
+- `--nikto`, `--cms-scan`, `--crawl` and `--nuclei` add slower scanners. They're off by default, and when you ask for them they run in the background while the rest goes on. You can follow them with `tail -F <results folder>/web/*.log`.
 
 ### 7. Reuses what it finds
 
@@ -228,6 +228,7 @@ The ones you'll use most. All of them, by topic, are in [flags](docs/en/flags.md
 | Subdomains on a specific port | `sudo palantir 10.129.21.27 --port 8080 --vhost example.htb` |
 | Factory credentials only | `sudo palantir 10.129.21.27 --default-creds` |
 | Every web scanner | `sudo palantir 10.129.21.27 --nikto --cms-scan --crawl --nuclei` |
+| The same, one at a time, on a fragile target | `sudo palantir 10.129.21.27 --nikto --nuclei --web-sequential` |
 | Less noise, going through Burp | `sudo palantir 10.129.21.27 --stealth --proxy http://127.0.0.1:8080` |
 | To compare two scans | `palantir --diff OLD NEW` |
 

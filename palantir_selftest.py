@@ -8459,6 +8459,10 @@ def _selftest_impl():
     assert _parse_nikto_items("+ 8001 requests: 0 errors and 17 items reported on the remote host") == 17  # formato real de nikto 2.6.1 (operador)
     assert _parse_nikto_items("+ 1 requests: 0 error and 1 item reported on the remote host") == 1          # singular, por si acaso
     assert _parse_nikto_items("") == 0 and _parse_nikto_items("sin línea resumen") == 0
+    # cortado antes de su línea resumen: cuentan los ítems ya impresos (formato 2.6 y 2.5), no «0»
+    assert _parse_nikto_items("+ Target IP: 1.2.3.4\n+ Server: Apache\n+ [000434] /: TRACE\n+ [013587] /: header\n") == 2
+    assert _parse_nikto_items("+ Server: Apache\n+ /: The X-Frame-Options header\n+ /icons/: listing\n"
+                              "+ GET /x.php: interesante\n+ No CGI Directories found\n") == 3
     # TRACE/XST: señal NUEVA que ningún otro check de palantir cubre (a diferencia de
     # /server-status, /icons/ o cabeceras, que palantir ya comprueba por su cuenta).
     assert _nikto_trace_xst(
@@ -8544,61 +8548,85 @@ def _selftest_impl():
         "+ 8001 requests: 0 errors and 17 items reported on the remote host\n"
         "+ End Time:           2026-11-24 22:52:05 (GMT1) (55 seconds)\n"
     )
-    _real_have_nk, _real_rc_nk, _real_nikto_g = globals()["have"], run_capture, globals()["NIKTO"]
-    globals()["have"] = lambda name: name == "nikto"
-    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, _real_nikto_out)
-    globals()["NIKTO"] = True
-    try:
-        _nres = _fp("web", "Web http://:80", [80])
-        fp_web_slow("192.168.1.208", {"port": 80, "name": "http", "tunnel": ""}, _nres, "", {}, False)
-    finally:
-        globals()["have"], globals()["run_capture"], globals()["NIKTO"] = _real_have_nk, _real_rc_nk, _real_nikto_g
+
+    import io as _wio
+
+    _NU_END = '{"duration":"0:00:01","errors":"0","percent":"100","requests":"90","startedAt":"x"}'     # el resumen de -stats-json
+
+    def _web_gaps(fp):
+        """Los escáneres de ese footprint que NO terminaron (lo mismo que recoge el ledger de cobertura)."""
+        return [t for _s, t in fp["findings"] if _WEB_GAP_RE.match(t)]
+
+    def _web_scan_all(tools, salidas, whatweb="", seeds=None, serial=True):
+        """Pasa la Fase 5e de verdad (cola, hilos, volcado) sobre un web :80 con las herramientas simuladas:
+        salidas = {herramienta: texto | (rc, texto, por qué se cortó)}. → (footprint, _WebScans, comandos)"""
+        cmds = []
+
+        def _fake_scanner(cmd, timeout, log, job):
+            cmds.append(cmd)
+            o = salidas[cmd[0]]
+            rc, txt, why = o if isinstance(o, tuple) else (0, o, "")
+            txt += f"\n{_NU_END}" if cmd[0] == "nuclei" and isinstance(o, str) else ""
+            Path(log).write_text(txt)
+            return rc, txt.strip(), why
+        fakes = {"have": lambda name: name in tools, "_run_scanner": _fake_scanner, "_chrome_bin": lambda: None,
+                 "_http_get": lambda u, timeout=8, method="GET", **kw: (200, {"allow": "GET, POST"}, ""),
+                 "NIKTO": True, "NUCLEI": True, "CRAWL": True, "CMS_SCAN": True}
+        saved = {k: globals()[k] for k in fakes}
+        globals().update(fakes)
+        fps, ports = [_fp("web", "Web http://:80", [80])], [{"port": 80, "name": "http", "tunnel": ""}]
+        try:
+            with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(_wio.StringIO()):
+                scans = _WebScans(td, serial=serial)
+                try:
+                    footprint_web_slow(scans, "192.168.1.208", ports, fps, {80: whatweb}, None, {80: seeds or []})
+                    scans.join()
+                    scans.merge(fps, td, "192.168.1.208")
+                finally:
+                    scans.close()
+        finally:
+            globals().update(saved)
+        return fps[0], scans, cmds
+    _nres, _nscans, _ncmds = _web_scan_all({"nikto"}, {"nikto": _real_nikto_out})
     assert any(s == "media" and "Nikto 80: 17 ítem(s) reportados" in t for s, t in _nres["findings"]), _nres["findings"]
     assert any(s == "alta" and "HTTP TRACE" in t and "XST" in t for s, t in _nres["findings"]), _nres["findings"]
     assert any("curl -X TRACE" in n for n in _nres["next"]), _nres["next"]
+    assert _web_gaps(_nres) == []
+    assert sorted(set(_nres["missing"])) == ["katana", "nuclei"], _nres["missing"]
+    # examen: ni prueba de contraseñas por defecto (149 en 30 s ante un 401) ni PUT/DELETE; se sugieren a mano
+    assert "@@DEFAULT;-auth;-put_del_test" in _ncmds[0] and any("PUT/DELETE" in n for n in _nres["next"])
 
-    # Troceo de fp_web_slow (refactor interno, sin cambio de comportamiento): las 4 fases
-    # opt-in (--nikto/--nuclei/--cms-scan/--crawl) ahora son helpers aparte
-    # (_fp_web_nikto/_fp_web_nuclei/_fp_web_cms/_fp_web_crawl). Integración con las 4 ACTIVAS
-    # A LA VEZ, confirmando que fp_web_slow las encadena todas igual que antes del split.
-    _real_have_4, _real_rc_4, _real_hget_4 = globals()["have"], run_capture, globals()["_http_get"]
-    _real_n4, _real_c4, _real_cms4 = globals()["NUCLEI"], globals()["CRAWL"], globals()["CMS_SCAN"]
+    # Los 4 escáneres a la vez: cada uno en su footprint privado y volcados en orden fijo (nikto, nuclei,
+    # CMS, katana), acabe quien acabe antes.
     _nuclei_jsonl4 = json.dumps({"template-id": "CVE-2021-9999",
                                  "info": {"name": "RCE demo", "severity": "critical"}, "matched-at": "http://x/"})
     _wp_json4 = json.dumps({
         "version": {"number": "6.4.2", "vulnerabilities": [{"title": "X"}]},
         "plugins": {}, "themes": {}, "users": {"admin": {}},
+        "main_theme": {"slug": "astra", "vulnerabilities": [{"title": "T"}]},
+        "config_backups": {"http://192.168.1.208/wp-config.php.bak": {"found_by": "Direct Access"}},
+        "db_exports": {"http://192.168.1.208/backup.sql": {}},
     })
     _katana_jsonl4 = json.dumps({"request": {"endpoint": "http://192.168.1.208/"}, "response": {"status_code": 200}})
-
-    def _fake_run_capture4(cmd, timeout=None, **kw):
-        exe = cmd[0]
-        if exe == "nikto":
-            return 0, _real_nikto_out
-        if exe == "nuclei":
-            return 0, _nuclei_jsonl4
-        if exe == "wpscan":
-            return 0, _wp_json4
-        if exe == "katana":
-            return 0, _katana_jsonl4
-        return 1, ""
-
-    globals()["have"] = lambda name: name in ("nikto", "nuclei", "wpscan", "katana")
-    globals()["run_capture"] = _fake_run_capture4
-    globals()["_http_get"] = lambda u, timeout=8, method="GET", **kw: (200, {"allow": "GET, POST"}, "")
-    globals()["NIKTO"], globals()["NUCLEI"], globals()["CRAWL"], globals()["CMS_SCAN"] = True, True, True, True
-    try:
-        _nres4 = _fp("web", "Web http://:80", [80])
-        fp_web_slow("192.168.1.208", {"port": 80, "name": "http", "tunnel": ""}, _nres4,
-                    "HTTPServer[Apache], WordPress[6.4.2], PHP[8.1]", {}, False)
-    finally:
-        globals()["have"], globals()["run_capture"], globals()["_http_get"] = _real_have_4, _real_rc_4, _real_hget_4
-        globals()["NUCLEI"], globals()["CRAWL"], globals()["CMS_SCAN"] = _real_n4, _real_c4, _real_cms4
-        globals()["NIKTO"] = _real_nikto_g
+    _out4 = {"nikto": _real_nikto_out, "nuclei": _nuclei_jsonl4, "wpscan": _wp_json4, "katana": _katana_jsonl4}
+    for _ser4 in (True, False):
+        _nres4, _scans4, _cmds4 = _web_scan_all(set(_out4), _out4, "HTTPServer[Apache], WordPress[6.4.2], PHP[8.1]",
+                                                seeds=["http://192.168.1.208:80/cgi-bin/"], serial=_ser4)
+        assert _web_gaps(_nres4) == [], _web_gaps(_nres4)
+        assert [st["cmd"].split()[0] for st in _nres4["steps"]] == ["nikto", "nuclei", "wpscan", "katana"] and all(st["ok"] for st in _nres4["steps"])
+        assert sorted(c[0] for c in _cmds4) == ["katana", "nikto", "nuclei", "wpscan"]
+        # nuclei y katana: UNA pasada, sobre la raíz y lo que descubrió ffuf; los otros dos, solo la raíz
+        assert ["/cgi-bin/" in st["cmd"] for st in _nres4["steps"]] == [False, True, False, True]
+        assert all(c.count("-u") == 2 for c in _cmds4 if c[0] in ("nuclei", "katana")), _cmds4
+        assert sum("CVE-2021-9999" in t for _s, t in _nres4["findings"]) == 1, _nres4["findings"]
+        assert sum("Katana 80: 1 URL" in t for _s, t in _nres4["findings"]) == 1, _nres4["findings"]
+    # wpscan: backups de wp-config, volcados y el tema activo venían en el JSON y no se leían
+    for _want4 in ("wp-config.php.bak", "backup.sql", "2 vulnerabilidad(es)"):
+        assert any(s == "alta" and _want4 in t for s, t in _nres4["findings"]), (_want4, _nres4["findings"])
     _t4 = [t for _s, t in _nres4["findings"]]
     assert any("Nikto 80" in t for t in _t4), _t4                            # _fp_web_nikto
     assert any("Nuclei 80" in t and "CVE-2021-9999" in t for t in _t4), _t4   # _fp_web_nuclei
-    assert any("WPScan 80" in t for t in _t4), _t4                           # _fp_web_cms
+    assert any("WPScan 80" in t for t in _t4), _t4                           # _fp_web_wpscan
     assert any("Katana 80" in t for t in _t4), _t4                           # _fp_web_crawl
 
     # --cms-scan: detección de CMS (puro) + parseo de wpscan -f json (tolerante a JSON roto)
@@ -8646,16 +8674,33 @@ def _selftest_impl():
     assert _wps_ab["aborted"].startswith("The URL supplied redirects") and _wps_ab["total_vulns"] == 0
     _wps_nt = _wpscan_summary(json.dumps({"vuln_api": {"error": "No WPScan API Token given"}, "plugins": {"a": {}}}))
     assert "API Token" in _wps_nt["vuln_api_error"]
-    _wps_nt_f = _nres_wp = _fp("web", "Web", [80])
-    _real_have_wp, _real_rc_wp, _real_cms_wp = globals()["have"], run_capture, globals()["CMS_SCAN"]
-    globals()["have"] = lambda name: name == "wpscan"
-    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, json.dumps({"scan_aborted": "redirects to http://box.htb/"}))
-    globals()["CMS_SCAN"] = True
-    try:
-        _fp_web_cms(_nres_wp, "http://10.0.0.1:80/", 80, "WordPress[6.4]")
-    finally:
-        globals()["have"], globals()["run_capture"], globals()["CMS_SCAN"] = _real_have_wp, _real_rc_wp, _real_cms_wp
-    assert any("WPScan 80: ABORTADO" in t for _s, t in _wps_nt_f["findings"]), _wps_nt_f["findings"]
+    _wps_nt_f, _wps_scans, _ = _web_scan_all({"wpscan"}, {"wpscan": (4, json.dumps({"scan_aborted": "redirects to http://box.htb/"}), "")},
+                                             "WordPress[6.4]")
+    assert _wps_scans.merged and any("WPScan 80: ABORTADO" in t for _s, t in _wps_nt_f["findings"]), _wps_nt_f["findings"]
+    assert any("ABORTADO" in t for t in _web_gaps(_wps_nt_f))
+    # un escáner cortado o caído NO es «limpio»: se dice en su hallazgo y en el ledger de cobertura
+    for _tool, _o, _want in (
+            ("nikto", (None, "+ [000434] /: TRACE\n+ [013587] /: header", "cortado a los 1200 s"), "Nikto 80: PARCIAL (cortado a los 1200 s)"),
+            ("nikto", "+ [1] /a: x\n+ Scan terminated: 0 errors and 8 items reported on the remote host", "Nikto 80: PARCIAL (nikto se cortó solo"),
+            ("nikto", (0, "+ 0 host(s) tested", ""), "Nikto 80: NO se pudo comprobar (salió sin su resumen final: +"),
+            ("nuclei", (0, "{broken json", ""), "Nuclei 80: NO se pudo comprobar (salió sin su resumen final"),
+            ("nuclei", (0, _NU_END.replace('"errors":"0"', '"errors":"60"'), ""), "Nuclei 80: PARCIAL (más del 10 % de sus peticiones fallaron"),
+            ("nuclei", (1, "", ""), "Nuclei 80: NO se pudo comprobar (código 1"),
+            ("nuclei", (None, _nuclei_jsonl4, "cortado a los 1800 s"), "Nuclei 80: PARCIAL"),
+            ("nuclei", (1, "Could not run nuclei: no templates provided for scan", ""), "nuclei no tiene plantillas"),
+            ("wpscan", (None, '{"version": {"number"', "cortado a los 600 s"), "WPScan 80: PARCIAL"),
+            ("wpscan", "{roto", "WPScan 80: NO se pudo comprobar (no devolvió un JSON: {roto)"),
+            # salir con 0 diciendo tonterías, o nada, no es haber comprobado algo
+            ("joomscan", "Segmentation fault??", "JoomScan 80: NO se pudo comprobar"),
+            ("joomscan", "Processing http://x/ ...\n[+] Detecting Joomla Version\n[++] The target is not alive!", "JoomScan 80: NO se pudo comprobar"),
+            ("droopescan", "", "droopescan 80: NO se pudo comprobar"),
+            ("katana", "", "Katana 80: NO se pudo comprobar")):
+        _pf, _ps, _ = _web_scan_all({_tool}, {_tool: _o}, {"joomscan": "Joomla", "droopescan": "Drupal"}.get(_tool, "WordPress[6.4]"))
+        assert _tool not in [st["cmd"].split()[0] for st in _pf["steps"] if st["ok"]], (_tool, _pf["steps"])   # ni ✓ en el paso
+        assert any(s == "media" and _want in t for s, t in _pf["findings"]), (_want, _pf["findings"])
+        assert len(_web_gaps(_pf)) == 1 and not any(x in t for x in ("(código 0", "código s", "código n") for t in _web_gaps(_pf)), _web_gaps(_pf)
+        if "1200 s" in _want:
+            assert any("Nikto 80: 2 ítem(s)" in t for _s, t in _pf["findings"]), _pf["findings"]
     # joomscan: la cabecera '[+] Core Joomla Vulnerability' sale SIEMPRE; solo cuentan CVE/EDB reales
     # (OWASP/joomscan exploit/verexploit.pl: dprint + fprint 'Target Joomla core is not vulnerable')
     _js_clean = ("[+] Core Joomla Vulnerability\n[++] Target Joomla core is not vulnerable\n"
@@ -8679,14 +8724,9 @@ def _selftest_impl():
     # IDOR secuencial: el comando sugerido sustituye el valor por "$i" (antes iteraba sobre una URL fija)
     _idu = _idor_seq_url({"url": "http://x/api/user?id=42&v=1", "param": "id", "value": "42"})
     assert _idu == "'http://x/api/user?id='\"$i\"'&v=1'", _idu
-    # whatweb → CVE de versión NO depende del crawl: fp_web_slow lo hace sin --crawl
+    # whatweb → CVE de versión: sin red, no depende de que se lance ningún escáner
     _nres_bc = _fp("web", "Web", [80])
-    _real_have_bc = globals()["have"]
-    globals()["have"] = lambda name: False
-    try:
-        fp_web_slow("10.0.0.1", {"port": 80, "name": "http", "tunnel": ""}, _nres_bc, "ProFTPD 1.3.5", {}, False)
-    finally:
-        globals()["have"] = _real_have_bc
+    _web_banner_cves([_nres_bc], {80: "ProFTPD 1.3.5"})
     assert any("CVE-2015-3306" in t for _s, t in _nres_bc["findings"]), _nres_bc["findings"]
     # Fase 7b: el Ctrl-C de la Fase 6 deja _FUZZ_STOP puesto; run_one lo limpia antes de la 7b
     import inspect as _insp
@@ -8984,7 +9024,7 @@ def _selftest_impl():
     assert any(h["param"] == "uid" and h["value_type"] == "seq" for h in _idor)
     assert not any(h["param"] == "foo" for h in _idor)
     # BUG-fix (regresión): la regex NO debe tener grupos de captura → findall devuelve strings
-    # PLANOS (no tuplas). El call-site real (fp_web_slow) hace ", ".join(builders) y petaba con
+    # PLANOS (no tuplas). El call-site real (_fp_web_crawl) hace ", ".join(builders) y petaba con
     # TypeError cuando builders era lista de tuplas; aquí replicamos ese join.
     _bld_all = [b for h in _idor for b in h.get("builders", [])]
     assert _bld_all and all(isinstance(b, str) for b in _bld_all), _bld_all
@@ -10554,7 +10594,7 @@ def _selftest_impl():
     _dummy_fp = [_fp("web", "Web http://:80", [80])]
     _dummy_fp[0]["findings"].append(("info", "marcador — no debe tocarse"))
     _before = json.dumps(_dummy_fp)
-    footprint_web_slow("10.0.0.1", [{"port": 80}], _dummy_fp, {}, {}, False, hostname=None)
+    footprint_web_slow(None, "10.0.0.1", [{"port": 80}], _dummy_fp, {})
     assert json.dumps(_dummy_fp) == _before   # ni un finding/step tocado
     globals()["NIKTO"], globals()["NUCLEI"], globals()["CMS_SCAN"], globals()["CRAWL"] = _ns, _nn, _nc, _nr
 
@@ -10567,6 +10607,10 @@ def _selftest_impl():
     _TLS.tag = ""
     tg.write("plano\n")
     assert real.getvalue() == "[X] uno\n[X] dos\nplano\n", real.getvalue()
+    tg.write("a medi")                       # otro hilo no se cuela en mitad de una línea
+    _tt = threading.Thread(target=tg.write, args=("de fondo\n",)); _tt.start(); _tt.join()
+    tg.write("as\n"); tg.write("¿pregunta? "); tg.flush()
+    assert real.getvalue().endswith("plano\nde fondo\na medias\n¿pregunta? "), real.getvalue()
     d1, d2 = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
     def _wlog(d, msg):
         _set_commands_log(d / "commands.log"); _log(msg)
@@ -10856,7 +10900,7 @@ def _selftest_impl():
     # _norm_fp: rellena claves que faltan en footprints reutilizados (--resume de json viejo) sin pisar las que hay
     _nf = _norm_fp({"proto": "ftp"})
     assert _nf["findings"] == [] and _nf["next"] == [] and _nf["steps"] == [] and _nf["title"] == "FTP"
-    assert _norm_fp({"proto": "smb", "findings": [["alta", "x"]], "title": "SMB"})["findings"] == [["alta", "x"]]
+    assert _norm_fp({"proto": "smb", "findings": [["alta", "x"]], "title": "SMB"})["findings"] == [("alta", "x")]   # tuplas: deduplican con las recién hechas
 
     # _merge_creds_provided_footprint: ACUMULA credenciales aportadas entre --resume en vez de
     # perder las de antes — bug real: un --resume nunca recargaba _phase=="creds_provided" del
@@ -13922,6 +13966,7 @@ def _selftest_impl():
             "primary_web_ports": lambda ip_, webs, hn=(): (webs, {}, []),
             "footprint_services": lambda *a, **k: ([web_fp()], {80: "Apache PHP"}),
             "footprint_web_slow": lambda *a, **k: None,
+            "_resolves": lambda name: True,
             "vuln_search": lambda *a, **k: [],
             "render_vulns": lambda *a, **k: None,
             "creds_check": lambda *a, **k: [],
@@ -13938,7 +13983,7 @@ def _selftest_impl():
             "is_root": lambda: False,
         }
         fakes.update(over or {})
-        flags = {"RESUME": args.resume, "NIKTO": args.nikto, "NUCLEI": args.nuclei, "CRAWL": args.crawl,
+        flags = {"RESUME": args.resume, "WEB_SEQUENTIAL": args.web_sequential, "NIKTO": args.nikto, "NUCLEI": args.nuclei, "CRAWL": args.crawl,
                  "CMS_SCAN": args.cms_scan, "CONNECT": bool(args.connect or args.tunnel),
                  "TUNNEL": args.tunnel,
                  "SPRAY_PASSWORDS": [x for x in (args.spray or "").split(",") if x] or None}
@@ -14523,18 +14568,19 @@ def _selftest_impl():
         assert _seen12 == [False, _want], (_txt12, _seen12)
 
     # ── Argumentos (A1–A11) ──
-    def _run_main(argv, rc=(), live=None):
+    def _run_main(argv, rc=(), live=None, over=None):
         seen, out = [], _ion.StringIO()
 
         def _guarded(tip, tname, args, folder=None):
             seen.append((tip, args))
             return True
         fakes = {"_load_rc_args": lambda *a: list(rc), "preflight": lambda *a, **k: True, "_run_one_guarded": _guarded,
-                 "write_index": lambda *a: None, "host_discovery": lambda *a, **k: live, "is_root": lambda: True}
+                 "write_index": lambda *a: None, "host_discovery": lambda *a, **k: live, "is_root": lambda: True,
+                 **(over or {})}
         saved = {n: globals()[n] for n in list(fakes) + [
             "RESUME", "SNMP_WORDLIST", "NIKTO", "CMS_SCAN", "CRAWL", "CONNECT", "NUCLEI", "SPIDER", "SPIDER_PATTERN",
             "TUNNEL", "USERENUM_WORDLIST", "NO_USERENUM", "SPRAY_PASSWORDS", "SHOW_SECRETS", "VERBOSE", "LOOT",
-            "LOOT_MAX_MB", "FUZZ_BUDGET_S"]}
+            "LOOT_MAX_MB", "FUZZ_BUDGET_S", "WEB_SEQUENTIAL"]}
         secrets_before, real_argv, real_which = set(_INFLIGHT_SECRETS), sys.argv, shutil.which
         globals().update(fakes)
         sys.argv = ["palantir"] + list(argv)
@@ -14606,6 +14652,399 @@ def _selftest_impl():
             _run_fake(_td, argv=_extra, over={"phase": lambda *a, _p=_phs, **k: _p.append(a[0]),
                                               "footprint_web_slow": lambda *a, **k: None})
         assert any("Fase 5e" in x for x in _phs) is _want, (_extra, _phs)
+
+    # ── Fase 5e: escáneres web en 2.º plano ──
+    # Con ejecutables de pega de verdad (procesos, señales, ficheros). Cada uno apunta cuándo corre.
+    def _alive(pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def _web_lab(scripts, timeout=None, serial=False, resume=False, td=None, grace=1.0, during=None, status=200, seeds=None,
+                 ports=(80,), cms="WordPress[6.4]", hay=None):
+        """Corre `scripts` ({herramienta: cuerpo sh}) contra webs de mentira → (footprint del primer puerto, _WebScans,
+        carpeta). during(scans, fps): lo que hace el hilo principal en vez de join(). status: lo que contesta la web, o una función."""
+        td = Path(td or tempfile.mkdtemp())
+        for name, body in scripts.items():
+            (td / name).write_text(f"#!/bin/sh\necho {name} >> {td}/lanzados\n{body}\n")
+            (td / name).chmod(0o755)
+        real_run = _run_scanner
+        fakes = {"have": hay or (lambda n: n in scripts), "_chrome_bin": lambda: None, "_nuclei_template_args": lambda: [],
+                 "_http_get": lambda u, **kw: (200, {}, ""), "WEB_SCAN_GRACE_S": grace, "WEB_HEALTH_RETRY_S": 0,
+                 "_web_status": status if callable(status) else lambda u: status,
+                 "_run_scanner": lambda cmd, t, log, job: real_run([str(td / cmd[0])] + cmd[1:], timeout or t, log, job),
+                 "NIKTO": True, "NUCLEI": True, "CRAWL": True, "CMS_SCAN": True}
+        saved = {k: globals()[k] for k in fakes}
+        globals().update(fakes)
+        fps, plist = [_fp("web", "Web", [p]) for p in ports], [{"port": p, "name": "http", "tunnel": ""} for p in ports]
+        try:
+            with contextlib.redirect_stdout(_wio.StringIO()):
+                scans = _WebScans(td, serial=serial, reuse=resume)
+                try:
+                    footprint_web_slow(scans, "127.0.0.1", plist, fps, {p: cms for p in ports}, None, {80: seeds or []})
+                    (during or (lambda sc, _f: sc.join()))(scans, fps)
+                    scans.merge(fps, td, "127.0.0.1")
+                finally:
+                    scans.close()
+        finally:
+            globals().update(saved)
+        return fps[0], scans, td
+    _NK_OK = "echo '+ [1] /a: x'; sleep 0.3; echo '+ 9 requests: 0 errors and 1 items reported on the remote host'"
+    _NU_HIT = """echo '{"template-id":"t1","info":{"name":"n","severity":"high"},"matched-at":"http://x/"}'"""
+    _NU_FIN = f"echo '{_NU_END}' >&2"
+    _NU_OK = f"{_NU_HIT}; sleep 0.3; {_NU_FIN}"
+    _KA_OK = """echo '{"request":{"endpoint":"http://127.0.0.1/"},"response":{"status_code":200}}'; sleep 0.3"""
+
+    def _span(sc, tool):
+        return next((j.t0, j.t1) for j in sc.jobs if j.tool == tool)
+    # a la vez: los tres se solapan (y nunca más del tope); en serie: ninguno
+    _wf, _ws, _wd = _web_lab({"nikto": _NK_OK, "nuclei": _NU_OK, "katana": _KA_OK, "wpscan": "sleep 0.3; echo '{}'"})
+    _sp = [_span(_ws, t) for t in ("nikto", "nuclei", "wpscan")]
+    assert max(a for a, _b in _sp) < min(b for _a, b in _sp), _sp
+    assert (_wd / "nuclei_80.log").read_text().startswith('{"template-id"') and _web_gaps(_wf) == [], _web_gaps(_wf)
+    # nikto usa una conexión: no ocupa sitio. Con 4 webs, sus 4 nikto no dejan esperando a nuclei; el resto respeta el tope
+    _wf, _ws, _ = _web_lab({"nikto": _NK_OK, "nuclei": _NU_OK, "wpscan": "sleep 0.1; echo '{}'"}, ports=(80, 81, 82, 83))
+    _nk4 = [j for j in _ws.jobs if j.tool == "nikto"]
+    assert len(_nk4) == 4 and max(j.t0 for j in _nk4) < min(j.t1 for j in _nk4) and _span(_ws, "nuclei")[0] < min(j.t1 for j in _nk4)
+    _resto = [j for j in _ws.jobs if j.tool != "nikto"]
+    assert max(sum(j.t0 <= k.t0 < j.t1 for j in _resto) for k in _resto) == WEB_SCANS_PER_TARGET
+    _wf, _ws, _ = _web_lab({"nikto": "echo '+ [1] /a: x'; sleep 0.1; echo '1 items reported on the remote host'",
+                            "nuclei": "sleep 0.1; " + _NU_FIN, "katana": _KA_OK.replace("0.3", "0.1")}, serial=True)
+    _sp = [_span(_ws, t) for t in ("nikto", "nuclei", "katana")]
+    assert _sp[0][1] <= _sp[1][0] and _sp[1][1] <= _sp[2][0], _sp
+
+    # --resume: lo terminado con el mismo comando no se repite; lo parcial o cambiado, sí
+    def _runs(td):
+        n = (td / "lanzados").read_text().split()
+        (td / "lanzados").write_text("")
+        return sorted(n)
+    _rs = {"nikto": _NK_OK.replace("0.3", "0"), "nuclei": "exit 3"}
+    _rf1, _, _rd = _web_lab(_rs)
+    assert _runs(_rd) == ["nikto", "nuclei"] and any("código 3" in t for t in _web_gaps(_rf1))
+    _rf2, _rs2, _ = _web_lab(_rs, resume=True, td=_rd)
+    assert _runs(_rd) == ["nuclei"] and next(j for j in _rs2.jobs if j.tool == "nikto").reused
+    assert [t for t in _rf1["findings"] if "Nikto" in t[1]] == [t for t in _rf2["findings"] if "Nikto" in t[1]]
+    (_rd / "nikto_80.log.done").write_text((_rd / "nikto_80.log.done").read_text().replace("-ask no", "-ask si"))
+    _web_lab(_rs, resume=True, td=_rd)
+    assert _runs(_rd) == ["nikto", "nuclei"]
+    _web_lab(_rs, td=_rd)                                                   # sin --resume no se reutiliza nada
+    assert _runs(_rd) == ["nikto", "nuclei"]
+    # la herramienta ya no está instalada, pero lo que dejó terminado sigue valiendo
+    _rf3, _rs3, _ = _web_lab(_rs, resume=True, td=_rd, hay=lambda n: False)
+    assert _runs(_rd) == [] and any("Nikto 80: 1 ítem" in t for _s, t in _rf3["findings"]) and "nuclei" in _rf3["missing"]
+    # encolar los de la segunda tanda no vacía el log de los que ya están escribiendo
+    _lg5 = _WebScans(tempfile.mkdtemp())
+    _lg5.log_of("nikto", 80).write_text("+ item")
+    assert _lg5.log_of("nikto", 80).read_text() == "+ item"
+    # un run SIN --resume (quizá ya es otra máquina en esa IP) invalida lo de TODOS, también lo que no pide
+    _WebScans(_rd)
+    _web_lab(_rs, resume=True, td=_rd)
+    assert _runs(_rd) == ["nikto", "nuclei"]
+
+    # con --web-sequential nuclei va URL a URL, y eso no obliga a repetir el que ya terminó en paralelo
+    _bf, _, _bd = _web_lab({"nuclei": _NU_OK})
+    assert _runs(_bd) == ["nuclei"] and not any("-bs 1" in s["cmd"] for s in _bf["steps"])
+    _bf, _, _ = _web_lab({"nuclei": _NU_OK}, serial=True, resume=True, td=_bd)
+    assert _runs(_bd) == [] and any("-bs 1" in s["cmd"] for s in _bf["steps"])
+    # un nuclei viejo no conoce -rld: se repite sin él, y del intento fallido no queda rastro
+    _of, _, _od = _web_lab({"nuclei": "case \"$*\" in *-rld*) echo 'flag provided but not defined: -rld' >&2; exit 2;; esac; "
+                                      + _NU_OK})
+    assert _runs(_od) == ["nuclei"] * 2 and _web_gaps(_of) == [] and len(_of["steps"]) == 1 and len(_of["findings"]) == 2, _of
+
+    # timeout: se corta el GRUPO entero (también el hijo que deja colgando) y cuenta lo ya impreso
+    _tf, _ts, _tdir = _web_lab({"nikto": "sleep 60 & echo $! > \"$(dirname \"$0\")/hijo\"; echo '+ [1] /a: x'; echo '+ [2] /b: y'; wait; sleep 60"},
+                               timeout=0.3)
+    assert any("Nikto 80: 2 ítem(s)" in t for _s, t in _tf["findings"]), _tf["findings"]
+    assert any("Nikto 80: PARCIAL (cortado a los 0.3 s)" in t for _s, t in _tf["findings"]) and len(_web_gaps(_tf)) == 1
+    assert not _alive((_tdir / "hijo").read_text().strip()) and not (_tdir / "nikto_80.log.done").exists()
+
+    # Ctrl-C esperando a los escáneres: los corta (aunque ignoren SIGINT), conserva lo suyo y el run sigue;
+    # el segundo aborta. Van en otra sesión: el Ctrl-C del terminal que corta ffuf no les llega.
+    _pids = []
+
+    def _ctrl_c(scans, fps):
+        end = time.monotonic() + 5
+        while time.monotonic() < end and not all(j.proc and j.log.stat().st_size for j in scans.jobs):
+            time.sleep(0.01)
+        _pids.extend(j.proc.pid for j in scans.jobs)
+        assert all(os.getsid(p) == p for p in _pids)
+        vista = scans.view(fps)                       # informe en vivo: lo que llevan, sin tocar lo real
+        assert any("Nikto 80: 1 ítem" in t for _s, t in vista[0]["findings"]) and fps[0]["findings"] == []
+        assert any("Nuclei 80: en curso" in t for _s, t in vista[0]["findings"]), vista[0]["findings"]
+        real_wait, veces = scans._wait, []
+
+        def _w(timeout=None):
+            veces.append(1)
+            if len(veces) == 1:
+                raise KeyboardInterrupt
+            return real_wait(timeout)
+        scans._wait = _w
+        scans.join()
+        veces.clear()
+        try:
+            scans.join()
+            raise AssertionError("el segundo Ctrl-C tiene que abortar")
+        except KeyboardInterrupt:
+            pass
+    _cf, _cs, _ = _web_lab({"nikto": "trap '' INT; echo '+ [1] /a: x'; sleep 60", "nuclei": _NU_HIT + "; sleep 60"},
+                           during=_ctrl_c, grace=0.2)
+    assert any("Nikto 80: PARCIAL (cortado con Ctrl-C)" in t for _s, t in _cf["findings"]), _cf["findings"]
+    assert any("[high] t1" in t for _s, t in _cf["findings"]) and len(_web_gaps(_cf)) == 2
+    assert len(_pids) == 2 and not any(_alive(p) for p in _pids)
+
+    # salida brusca (SIGTERM/atexit): ni un proceso vivo
+    def _brusca(scans, _fps):
+        while not all(j.proc for j in scans.jobs):
+            time.sleep(0.01)
+        _pids[:] = [j.proc.pid for j in scans.jobs]
+        _kill_web_scans()
+        scans._wait(3)
+        assert not any(_alive(p) for p in _pids)
+    _web_lab({"nikto": "trap '' INT TERM; sleep 60"}, during=_brusca)
+
+    # señales de verdad, en un proceso hijo: Ctrl-Z para también a los escáneres, «fg» los reanuda y Ctrl-\\ no los deja huérfanos
+    def _estado(pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            return "-"
+
+    def _espera(cond, s=5.0):
+        end = time.monotonic() + s
+        while not cond() and time.monotonic() < end:
+            time.sleep(0.01)
+        return cond()
+    if Path("/proc/self/stat").exists():
+        import warnings
+        _sigs = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGTSTP)
+        _pidf = Path(tempfile.mkdtemp()) / "pid"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)            # fork con hilos: el hijo solo usa los suyos
+            _hijo = os.fork()
+        if _hijo == 0:
+            try:
+                import resource
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                os.setpgid(0, 0)
+                for _sg in _sigs:
+                    signal.signal(_sg, signal.SIG_DFL)
+                _install_exit_guards()
+
+                def _apunta(scans, _fps):
+                    while not all(j.proc for j in scans.jobs):
+                        time.sleep(0.01)
+                    _pidf.with_suffix(".tmp").write_text(str(scans.jobs[0].proc.pid))
+                    _pidf.with_suffix(".tmp").rename(_pidf)
+                    time.sleep(60)
+                _web_lab({"nikto": "while :; do sleep 0.05; done"}, during=_apunta)
+            finally:
+                os._exit(99)
+        try:
+            assert _espera(_pidf.exists)
+            _esc = int(_pidf.read_text())
+            os.kill(_hijo, signal.SIGTSTP)
+            assert _espera(lambda: _estado(_hijo) == "T" and _estado(_esc) == "T"), (_estado(_hijo), _estado(_esc))
+            os.kill(_hijo, signal.SIGCONT)
+            assert _espera(lambda: _estado(_hijo) in "SR" and _estado(_esc) in "SR"), (_estado(_hijo), _estado(_esc))
+            os.kill(_hijo, signal.SIGQUIT)
+            assert _espera(lambda: _estado(_hijo) == "Z")
+            assert os.waitstatus_to_exitcode(os.waitpid(_hijo, 0)[1]) == -signal.SIGQUIT
+            assert _espera(lambda: not _alive(_esc))
+        finally:
+            with contextlib.suppress(OSError):
+                os.kill(_hijo, signal.SIGKILL)
+
+    # --jobs con más objetivos que hilos: Ctrl-C no abre ni un objetivo más, y un segundo Ctrl-C no espera a nadie
+    def _jobs_ctrl_c(n_ctrl_c, cuerpo):
+        td, vistos, pids = Path(tempfile.mkdtemp()), [], []
+        (td / "nikto").write_text(f"#!/bin/sh\n{cuerpo}\n")
+        (td / "nikto").chmod(0o755)
+
+        def _objetivo(tip, tname, args, folder=None):
+            vistos.append(tip)
+            (td / tip).mkdir()
+            scans = _WebScans(td / tip)
+            try:
+                scans.add("nikto", 80, "http://x/", lambda j: j.scan([str(td / "nikto")], 60, lambda *a: _scan_gap(*a[1:], False), "")[0])
+                scans.join()
+                pids.append((scans.why, _web_gaps(scans.jobs[0].fp)))
+            finally:
+                scans.close()
+            return True
+
+        def _pulsa():
+            _espera(lambda: len(_WEB_ACTIVE) == 2 and all(j.proc for sc in list(_WEB_ACTIVE) for j in sc.jobs))
+            for _ in range(n_ctrl_c):
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(0.15)
+        threading.Thread(target=_pulsa, daemon=True).start()
+        t0 = time.monotonic()
+        try:
+            code, _s, _t = _run_main(["10.0.0.1-6", "--jobs", "2", "--no-sweep", "--nikto", "-o", str(td)],
+                                     over={"_run_one_guarded": _objetivo, "_web_status": lambda u: 200, "WEB_SCAN_GRACE_S": 6})
+            assert _espera(lambda: len(pids) == len(vistos))
+        finally:
+            for ev in (_ABORT, _WEB_ABORT, _FUZZ_STOP):
+                ev.clear()
+        return code, sorted(vistos), pids, time.monotonic() - t0
+    for _n5, _body5 in ((1, "exec sleep 60"), (2, "trap '' INT; sleep 60")):
+        _code5, _vis5, _pj5, _dt5 = _jobs_ctrl_c(_n5, _body5)
+        assert _code5 == 130 and _vis5 == ["10.0.0.1", "10.0.0.2"] and _dt5 < 4, (_n5, _code5, _vis5, _dt5)
+        assert all(w == "cortado con Ctrl-C" and "PARCIAL (cortado con Ctrl-C)" in g[0] for w, g in _pj5), _pj5
+
+    # la web se cae o se satura: antes, durante o después de cada escáner, también en serie. Aunque la herramienta salga con 0
+    # y sin hallazgos no es «limpio», y --resume lo repite. Un sitio que SIEMPRE da 503 no está caído.
+    for _ser5 in (False, True):
+        for _st5, _lanza, _gap5 in (([None], False, "NO se lanzó (la web DEJÓ DE RESPONDER"),
+                                    ([200, None], True, "PARCIAL (la web DEJÓ DE RESPONDER"),
+                                    ([200, 503], True, "PARCIAL (la web DEJÓ DE RESPONDER"),
+                                    ([200, 0], True, "PARCIAL (la web DEJÓ DE RESPONDER"),
+                                    ([503], True, None), ([0], True, None)):
+            _df, _, _dd = _web_lab({"nuclei": _NU_FIN}, status=lambda u, _q=list(_st5): _q.pop(0) if len(_q) > 1 else _q[0], serial=_ser5)
+            assert (_dd / "lanzados").exists() == _lanza and (_dd / "nuclei_80.log.done").exists() == (_gap5 is None), (_ser5, _gap5)
+            assert (_gap5 is None and _web_gaps(_df) == []) or _gap5 in _web_gaps(_df)[0], (_ser5, _gap5, _df["findings"])
+
+    def _cae(scans, _fps):                            # durante: lo ve el vigilante aunque luego se recupere
+        while not all(j.proc for j in scans.jobs):
+            time.sleep(0.01)
+        _web_ok[0] = None
+        scans._probe(scans.jobs)
+        _web_ok[0] = 200
+        scans._wait()
+    _web_ok: list = [200]
+    _df, _, _dd = _web_lab({"nikto": _NK_OK}, during=_cae, status=lambda u: _web_ok[0])
+    assert "Nikto 80: PARCIAL (la web DEJÓ DE RESPONDER" in _web_gaps(_df)[0] and any("Nikto 80: 1 ítem" in t for _s, t in _df["findings"])
+
+    # lo que un escáner aportó se conserva ENTERO en --resume, se sustituye si se repite y no se pierde si el nuevo intento falla
+    _p5 = _fp("web", "Web", [80])
+    _p5["findings"].append(("info", "HTTP: algo de fp_web_fast")); _p5["next"].append("a mano")
+    _src5 = {"findings": [("alta", "Upload form 80: http://x/up"), ("info", "Katana 80: 3 URL(s)")], "next": ["hydra x", "a mano"],
+             "steps": [{"cmd": "katana -u x", "ok": True, "output": "", "note": ""}], "_cmd_for": {"Upload form 80: http://x/up": ["curl x"]}}
+    _merge_tool(_p5, "katana", _src5, "")
+    _p5 = _norm_fp(json.loads(json.dumps(_fp_for_json(_p5))))              # ida y vuelta por findings.json
+    _n5 = _fp("web", "Web", [80])
+    _carry_web_findings([_n5], [_p5])
+    assert _n5["findings"] == _src5["findings"] and _n5["next"] == ["hydra x"] and len(_n5["steps"]) == 1, _n5
+    assert _n5["_cmd_for"] == _src5["_cmd_for"]
+    _merge_tool(_p5, "katana", _src5, "")                                  # repetido sobre lo recargado: ni un duplicado
+    assert len(_p5["findings"]) == 3 and _p5["next"] == ["a mano", "hydra x"] and len(_p5["steps"]) == 1, _p5
+    _fallo5 = {"findings": [("media", "Katana 80: NO se pudo comprobar (código -11: x)")], "next": [], "steps": [{"cmd": "katana -u x", "ok": False}]}
+    for _ in range(2):
+        _merge_tool(_p5, "katana", _fallo5, "NO se pudo comprobar (código -11: x)")
+    assert [t.split(":")[0] for _s, t in _p5["findings"]] == ["HTTP", "Upload form 80", "Katana 80", "Katana 80", "Katana 80"], _p5["findings"]
+    assert sum("de un run ANTERIOR" in t for _s, t in _p5["findings"]) == 1 and "hydra x" in _p5["next"]
+    # … y su hueco sigue en el ledger de cobertura aunque el --resume no repita ese escáner
+    _cov5 = _coverage_from_run(_build_argparser().parse_args(["h"]), [{"port": 80, "proto": "tcp", "name": "http", "product": "", "version": "", "scripts": {}}], [_p5])
+    assert any(s == "media" and "Katana 80: NO se pudo comprobar" in t for s, t in _cov5["findings"]), _cov5["findings"]
+    _merge_tool(_p5, "katana", {"findings": [], "next": [], "steps": []}, "")   # terminó y ya no hay nada: lo viejo se va
+    assert _p5["findings"] == [("info", "HTTP: algo de fp_web_fast")] and _p5["next"] == ["a mano"]
+
+    # si el que lee la salida («| tee») muere con el mismo Ctrl-C, escribir no revienta el run
+    class _Rota(_wio.StringIO):
+        def write(self, s):
+            raise BrokenPipeError
+        flush = write
+    _tr = _TaggedStdout(_Rota())
+    _tr.write("hola\n"); _tr.write("a medias"); _tr.flush()
+
+    # run_one entero: nikto arranca en plena Fase 5 (al acabar la web, sin esperar a los demás protocolos) y ffuf corre con
+    # él en marcha; nuclei, al acabar ffuf y con sus rutas. En serie, todo después.
+    _slow_real = footprint_web_slow
+    for _extra, _want in (([], ["nikto", "ffuf", "nuclei /admin/"]), (["--no-fuzz"], ["nikto", "nuclei"]),
+                          (["--stealth"], ["ffuf", "nikto", "nuclei /admin/"]), (["--web-sequential"], ["ffuf", "nikto", "nuclei /admin/"])):
+        _ev, _en_ffuf, _en_nikto, _par5 = [], threading.Event(), threading.Event(), not _extra
+
+        def _rs5(cmd, timeout, log, job, _ev=_ev, _en=_en_ffuf, _nk=_en_nikto, _par=_par5):
+            _ev.append(cmd[0] + (" /admin/" if any(c.endswith("/admin/") for c in cmd) else ""))
+            if cmd[0] == "nikto":
+                _nk.set()
+                assert not _par or _en.wait(5)        # no acaba hasta que ffuf esté corriendo: se solapan
+            Path(log).write_text("1 items reported on the remote host" if cmd[0] == "nikto" else _NU_END)
+            return 0, _read_scan_log(log), ""
+
+        def _fd5(*a, _ev=_ev, _en=_en_ffuf, **k):
+            _ev.append("ffuf"); _en.set()
+            return [{"path": "admin/", "status": 200, "length": 9}]
+
+        def _fs5(*a, _nk=_en_nikto, _par=_par5, on_web=None, **k):
+            _w5 = _fp("web", "Web", [80])
+            on_web([_w5], {80: ""})
+            assert not _par or _nk.wait(5)            # aquí seguirían SMB, LDAP…
+            return [_fp("smb", "SMB", [445]), _w5], {80: ""}
+        with tempfile.TemporaryDirectory() as _td:
+            _r, _b, _d = _run_fake(_td, argv=["--nikto", "--nuclei"] + _extra, over={
+                "footprint_web_slow": _slow_real, "_run_scanner": _rs5, "fuzz_dirs": _fd5, "_nuclei_template_args": lambda: [],
+                "footprint_services": _fs5, "_guarded": True, "_http_get": lambda u, **kw: (200, {}, "")})
+        assert (sorted(_ev) if "--no-fuzz" in _extra else _ev) == _want, (_extra, _ev)
+        assert any("Nikto 80: 1 ítem(s)" in t for t in _texts(_d)) and not any("en curso" in t for t in _texts(_d))
+    # la web se mira la PRIMERA (on_web lanza ahí los escáneres), aunque en el informe siga yendo al final
+    _ord5: list = []
+    _fk5 = {"fp_web_fast": lambda *a, **k: (_ord5.append("web"), (_fp("web", "Web", [80]), "ww"))[1],
+            "fp_smb": lambda *a, **k: (_ord5.append("smb"), _fp("smb", "SMB", [445]))[1]}
+    _sv5 = {k: globals()[k] for k in _fk5}
+    globals().update(_fk5)
+    try:
+        with contextlib.redirect_stdout(_wio.StringIO()):
+            _svc5 = [{"port": p, "proto": "tcp", "state": "open", "name": n, "product": "", "version": "", "extrainfo": "",
+                      "tunnel": "", "scripts": {}} for p, n in ((80, "http"), (445, "microsoft-ds"))]
+            _fps5, _ = footprint_services("10.0.0.1", _svc5, {}, None, False, [_svc5[0]],
+                                          on_web=lambda fps, cache: _ord5.append((fps[0]["proto"], cache[80])))
+    finally:
+        globals().update(_sv5)
+    assert _ord5 == ["web", ("web", "ww"), "smb"] and [f["proto"] for f in _fps5] == ["smb", "web"], (_ord5, _fps5)
+    # hostname que no resuelve: no se escanea a ciegas y se dice
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, argv=["--nikto", "--vhost", "x.htb"], over={"_resolves": lambda n: False, "footprint_web_slow": _boom})
+    assert any("'x.htb' no resuelve" in t for t in _texts(_d)), _texts(_d)
+    # abortar el run (Ctrl-C fuera de la espera): el informe parcial lleva lo que nikto ya había dicho
+    def _abort5(*a, **k):
+        while not _run5:
+            time.sleep(0.01)
+        raise KeyboardInterrupt
+    _run5: list = []
+
+    def _rs6(cmd, timeout, log, job):
+        Path(log).write_text("+ [1] /a: x")
+        _run5.append(1)
+        assert job.scans.stop.wait(5)
+        return None, _read_scan_log(log), job.scans.why
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, argv=["--nikto"], over={
+            "footprint_web_slow": _slow_real, "_run_scanner": _rs6, "creds_check": _abort5, "_guarded": True,
+            "_http_get": lambda u, **kw: (200, {}, "")})
+    assert _r == "Ctrl-C" and not _d["preliminary"], _r
+    assert any("Nikto 80: 1 ítem(s)" in t for t in _texts(_d)) and any("Nikto 80: PARCIAL (run interrumpido)" in t for t in _texts(_d))
+    assert not _WEB_ACTIVE
+
+    # katana con navegador cortado: se completa con el crawl estático y se JUNTAN los dos (antes se tiraba lo del navegador)
+    _kfull = [json.dumps({"request": {"endpoint": f"http://10.9.9.9/{x}"}, "response": {"status_code": 200}}) for x in "ab"]
+    _kcmds: list = []
+
+    def _rs7(cmd, timeout, log, job):
+        _kcmds.append("-headless" in cmd)
+        Path(log).write_text(_kfull[0] if _kcmds[-1] else _kfull[1])
+        return (None, _kfull[0], "cortado a los 300 s") if _kcmds[-1] else (0, _kfull[1], "")
+    with tempfile.TemporaryDirectory() as _td:
+        _r, _b, _d = _run_fake(_td, argv=["--crawl", "--no-fuzz"], over={
+            "footprint_web_slow": _slow_real, "_run_scanner": _rs7, "_chrome_bin": lambda: "/x/chrome", "_guarded": True,
+            "_http_get": lambda u, **kw: (200, {}, "")})
+    assert _kcmds == [True, False] and any("Katana 80: 2 URL(s)" in t for t in _texts(_d)), (_kcmds, _texts(_d))
+    assert any("Katana 80: PARCIAL (crawl con navegador" in t for t in _texts(_d)), _texts(_d)
+
+    # --resume con OTRO escáner no borra lo que encontró el del run anterior (aquí, uno de antes de by_tool)
+    _cw_old, _cw_new = _fp("web", "Web", [80]), _fp("web", "Web", [80])
+    _cw_old["findings"] = [("media", "Nikto 80: 3 ítem(s)"), ("info", "Nuclei 80: viejo"), ("alta", "ffuf 80: x")]
+    _step(_cw_old, "nikto -h http://x/", True, "salida")
+    _carry_web_findings([_cw_new], [_cw_old])
+    assert [t for _s, t in _cw_new["findings"]] == ["Nikto 80: 3 ítem(s)", "Nuclei 80: viejo", "ffuf 80: x"] and len(_cw_new["steps"]) == 1
+    # katana: 404 y peticiones fallidas no son endpoints; 'max depth reached' es un enlace real sin visitar
+    _k5 = _parse_katana_jsonl("\n".join(json.dumps(x) for x in (
+        {"request": {"endpoint": "http://x/admin/nope"}, "response": {"status_code": 404}},
+        {"request": {"endpoint": "http://x/caida"}, "error": "connection refused"},
+        {"request": {"endpoint": "http://x/ver.php?file=a"}, "error": "max depth reached"})), base_host="x")
+    assert _k5["urls"] == ["http://x/ver.php?file=a"] and _k5["seen"] == ["http://x/admin/nope"], _k5
+    assert any("--web-sequential no hace nada" in w for w in _arg_problems(_build_argparser().parse_args(["h", "--web-sequential"]))[1])
 
     # A11: la confirmación usa los jobs EFECTIVOS (--jobs 4 con un solo objetivo sí pregunta)
     _asked = []

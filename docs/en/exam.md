@@ -4,7 +4,7 @@
 
 By default `palantir` is pure enumeration — nmap/ffuf/footprinting/default credentials — **nothing is auto-exploited**, so it doesn't conflict with exam policies that ban automated exploitation (the kind that rules out Nessus/OpenVAS/Metasploit `autopwn`/sqlmap, none of which this tool uses or wraps).
 
-The one flag worth double-checking before an exam is **`--nuclei`** (opt-in, off by default): some community templates don't just detect, they run a full PoC — review which templates would run before using it in an exam, or skip it altogether.
+The one flag worth double-checking before an exam is **`--nuclei`** (opt-in, off by default): some community templates don't just detect, they run a full PoC — review which templates would run before using it in an exam, or skip it altogether. palantir leaves out its DoS, fuzzing, brute-force and default-login templates, and runs `nikto` without its default-password and PUT/DELETE tests; both are printed as commands for you to decide.
 
 The automatic SAM/LSA dump after a confirmed `(Pwn3d!)` (phase 5d) isn't "automated exploitation" either: it doesn't exploit any vulnerability, it just uses an admin credential **you already provided** to read secrets that same account can already see — the same technique as running `secretsdump.py`/crackmapexec by hand, standard lateral-movement material.
 
