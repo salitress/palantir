@@ -3483,11 +3483,41 @@ def _selftest_impl():
     assert _smbclient_auth("svc", "P@ss", domain="CORP") == ["-U", "CORP\\svc%P@ss"]
     assert _smbclient_auth("adm", "aad3b435b51404eeaad3b435b51404ee:" + "de" * 16, is_hash=True) \
         == ["-U", "adm%" + "de" * 16, "--pw-nt-hash"]
-    # _smbclient_auth use_krb=True: mismo '-U user%pass', con '-k' añadido (NTLM restringido en el
-    # DC, ver _kerberos_fallback — sin esto el looteo fallaba en silencio, "0 ficheros" en vez de error).
+    # _smbclient_auth use_krb=True: '-U user%pass' + '--realm=<DOM>' + '-k'. El '--realm' es el
+    # arreglo del bug reproducido en un DC de laboratorio (Samba AD, NTLM off) contra smbclient 4.23
+    # —el de un Kali al día—: SIN '--realm', '-U dom\\user%pass -k' aborta con NT_STATUS_INVALID_
+    # PARAMETER / 'Could not find a suitable mechtype in NEG_TOKEN_INIT' y el looteo salía con 0
+    # ficheros (operator-reported en vivo, HTB Voleur: el mismo comando SÍ listaba al añadir
+    # '--realm=voleur.htb' a mano). Samba 4.19 no lo exigía → el fallo depende de la versión.
+    assert _smbclient_auth("svc", "P@ss", domain="corp.lab", use_krb=True) \
+        == ["-U", "corp.lab\\svc%P@ss", "--realm=CORP.LAB", "-k"]
+    assert _smbclient_auth("adm", "aad3b435b51404eeaad3b435b51404ee:" + "de" * 16, is_hash=True,
+                           domain="corp.lab", use_krb=True) \
+        == ["-U", "corp.lab\\adm%" + "de" * 16, "--pw-nt-hash", "--realm=CORP.LAB", "-k"]
+    # use_krb sin dominio conocido (caso raro: NTLM restringido pero dominio aún sin confirmar):
+    # no se puede formar el realm → '-k' solo (mejor esfuerzo, igual que antes de este arreglo).
     assert _smbclient_auth("svc", "P@ss", use_krb=True) == ["-U", "svc%P@ss", "-k"]
-    assert _smbclient_auth("adm", "aad3b435b51404eeaad3b435b51404ee:" + "de" * 16, is_hash=True, use_krb=True) \
-        == ["-U", "adm%" + "de" * 16, "--pw-nt-hash", "-k"]
+    # _loot_authfile_argv: la contraseña en claro ('-U dom\\user%pass') sale del argv a un authfile
+    # 0600 ('-A'), conservando '--realm'/'-k'; el fichero lleva username/password/domain. El argv
+    # resultante NO contiene ya el secreto (visible en /proc/<pid>/cmdline, de ahí el cambio).
+    _af_argv, _af_path = _loot_authfile_argv(["-U", "corp.lab\\svc%S3cr3t!", "--realm=CORP.LAB", "-k"])
+    try:
+        assert _af_path and os.path.exists(_af_path), _af_argv
+        assert _af_argv == ["-A", _af_path, "--realm=CORP.LAB", "-k"], _af_argv
+        assert "S3cr3t!" not in " ".join(_af_argv)                    # el secreto NO va en el argv
+        _afc = open(_af_path, encoding="utf-8").read()
+        assert "username = svc" in _afc and "password = S3cr3t!" in _afc and "domain = corp.lab" in _afc, _afc
+        assert (os.stat(_af_path).st_mode & 0o077) == 0, oct(os.stat(_af_path).st_mode)   # 0600: solo el dueño
+    finally:
+        if _af_path:
+            os.unlink(_af_path)
+    # Anónimo ('-N') y pass-the-hash ('--pw-nt-hash') se dejan igual, sin fichero (no hay contraseña
+    # en claro que ocultar; el authfile de smbclient no admite un hash NT).
+    assert _loot_authfile_argv(["-N"]) == (["-N"], None)
+    _hash_auth = ["-U", "adm%" + "de" * 16, "--pw-nt-hash", "--realm=CORP.LAB", "-k"]
+    assert _loot_authfile_argv(_hash_auth) == (_hash_auth, None)
+    # '-U user%' sin contraseña (p. ej. guest): nada que ocultar → sin fichero.
+    assert _loot_authfile_argv(["-U", "guest%"]) == (["-U", "guest%"], None)
     # _loot_share con smb_target (use_krb=True, ver _creds_enum): el UNC usa el HOSTNAME, no la
     # IP (smbclient REAL necesita el hostname para el SPN 'cifs/host' — con la IP da
     # NT_STATUS_NOT_SUPPORTED, operator-reported en vivo contra HTB Voleur), y se añade '-I ip'

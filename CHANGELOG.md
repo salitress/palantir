@@ -6,6 +6,28 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.39.1] - 2026-12-23
+
+Arreglo de `--loot`: con credencial por Kerberos no descargaba nada en Kali al día. Sin flags nuevos.
+
+### Fixed
+
+- **`--loot` por Kerberos no bajaba ficheros** (operator-reported, HTB Voleur). En `smbclient` 4.22+ (el de un
+  Kali actualizado), `-U 'dominio\usuario%pass' -k` **sin** `--realm` aborta la sesión con
+  `NT_STATUS_INVALID_PARAMETER` / `Could not find a suitable mechtype in NEG_TOKEN_INIT`, así que el loteo salía con
+  "0 ficheros" aunque el share fuese legible. Ahora `_smbclient_auth` añade `--realm=<DOMINIO>` antes de `-k`.
+  Reproducido y verificado contra un DC de laboratorio (Samba AD, NTLM deshabilitado, `smbclient` 4.23): sin el
+  arreglo falla, con él lista y descarga. Samba 4.19 no lo exigía, de ahí que no hubiera salido antes.
+
+### Security
+
+- **El secreto ya no viaja en el argv de `smbclient`** durante el loteo. La contraseña en claro iba en
+  `-U usuario%pass`, visible en `/proc/<pid>/cmdline` (legible por cualquier usuario local). El nuevo helper
+  `_loot_authfile_argv` la mueve a un fichero temporal 0600 (`-A authfile`), igual que la fase de enumeración ya
+  hacía con `nxc` (`-p fichero`). Pass-the-hash (`--pw-nt-hash`) y el acceso anónimo (`-N`) se dejan igual: el
+  authfile de `smbclient` solo admite usuario/contraseña/dominio en claro, no un hash NT. La línea mostrada en el
+  informe conserva la forma `-U usuario%***` (enmascarada), copiable a mano.
+
 ## [2.39.0] - 2026-12-23
 
 Los escáneres web lentos corren en segundo plano mientras sigue el resto, y una tanda larga de arreglos para que

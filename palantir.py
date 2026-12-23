@@ -173,7 +173,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.39.0"
+__version__ = "2.39.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -6179,17 +6179,61 @@ def _smbclient_auth(user, secret="", is_hash=False, domain="", use_krb=False):
     """Args de auth para smbclient a partir de la credencial (o anónimo si no hay usuario). Con
     hash NTLM usa --pw-nt-hash y solo la parte NT (nxc da LM:NT; smbclient quiere el NT).
     `use_krb`: la credencial solo autenticó por Kerberos (NTLM restringido en el DC, ver
-    _kerberos_fallback) — Samba smbclient soporta Kerberos con '-k' usando la MISMA
-    '-U user%pass' (pide su propio TGT internamente con el krb5.conf ya escrito por
-    maybe_setup_krb5, igual que nxc con '-k'; no hace falta un 'kinit' aparte)."""
+    _kerberos_fallback) — Samba smbclient pide su propio TGT internamente con el krb5.conf ya
+    escrito por maybe_setup_krb5 (igual que nxc con '-k'; no hace falta un 'kinit' aparte).
+    Se le pasa '--realm=<dominio>' ADEMÁS de '-k': sin él, smbclient 4.22+ (el de un Kali al día)
+    aborta el login Kerberos con 'NT_STATUS_INVALID_PARAMETER' y 'gensec_spnego_client_
+    negTokenInit_step: Could not find a suitable mechtype in NEG_TOKEN_INIT' — reproducido en un
+    DC de laboratorio (Samba AD con NTLM deshabilitado) contra smbclient 4.23: '-U dom\\user%pass
+    -k' falla, y añadir '--realm=dom' lo arregla (es exactamente lo que un operador tuvo que poner
+    a mano en HTB Voleur para que el share listara). Samba 4.19 no lo exigía — de ahí que el fallo
+    dependa de la versión de smbclient instalada. El dominio ya está en el '-U dom\\user', pero en
+    las versiones nuevas el selector de mecanismo GSSAPI necesita el realm explícito."""
     if not user:
         return ["-N"]
     up = f"{domain}\\{user}" if domain else user
-    krb = ["-k"] if use_krb else []
+    # --realm antes de -k: el realm es el dominio en MAYÚSCULAS (convención Kerberos; smbclient lo
+    # normaliza igual, pero así coincide con el krb5.conf que escribe maybe_setup_krb5).
+    krb = ([f"--realm={domain.upper()}"] if domain else []) + ["-k"] if use_krb else []
     if is_hash:
         nt = (secret or "").split(":")[-1]
         return ["-U", f"{up}%{nt}", "--pw-nt-hash"] + krb
     return ["-U", f"{up}%{secret or ''}"] + krb
+
+
+def _loot_authfile_argv(auth):
+    """Convierte los args de smbclient de _smbclient_auth a la forma con '-A <authfile>' cuando la
+    credencial lleva CONTRASEÑA EN CLARO ('-U dom\\user%pass'), para que el secreto NO aparezca en
+    el argv de smbclient —visible en /proc/<pid>/cmdline, que en Linux es legible por cualquier
+    usuario de la máquina— mientras dura la conexión. Mismo criterio que la fase de enum, que ya
+    pasa la credencial a nxc por fichero ('-p <fichero>') en vez de en el argv. Devuelve
+    (exec_argv, authfile_path_o_None); el authfile lo escribe aquí con permisos 0600 (mkstemp) y lo
+    BORRA el llamante al terminar. Se dejan igual, sin fichero: la forma anónima ('-N') y la de
+    pass-the-hash ('-U user%NT --pw-nt-hash') —el authfile de smbclient solo admite
+    usuario/contraseña/dominio en claro, no un hash NT, y un hash es además menos reutilizable que
+    la contraseña—. '--realm'/'-k' (Kerberos) se conservan: '-A' convive con ellos (smbclient lee
+    usuario/contraseña del fichero y pide su propio TGT), confirmado contra un DC de laboratorio.
+    Puro salvo por el fichero temporal → testeable sin red."""
+    if "--pw-nt-hash" in auth:
+        return auth, None
+    try:
+        ui = auth.index("-U")
+    except ValueError:
+        return auth, None                    # '-N' anónimo u otra forma sin '-U'
+    val = auth[ui + 1] if ui + 1 < len(auth) else ""
+    if "%" not in val:
+        return auth, None
+    userpart, secret = val.split("%", 1)
+    if not secret:
+        return auth, None                    # '-U user%' sin contraseña: nada que ocultar
+    dom, user = userpart.split("\\", 1) if "\\" in userpart else ("", userpart)
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="palantir_smbauth_")   # 0600 por defecto
+    with os.fdopen(fd, "w") as fh:
+        fh.write(f"username = {user}\npassword = {secret}\n")
+        if dom:
+            fh.write(f"domain = {dom}\n")
+    return ["-A", path] + auth[:ui] + auth[ui + 2:], path
 
 
 def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
@@ -6216,6 +6260,18 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
     tag = f" (cred {cred_label})" if cred_label else ""
     target = smb_target if smb_target else ip
     conn = ["-I", ip] if smb_target and smb_target != ip else []
+    # El secreto NO se pasa en el argv de smbclient: _loot_authfile_argv lo mueve a un fichero
+    # temporal 0600 ('-A') cuando es contraseña en claro (ver su docstring). exec_auth es lo que se
+    # EJECUTA; `auth` (con el '-U user%pass' original) se sigue usando solo para construir la línea
+    # MOSTRADA/enmascarada del informe (copy-pasteable a mano con '-U'). _authfile se borra al final.
+    exec_auth, _authfile = _loot_authfile_argv(auth)
+
+    def _loot_cleanup():
+        if _authfile:
+            try:
+                os.unlink(_authfile)
+            except OSError as _swallowed:
+                _dbg('no pude borrar el authfile temporal de smbclient', _swallowed)
     # --hide-secrets: la contraseña/hash va en el argv ('-U user%pass') → se enmascara en la línea
     # impresa, en commands.log y en el comando guardado en el informe.
     _msk = []
@@ -6231,7 +6287,7 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
         return txt
     _auth_s = _shown(' '.join(conn + auth))
     _unc_s = shlex.quote(f"//{target}/{share}")   # para los pasos, que se copian desde el informe
-    rc, out = run_capture(["smbclient", f"//{target}/{share}"] + conn + auth + ["-c", "recurse ON; ls"], timeout=120, **_rk)
+    rc, out = run_capture(["smbclient", f"//{target}/{share}"] + conn + exec_auth + ["-c", "recurse ON; ls"], timeout=120, **_rk)
     files = _smb_recurse_files(out)
     cap = int(LOOT_MAX_MB * 1024 * 1024)
     eligible, skipped_big, skipped_fp, skipped_quote = _loot_eligible(files, cap)
@@ -6256,11 +6312,13 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
             _step(res, f"smbclient {_unc_s} {_auth_s} -c 'recurse ON; ls'   # --loot: listado FALLIDO",
                   False, out, note=f"--loot: NO se pudo listar '{share}' "
                   f"({_st.group(0) if _st else 'timeout o sin respuesta'}) — no se comprobó nada, no significa que esté vacío")
+            _loot_cleanup()
             return
         _step(res, f"smbclient {_unc_s} {_auth_s} -c 'recurse ON; ls'   # --loot: nada bajo el cap",
               bool(files), out, note=f"--loot: 0 ficheros ≤ {LOOT_MAX_MB} MB en '{share}' "
               f"({len(files)} fichero(s); {skipped_big} por encima del cap; {skipped_fp} ruido de instalador; "
               f"{skipped_quote} con ';', comilla o carácter de control en el nombre — NO descargados, bájalos a mano){_partial}")
+        _loot_cleanup()
         return
     # Directorio local de botín: <base>/loot/<share>/ (o un temporal si no hay --salida).
     import tempfile
@@ -6280,7 +6338,8 @@ def _loot_share(res, ip, share, auth, base, cred_label="", smb_target=None):
         gets.append(f'get "{rel}" "{local}"')
         local_map.append((rel, local, sz))
     for _batch in _smbclient_get_batches(gets):
-        run_capture(["smbclient", f"//{target}/{share}"] + conn + auth + ["-c", "prompt OFF; " + "; ".join(_batch)], timeout=600, **_rk)
+        run_capture(["smbclient", f"//{target}/{share}"] + conn + exec_auth + ["-c", "prompt OFF; " + "; ".join(_batch)], timeout=600, **_rk)
+    _loot_cleanup()   # ya no hacen falta más conexiones smbclient: borra el authfile temporal
     # Grep LOCAL de lo descargado (+ marca por nombre los binarios de alto valor).
     # El VALOR del secreto va en el TEXTO del hallazgo (lo que el operador quiere leer); al bloque
     # de comandos solo van recetas REALES de cracking (vault/clave/GPP). La evidencia línea-a-línea
