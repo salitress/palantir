@@ -615,6 +615,141 @@ def _selftest_servicios():
 
 def _selftest_informe():
     """Regresiones de consola, HTML, Markdown y permisos de la carpeta de resultados."""
+    import contextlib
+    import io
+    import tempfile
+
+    def _out(fn, *a):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            fn(*a)
+        return buf.getvalue()
+
+    # A igual severidad manda lo que trae comando: si no, el único con «$ …» quedaba plegado el último.
+    dns, fp = _fp("dns", "DNS", [53]), _fp("ftp", "FTP", [21])
+    dns["findings"] = [("alta", f"DNS: registro interesante {i}") for i in range(13)]
+    fp["findings"] = [("alta", "FTP: id_rsa")]
+    _attach_cmd(fp, "FTP: id_rsa", ["get id_rsa"])
+    wins = quick_wins([dns, fp])
+    assert wins[0]["title"] == "FTP: id_rsa" and wins[0]["cmds"], wins[0]
+    assert _actionable_cards([("alta", "sin comando")], wins)[0][0] == "FTP: id_rsa"
+    fp["findings"].append(("critica", "crítica sin comando"))
+    assert quick_wins([dns, fp])[0]["title"] == "crítica sin comando"      # la severidad sigue primero
+
+    # Bytes de control del objetivo: visibles al pintar; datos, tildes y colores propios intactos.
+    evil = "Año\x1b]0;x\x07\x1b[2J\u202e\x9b\x00.bak"
+    bad = ("\x1b]", "\x1b[2J", "\x07", "\u202e", "\x9b", "\x00")
+    fp = _fp("ftp", "FTP\x1b[2J", [21])
+    _step(fp, f"curl ftp://h/{evil}", True, "")
+    fp["steps"][0]["note"] = evil
+    text = f"FTP: fichero {evil}"
+    fp["findings"].append(("alta", text + "\n  ★ [critica] fila falsa"))
+    text = fp["findings"][0][1]
+    _attach_cmd(fp, text, [f"get {evil}"])
+    wins = quick_wins([fp])
+    assert wins[0]["cmds"] == [f"get {evil}"]          # el enlace hallazgo→comando no se toca
+    svc = [{"port": 21, "proto": "tcp", "name": "ftp", "state": "open", "product": evil, "version": "1",
+            "extrainfo": "", "banner": evil, "scripts": {}}]
+    vuln = [{"product": evil, "version": "1", "ports": [21], "term": "x", "known": False, "exploits": [
+        {"edb": "1", "title": "t", "sev": "alta", "platform": "linux", "codes": "", "verified": False}]}]
+    cve = [{"product": evil, "version": "1", "ports": [21], "term": "x", "cves": [
+        {"id": "CVE-0000-0000", "sev": "alta", "score": None, "desc": "d", "status": "en_rango"}]}]
+    red = globals()["C_RED"]
+    sgr = globals()["_OWN_SGR"]
+    try:
+        globals()["C_RED"], globals()["_OWN_SGR"] = "\x1b[31m", sgr | {"\x1b[31m"}
+        outs = [_out(render_footprint, [fp]), _out(render_quick_wins, wins),
+                _out(print_run_summary, "10.0.0.1", "", Path("/no/existe"), svc, {}, [fp], None, 1),
+                _out(render_vulns, vuln), _out(render_cves, cve), _out(warn, f"{red}ojo\x1b[31m {evil}")]
+        with tempfile.TemporaryDirectory() as td:
+            pa, pb = Path(td) / "a.json", Path(td) / "b.json"
+            pa.write_text(json.dumps({"target": "h", "ports": [], "findings": []}), encoding="utf-8")
+            pb.write_text(json.dumps({"target": "h", "ports": [svc[0]],
+                                      "findings": [{"sev": "alta", "text": evil}]}), encoding="utf-8")
+            outs.append(_out(_run_diff, str(pa), str(pb)).replace(_ANSI_RE.sub("", BANNER), "").replace(BANNER, ""))
+    finally:
+        globals()["C_RED"], globals()["_OWN_SGR"] = red, sgr
+    args = ("10.0.0.1", svc, {}, [fp], vuln, [], {}, [], None, "hoy")
+    outs += [build_html(*args, cves=cve), build_markdown(*args, cves=cve)]
+    for i, o in enumerate(outs):
+        assert not any(b in o for b in bad), (i, [b for b in bad if b in o])
+        assert "Año" in o or i == 2, i
+    assert "\x1b[31m" in outs[0] and "\x1b[31m ojo" not in outs[5] and "ojo\x1b[31m Año\\x1b]0;x" in outs[5]
+    assert not any(ln.lstrip().startswith("★ [critica] fila falsa") for ln in outs[0].split("\n"))
+    assert _vis_ctrl("a\tb\r\nc") == "a\tb\nc"
+    assert _vis_ctrl(HTML_CSS) == HTML_CSS and _vis_ctrl(HTML_JS) == HTML_JS
+
+    # report.md: nada del objetivo mete HTML ni viñetas fuera de un code-span.
+    x = "<img src=x>\n- falso"
+    fp = _fp("web", x, [80])
+    fp["findings"].append(("alta", x))
+    wins_md = build_markdown(
+        "10.0.0.1", [], {}, [fp],
+        [{"product": x, "version": x, "ports": [80], "exploits": [
+            {"edb": "1", "title": x, "sev": "alta", "platform": x, "codes": x, "verified": False}]}],
+        [], {80: [{"status": 200, "path": x, "redir": x, "length": 1}],
+             x: [{"status": 200, "path": "a", "length": 1}]},
+        [(x, [{"status": 200, "host": x, "length": 1}])], None, "hoy",
+        cves=[{"product": x, "version": x, "ports": [80], "cves": [
+            {"id": "CVE-0000-0000", "sev": "alta", "score": None, "desc": x, "status": "en_rango"}]}])
+    plain = re.sub(r"`[^`\n]*`", "", wins_md)
+    assert "<img" not in plain and "\n- falso" not in plain, plain
+
+    # Lo que no se comprobó o no aplica no puntúa en ATT&CK, y no es «confirmado».
+    for t in ("Password spraying: no hay usuarios AD descubiertos (ad_users.txt vacío) → nada que rociar.",
+              "SSH: el servidor NO admite autenticación por contraseña → el brute por SSH no aplica aquí",
+              "DC detectado pero SIN sesión anónima (null/guest no entran)",
+              "DC detectado; no se pudo comprobar la sesión anónima (timeout)"):
+        assert _mitre_tags([("info", t)]) == [], t
+    assert _confidence_for("info", "DC detectado; no se pudo comprobar la sesión anónima") == "inferido"
+    for t in ("Kerberos: 2 cuenta(s) AS-REP roastables (PARCIAL — kerbrute ABORTÓ; el pase NO se completó)",
+              "SMB: Pwn3d! en el spray pero no se pudo extraer la credencial", "SMB: signing NO requerido",
+              "SMTP: AUTH ofrecido SIN STARTTLS"):
+        assert _mitre_tags([("info", t)]), t
+
+    # Impresión/PDF: tema claro y sin el botón ☰ (.js .navbtn gana a .navbtn a secas).
+    pr = HTML_CSS[HTML_CSS.index("@media print"):HTML_CSS.index("@media(max-width:620px)")]
+    assert ".js .navbtn{display:none}" in pr and "--fg:#111" in pr and "--bg:#fff" in pr
+
+    # Filtro por teclado (botones) y aviso cuando no queda nada.
+    fp = _fp("x", "X", [1])
+    fp["findings"].append(("alta", "algo"))
+    h = build_html("10.0.0.1", [], {}, [fp], None, [], {}, [], None, "hoy")
+    assert '<button type="button" class="sevchip"' in h and 'id="nomatch"' in h
+    assert 'id="filter" aria-label=' in h and 'aria-label="copiar comando"' in _copy_btn("id")
+
+    # sudo: no se siguen symlinks ni se regala un --outdir ajeno ya existente.
+    calls = []
+    saved = {n: globals()[n] for n in ("_real_user_ids", "_real_home", "_CREATED_OUTDIRS")}
+    chown = getattr(os, "chown", None)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            top = Path(td).resolve()
+            home, other = top / "home", top / "opt"
+            for d in (home / "htb" / "ip", other / "ip"):
+                d.mkdir(parents=True)
+            os.chown = lambda p, u, g, follow_symlinks=True: calls.append((Path(p), follow_symlinks))
+            globals()["_real_user_ids"] = lambda: (1234, 1234)
+            globals()["_real_home"] = lambda ids: home
+            globals()["_CREATED_OUTDIRS"] = set()
+            for fn in (chown_dirs, chown_results):
+                calls.clear()
+                fn(other / "ip")
+                assert other / "ip" in [c[0] for c in calls] and other not in [c[0] for c in calls]
+                assert not any(follow for _p, follow in calls)
+                fn(home / "htb" / "ip")
+                assert home / "htb" in [c[0] for c in calls] and home not in [c[0] for c in calls]
+                globals()["_CREATED_OUTDIRS"].add(other)        # lo creó este run: sí se entrega
+                calls.clear()
+                fn(other / "ip")
+                assert other in [c[0] for c in calls]
+                globals()["_CREATED_OUTDIRS"].clear()
+    finally:
+        globals().update(saved)
+        if chown:
+            os.chown = chown
+        else:
+            del os.chown
 
 
 def _selftest_parsers():

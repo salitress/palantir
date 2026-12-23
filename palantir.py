@@ -192,11 +192,35 @@ def _detect_truecolor():
 _TRUECOLOR = _detect_truecolor()
 
 
-def info(m): print(f"{C_CYAN}[*]{C_RESET} {m}", flush=True)
-def good(m): print(f"{C_GREEN}[+]{C_RESET} {m}", flush=True)
-def warn(m): print(f"{C_YELLOW}[!]{C_RESET} {m}", flush=True)
-def err(m):  print(f"{C_RED}[-]{C_RESET} {m}", file=sys.stderr, flush=True)
-def why(m):  print(f"{C_GREY}    ↳ por qué: {m}{C_RESET}", flush=True)   # explica el comando (modo educativo)
+# C0 (menos \t y \n), DEL, C1 y los controles bidi: con ellos un nombre venido del objetivo borra la
+# pantalla, cambia el título o invierte el texto (y el comando que se va a copiar).
+_CTRL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+_SGR_SPLIT_RE = re.compile("(\033\\[[0-9;]*m)")
+_OWN_SGR = {C_RESET, C_BOLD, C_RED, C_GREEN, C_YELLOW, C_BLUE, C_CYAN, C_GREY}
+
+
+def _vis_ctrl(s):
+    """Deja los caracteres de control A LA VISTA (\\x1b, \\u202e) conservando tildes y UTF-8. Se aplica
+    al PINTAR, no a los datos: el texto del hallazgo es la clave de su comando y va a --resume."""
+    return _CTRL_RE.sub(lambda m: f"\\x{ord(m[0]):02x}" if ord(m[0]) < 256 else f"\\u{ord(m[0]):04x}",
+                        str(s).replace("\r\n", "\n"))
+
+
+def _vis_line(s):
+    """_vis_ctrl en UNA fila: un salto de línea dentro de un hallazgo falsearía otra."""
+    return " ".join(_vis_ctrl(s).split("\n"))
+
+
+def _vis_live(m):
+    """_vis_ctrl para info()/warn()…: el mensaje puede traer colores NUESTROS, esos se respetan."""
+    return "".join(p if p in _OWN_SGR else _vis_ctrl(p) for p in _SGR_SPLIT_RE.split(str(m)))
+
+
+def info(m): print(f"{C_CYAN}[*]{C_RESET} {_vis_live(m)}", flush=True)
+def good(m): print(f"{C_GREEN}[+]{C_RESET} {_vis_live(m)}", flush=True)
+def warn(m): print(f"{C_YELLOW}[!]{C_RESET} {_vis_live(m)}", flush=True)
+def err(m):  print(f"{C_RED}[-]{C_RESET} {_vis_live(m)}", file=sys.stderr, flush=True)
+def why(m):  print(f"{C_GREY}    ↳ por qué: {_vis_live(m)}{C_RESET}", flush=True)   # explica el comando (modo educativo)
 
 
 _ANSI_RE = re.compile(r"\033\[[0-9;]*m")
@@ -9151,11 +9175,23 @@ _MITRE_RULES = [
 ]
 
 
+# Textos que dicen que algo NO se comprobó o no aplica: no sostienen ninguna técnica. Acotado a
+# frases hechas: «sin autenticación», «signing NO requerido» o un «PARCIAL … el pase NO se completó»
+# con resultados reales tienen que seguir casando.
+_NOT_CHECKED = r"NO CONCLUYENTE|no se pudo comprobar|NO se comprobó"
+_NOT_CHECKED_RX = re.compile(_NOT_CHECKED, re.I)
+_NOT_OBSERVED_RX = re.compile(
+    _NOT_CHECKED + r"|no (?:lanzo|se lanzó)\b|nada que rociar|no aplica\b|SIN sesión anónima|"
+    r"sin bind an[óo]nimo|spray\b[^.]*\bNO (?:se completó|terminó)", re.I)
+
+
 def _mitre_tags(all_findings):
     """Cruza cada hallazgo (sev, texto) con _MITRE_RULES → lista ordenada (1ª aparición) y
     deduplicada de {id, name, n, sample} para el apéndice ATT&CK. Puro → testable en --selftest."""
     seen, out = {}, []
     for _sev, text in (all_findings or []):
+        if _NOT_OBSERVED_RX.search(text or ""):
+            continue
         for rx, tid, tname in _MITRE_RULES:
             if rx.search(text or ""):
                 if tid not in seen:
@@ -9281,6 +9317,8 @@ def _confidence_for(sev, text):
     t = text or ""
     if _CONF_HEUR_RX.search(t):
         return "heuristico"
+    if _NOT_CHECKED_RX.search(t):     # «DC detectado; no se pudo comprobar…» no es un confirmado
+        return "inferido"
     if _CONF_CONF_RX.search(t):
         return "confirmado"
     return "inferido"
@@ -22487,8 +22525,8 @@ def render_cves(cves):
         pstr = ",".join(map(str, v["ports"]))
         shown = [c for c in v["cves"] if c["status"] != "fuera_de_rango"][:12]
         dropped = len(v["cves"]) - len(shown)
-        print(f"\n  {C_BOLD}{C_CYAN}▸ {v['product']} {v['version']}{C_RESET} "
-              f"{C_GREY}({pstr}) · término: {v['term']}{C_RESET}")
+        print(f"\n  {C_BOLD}{C_CYAN}▸ {_vis_line(v['product'])} {_vis_line(v['version'])}{C_RESET} "
+              f"{C_GREY}({pstr}) · término: {_vis_line(v['term'])}{C_RESET}")
         for c in shown:
             col = sevcol.get(c["sev"], C_GREY)
             score = f" CVSS {c['score']}" if c.get("score") is not None else ""
@@ -22511,14 +22549,27 @@ def _real_user_ids():
 
 
 def _chown_real(path, ids=None):
-    """Da la propiedad de UN path al usuario real (si corremos con sudo). Silencioso."""
+    """Da la propiedad de UN path al usuario real (si corremos con sudo). Silencioso.
+    Nunca sigue symlinks: uno dejado en los resultados regalaría un fichero de fuera."""
     ids = ids or _real_user_ids()
     if not ids:
         return
     try:
-        os.chown(path, ids[0], ids[1])
+        os.chown(path, ids[0], ids[1], follow_symlinks=False)
     except OSError:
         pass
+
+
+_CREATED_OUTDIRS: set = set()   # carpetas padre (--outdir) que ha creado este proceso
+
+
+def _own_outdir(parent, home):
+    """¿Se le da al usuario real la carpeta padre? Solo si la creamos en este run o está DENTRO de su
+    home (~/htb de un sudo anterior). Un '-o /tmp' o '-o /opt' ya existente no se regala."""
+    if parent in (parent.parent, home):      # nunca '/' ni el home
+        return False
+    return parent in _CREATED_OUTDIRS or (
+        home is not None and home != home.parent and home in parent.parents)
 
 
 def _real_home(ids):
@@ -22539,9 +22590,8 @@ def chown_dirs(base):
         return
     home = _real_home(ids)
     dirs = [base / "nmap", base / "web", base]
-    parent = base.parent
-    if parent != parent.parent and parent != home:   # el outdir (~/htb); nunca '/' ni el home
-        dirs.append(parent)
+    if _own_outdir(base.parent, home):   # el outdir (~/htb)
+        dirs.append(base.parent)
     for d in dirs:
         _chown_real(d, ids)
 
@@ -22563,16 +22613,15 @@ def _harden_results_dir(base):
 def chown_results(base):
     """Al terminar con sudo, remata devolviendo al usuario real los FICHEROS que escribió
     root (nmap, logs, informes) — las carpetas ya se le dieron al crearlas (chown_dirs).
-    Incluye el outdir padre (~/htb) para que un run posterior sin sudo pueda crear
+    Incluye el outdir padre (ver _own_outdir) para que un run posterior sin sudo pueda crear
     subcarpetas dentro."""
     ids = _real_user_ids()
     if not ids:
         return
     home = _real_home(ids)
     targets = list(base.rglob("*")) + [base]
-    parent = base.parent
-    if parent != parent.parent and parent != home:
-        targets.append(parent)
+    if _own_outdir(base.parent, home):
+        targets.append(base.parent)
     for p in targets:
         _chown_real(p, ids)
 
@@ -22617,16 +22666,16 @@ def render_footprint(footprints):
     for fpr in footprints:
         pstr = ",".join(map(str, fpr["ports"]))
         tag = f" {C_GREY}({pstr}){C_RESET}" if pstr else ""   # ports=[]: footprint ligado al
-        print(f"\n  {C_BOLD}{C_CYAN}▸ {fpr['title']}{C_RESET}{tag}")   # dominio (whois/ctlogs/…), sin '()' colgando
+        print(f"\n  {C_BOLD}{C_CYAN}▸ {_vis_line(fpr['title'])}{C_RESET}{tag}")   # dominio (whois/ctlogs/…), sin '()' colgando
         for st in fpr["steps"]:
             mark = f"{C_GREEN}✓{C_RESET}" if st["ok"] else f"{C_GREY}·{C_RESET}"
-            print(f"    {mark} {C_GREY}$ {st['cmd']}{C_RESET}")
+            print(f"    {mark} {C_GREY}$ {_vis_ctrl(st['cmd'])}{C_RESET}")
             if st.get("note"):                        # modo educativo: el porqué de cada comando
-                print(f"      {C_GREY}↳ por qué: {st['note']}{C_RESET}")
+                print(f"      {C_GREY}↳ por qué: {_vis_ctrl(st['note'])}{C_RESET}")
         for sev, txt in _findings_grouped(fpr["findings"]):
             col = {"critica": C_RED + C_BOLD, "alta": C_RED, "media": C_YELLOW, "info": C_BLUE}.get(sev, C_GREY)
             conf = _confidence_for(sev, txt)   # confianza ORTOGONAL a la severidad (ver _confidence_for)
-            print(f"      {col}★ [{sev}]{C_RESET} {C_GREY}[{_CONF_DISP[conf]}]{C_RESET} {txt}")
+            print(f"      {col}★ [{sev}]{C_RESET} {C_GREY}[{_CONF_DISP[conf]}]{C_RESET} {_vis_line(txt)}")
         if fpr["missing"]:
             print(f"      {C_GREY}(sin instalar: {', '.join(fpr['missing'])}){C_RESET}")
     print()
@@ -22832,6 +22881,11 @@ def _cmds_for(finding_text, next_steps, n=3):
     return list(next_steps[:n])
 
 
+def _card_order(card):
+    """Clave de orden de quick wins y tarjetas: severidad, sin comando, comando no dirigido."""
+    return SEV_ORDER.get(card["sev"], 9), not card["cmds"], not card.get("targeted")
+
+
 def quick_wins(footprints, vulns=None):
     """De todos los footprints extrae lo más accionable (hallazgos críticos/altos) y
     le asocia los comandos concretos del propio protocolo para explotarlo. Si se pasa
@@ -22919,6 +22973,9 @@ def quick_wins(footprints, vulns=None):
             seen_cmds.add(key)
             kept.append(c)
         w["cmds"] = kept
+    # Con los comandos ya repartidos: a igual severidad, primero lo que trae comando (y el dirigido),
+    # que si no «Empieza por» señala uno sin nada que ejecutar.
+    wins.sort(key=_card_order)
     # Dedup de tips: el mismo párrafo educativo (p. ej. el de Zerologon) casa por regex con
     # DOS quick wins distintos que hablan del MISMO hecho (el hallazgo crudo de Zerologon Y
     # el camino del reasoner que lo usa, "Camino a Domain Admin ... Zerologon") — _tip_for
@@ -22962,11 +23019,11 @@ def render_quick_wins(wins):
         _tag = ""
         if w["cmds"]:
             _tag = f" {C_GREY}·{'dirigido' if w.get('targeted') else 'genérico'}{C_RESET}"   # #35
-        lines.append(f"{col}[{w['sev']}]{C_RESET} {w['title']}{_tag}")
+        lines.append(f"{col}[{w['sev']}]{C_RESET} {_vis_ctrl(w['title'])}{_tag}")
         for c in w["cmds"][:2]:
-            lines.append(f"  {C_GREY}$ {c}{C_RESET}")
+            lines.append(f"  {C_GREY}$ {_vis_ctrl(c)}{C_RESET}")
         if w.get("tip"):
-            lines.append(f"  {C_GREY}↳ qué hacer: {w['tip']}{C_RESET}")
+            lines.append(f"  {C_GREY}↳ qué hacer: {_vis_ctrl(w['tip'])}{C_RESET}")
     if len(wins) > 12:
         lines.append(f"{C_GREY}… y {len(wins) - 12} más (ver informe).{C_RESET}")
     box(lines, title=f"★ QUICK WINS ({len(wins)}) — por dónde empezar",
@@ -23000,7 +23057,7 @@ def print_run_summary(ip, name, base, services, host, footprints, vulns, elapsed
         counts[sev] = counts.get(sev, 0) + 1
     n_protos = len(_group_footprints_by_protocol(footprints))
     n_ports = len([p for p in services if _confirmed_open(p)])
-    label = ip + (f" ({name})" if name else "")
+    label = _vis_line(ip + (f" ({name})" if name else ""))
     lines = [f"{C_GREY}Duración:{C_RESET} {_fmt_elapsed(elapsed)}   ·   "
              f"{C_BOLD}{n_ports}{C_RESET} puerto(s)   ·   "
              f"{C_BOLD}{n_protos}{C_RESET} protocolo(s) footprinted"]
@@ -23017,9 +23074,9 @@ def print_run_summary(ip, name, base, services, host, footprints, vulns, elapsed
     if wins:
         w = wins[0]
         col = C_RED + C_BOLD if w["sev"] == "critica" else C_RED
-        lines.append(f"{C_YELLOW}★ Empieza por:{C_RESET} {col}[{w['sev']}]{C_RESET} {w['title']}")
+        lines.append(f"{C_YELLOW}★ Empieza por:{C_RESET} {col}[{w['sev']}]{C_RESET} {_vis_ctrl(w['title'])}")
         if w["cmds"]:
-            lines.append(f"  {C_GREY}$ {w['cmds'][0]}{C_RESET}")
+            lines.append(f"  {C_GREY}$ {_vis_ctrl(w['cmds'][0])}{C_RESET}")
         if w.get("tip"):
             lines.append(f"  {C_GREY}↳ qué hacer: {w['tip']}{C_RESET}")
     report = base / "report.html"
@@ -23050,8 +23107,8 @@ def render_vulns(vulns):
     for v in rows:
         pstr = ",".join(map(str, v["ports"]))
         exps = sorted(v["exploits"], key=lambda e: EXPLOIT_SEV_ORDER.get(e["sev"], 9))
-        print(f"\n  {C_BOLD}{C_CYAN}▸ {v['product']} {v['version']}{C_RESET} "
-              f"{C_GREY}({pstr}) · término: {v['term']}{C_RESET}")
+        print(f"\n  {C_BOLD}{C_CYAN}▸ {_vis_line(v['product'])} {_vis_line(v['version'])}{C_RESET} "
+              f"{C_GREY}({pstr}) · término: {_vis_line(v['term'])}{C_RESET}")
         for e in exps[:12]:
             col = sevcol.get(e["sev"], C_GREY)
             _extra = (f"  {e['codes']}" if e.get("codes") else "") + ("  ✓" if e.get("verified") else "")   # #32/#33
@@ -23276,7 +23333,7 @@ padding:2px 6px;border-radius:5px;white-space:nowrap}
 .sevbar{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 15px}
 .sevchip{font-family:var(--mono);font-size:11px;font-weight:700;padding:5px 12px;border-radius:999px;
 cursor:pointer;border:1px solid var(--border2);background:var(--panel);color:var(--muted);
-user-select:none;transition:opacity .12s,border-color .12s}
+line-height:inherit;user-select:none;transition:opacity .12s,border-color .12s}
 .sevchip .d{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:7px;vertical-align:-1px}
 .sevchip.off{opacity:.4}
 /* ---------- collapsibles ---------- */
@@ -23385,7 +23442,19 @@ cursor:pointer;opacity:0;pointer-events:none;transition:opacity .2s;box-shadow:v
 @media print{.side,.navbtn{display:none}.shell{display:block}header,.controls{position:static;backdrop-filter:none}
 #toTop,.copy,.btn,.toolbar input,.sevbar{display:none}
 .card,.f,.cmd,.tip,pre,details{break-inside:avoid}
-pre{max-height:none}a{color:inherit}}
+pre{max-height:none}a{color:inherit}
+/* papel: fondos claros y texto oscuro (sin «gráficos de fondo» el texto claro no se lee) */
+:root{--bg:#fff;--bg2:#fff;--panel:#fff;--panel2:#f6f7f9;--panel3:#eceff3;--fg:#111;--muted:#444;--faint:#555;
+--border:#ccc;--border2:#bbb;--amber:#8a5a00;--amber2:#6e4700;--amber-dim:#8a5a00;--green:#14702f;
+--crit:#b3121f;--crit-bg:#fdecee;--crit-bd:#e8a0a7;--high:#a94f00;--high-bg:#fff1e3;--high-bd:#e8b98a;
+--med:#7d6000;--med-bg:#fbf5dd;--med-bd:#d8c57a;--info:#0b5cad;--info-bg:#e8f2fc;--info-bd:#9dc3e8;
+--low:#4a5562;--low-bg:#eef0f3;--low-bd:#c3c9d1;--shadow:none}
+header{background:#fff}
+.c-confirmado{background:#e6f5ec;color:#14702f;border-color:#9ccfae}
+.c-inferido{background:#e8f2fc;color:#0b5cad;border-color:#9dc3e8}
+.c-heuristico{background:#fbf5dd;color:#6e5400;border-color:#c9b256}
+.sw,.d,.badge,.conf,.meter,.meter i{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.js .navbtn{display:none}}
 @media(max-width:620px){.wrap{padding:18px 15px 8px}header{padding:11px 15px}.hexpo{margin-left:0}
 .cards{grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:9px}
 .card .n{font-size:23px}
@@ -23428,7 +23497,13 @@ f.style.display=show?'':'none';
 if(show&&(on||(v&&card)))openUp(f.parentElement);});
 if(v)document.querySelectorAll('details.more').forEach(m=>{
 if(m.textContent.toLowerCase().includes(v))m.open=true;});
-links.forEach(a=>{const t=target(a);a.style.display=(t&&t.style.display==='none')?'none':'';});}
+links.forEach(a=>{const t=target(a);a.style.display=(t&&t.style.display==='none')?'none':'';});
+// que una zona vacía por el filtro no se lea como «no hay nada». textContent: el texto lo teclea el usuario.
+const nm=document.getElementById('nomatch');if(!nm)return;
+const some=[...document.querySelectorAll('details.proto,.f[data-sev]')].some(el=>
+el.style.display!=='none'&&(el.matches('details.proto')||!el.closest('details.proto')));
+nm.hidden=!v||some;
+nm.textContent=nm.hidden?'':'Sin coincidencias para «'+q.value.trim()+'» en hallazgos ni protocolos.';}
 if(q)q.addEventListener('input',palFilter);
 chips.forEach(c=>c.addEventListener('click',()=>{const s=c.dataset.sev;
 if(active.has(s))active.delete(s);else active.add(s);palFilter();}));
@@ -23540,7 +23615,7 @@ def _copy_btn(cmd, ref=False, sug=False):
     comandos ya ejecutados, ni los manuales, ni las plantillas)."""
     _ref = ' data-ref="1"' if ref else ''
     _ref += ' data-sug="1"' if sug else ''
-    return f'<button class="copy"{_ref} type="button" data-cmd="{_h(cmd)}" title="copiar comando">⧉</button>'
+    return f'<button class="copy"{_ref} type="button" data-cmd="{_h(cmd)}" title="copiar comando" aria-label="copiar comando">⧉</button>'
 
 
 def _comment_start(line):
@@ -23913,7 +23988,7 @@ def _actionable_cards(all_findings, wins):
     for sev, txt in all_findings:
         if sev in ("critica", "alta"):
             cards.setdefault(txt, {"sev": sev, "cmds": [], "tip": None, "targeted": False})
-    return sorted(cards.items(), key=lambda kv: SEV_ORDER.get(kv[1]["sev"], 9))
+    return sorted(cards.items(), key=lambda kv: _card_order(kv[1]))
 
 
 def _html_actionable_block(all_findings, wins):
@@ -23925,7 +24000,8 @@ def _html_actionable_block(all_findings, wins):
     _sevcol = {"critica": "var(--crit)", "alta": "var(--high)", "media": "var(--med)",
                "info": "var(--info)", "baja": "var(--low)"}
     sev_bar_inner = "".join(
-        f'<span class="sevchip" data-sev="{k}"><span class="d" style="background:{_sevcol[k]}"></span>{sev_counts[k]} {lbl}</span>'
+        f'<button type="button" class="sevchip" aria-pressed="false" data-sev="{k}">'
+        f'<span class="d" style="background:{_sevcol[k]}"></span>{sev_counts[k]} {lbl}</button>'
         for k, lbl in (("critica", "críticas"), ("alta", "altas"), ("media", "medias"),
                        ("info", "info"), ("baja", "bajas")) if sev_counts.get(k))
     sev_bar_html = (f'<div class="sevbar" id="sevbar" title="clic para filtrar por severidad">'
@@ -23949,6 +24025,7 @@ def _html_actionable_block(all_findings, wins):
     head = (f'Quick wins <span class="ct">({len(rows)})</span>' if rows
             else 'Hallazgos accionables <span class="ct">(0)</span>')
     block = (f'<h2 class="sec" id="sec-qw"><span class="star">★</span>{head}</h2>'
+             + '<p class="miss" id="nomatch" role="status" hidden></p>'
              + (f'<div class="findings">{"".join(rows[:_QW_VISIBLE])}</div>{more}' if rows else
                 '<p class="miss">Sin hallazgos críticos ni altos — mira «Contexto» más abajo.</p>'))
 
@@ -24389,7 +24466,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
                               (("sec-adcs", "AD CS · ESC1-16", None), adcs_html),
                               (("sec-aclref", "Abuso de ACL/DACL", None), aclref_html),
                               (("sec-method", "Metodología", None), method_html)) if present])
-    return f"""<!DOCTYPE html>
+    return _vis_ctrl(f"""<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{refresh_meta}
 <title>palantir · {_h(ip)}{" · preliminar" if preliminary else ""}</title><style>{HTML_CSS}</style>
@@ -24411,7 +24488,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
   {actionable_html}
   {context_html}
   <div class="controls"><div class="toolbar">
-    <input id="filter" placeholder="filtrar protocolos / texto…">
+    <input id="filter" aria-label="filtrar protocolos o texto" placeholder="filtrar protocolos / texto…">
     <button class="btn" id="expand">Expandir todo</button>
     <button class="btn" id="collapse">Colapsar todo</button>
     {why_btn}
@@ -24433,7 +24510,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
 </div>
 <button id="toTop" title="Subir" aria-label="Subir">↑</button>
 <script>{HTML_JS}</script>
-</body></html>"""
+</body></html>""")
 
 
 def _md_esc(s):
@@ -24442,7 +24519,7 @@ def _md_esc(s):
     # backticks (rompen code-spans) y < > — muchos renderers (GitHub, pandoc, VS Code) interpretan
     # HTML inline en Markdown, así que un banner '<img src=x onerror=...>' se ejecutaría al abrir el
     # report.md. El informe HTML ya escapaba con _h(); esto alinea el camino Markdown.
-    return (str(s).replace("|", "\\|").replace("\n", " ")
+    return (str(s).replace("|", "\\|").replace("\r\n", " ").replace("\n", " ")
             .replace("`", "\\`").replace("<", "&lt;").replace(">", "&gt;"))
 
 
@@ -24453,8 +24530,8 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
     hostname_disp = extra_domain or next(
         (d for d in names if base_domain(d) != d and not _is_ad_dns_artifact(d)), None)
     ad_domain_disp = next((d for d in names if base_domain(d) == d), None)
-    title_extra = f" ({hostname_disp})" if hostname_disp and hostname_disp != ad_domain_disp else ""
-    sub_domain = f" · dominio {ad_domain_disp}" if ad_domain_disp else ""
+    title_extra = f" ({_md_esc(hostname_disp)})" if hostname_disp and hostname_disp != ad_domain_disp else ""
+    sub_domain = f" · dominio {_md_esc(ad_domain_disp)}" if ad_domain_disp else ""
     # Mismo matiz que build_html: con --no-fuzz el fuzzing NUNCA se lanza, así que el aviso
     # "preliminar" no puede decir que está "en marcha" — lo que de verdad falta es footprint/
     # credenciales/exploits.
@@ -24474,11 +24551,11 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
     if wins:
         L += [f"## ★ Quick wins ({len(wins)})", ""]
         for w in wins[:15]:
-            L.append(f"- **[{w['sev']}]** {w['title']}")
+            L.append(f"- **[{w['sev']}]** {_md_esc(w['title'])}")
             for c in w["cmds"][:2]:
                 L.append(_md_step(c, marker="  - "))
             if w.get("tip"):
-                L.append(f"  - 💡 {w['tip']}")
+                L.append(f"  - 💡 {_md_esc(w['tip'])}")
         if len(wins) > 15:
             L.append(f"- _… y {len(wins) - 15} más (ver la sección de Hallazgos más abajo)_")
         L.append("")
@@ -24526,7 +24603,7 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
         if not active:
             continue                              # en MD no se pintan los steps: sin findings/next/missing no hay nada que mostrar (no dejar un "## Título" colgando)
         pstr = ",".join(map(str, g["ports"]))
-        L += [f"## {g['title']}" + (f" ({pstr})" if pstr else ""), ""]
+        L += [f"## {_md_esc(g['title'])}" + (f" ({pstr})" if pstr else ""), ""]
         multi = len(active) > 1
         for label, fpr in active:
             if multi and label:
@@ -24551,10 +24628,10 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
         L += ["## Exploits conocidos (searchsploit)", "",
               "_Coincidencia por versión (offline, ruidosa); verifica cada EDB-ID con `searchsploit -x EDB-ID`._", ""]
         for v in rows_v:
-            L.append(f"### {v['product']} {v['version']} ({','.join(map(str, v['ports']))})")
+            L.append(f"### {_md_esc(v['product'])} {_md_esc(v['version'])} ({','.join(map(str, v['ports']))})")
             for e in sorted(v["exploits"], key=lambda e: EXPLOIT_SEV_ORDER.get(e["sev"], 9))[:15]:
                 _ex = (f" {_md_esc(e['codes'])}" if e.get("codes") else "") + (" ✓verificado" if e.get("verified") else "")   # #32/#33
-                L.append(f"- [{e['sev']}] EDB-{e['edb']} — {_md_esc(e['title'])} [{e['platform']}]{_ex}")
+                L.append(f"- [{e['sev']}] EDB-{e['edb']} — {_md_esc(e['title'])} [{_md_esc(e['platform'])}]{_ex}")
             L.append("")
 
     rows_c = [v for v in (cves or []) if v["cves"]]
@@ -24565,7 +24642,7 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
               "_Severidad = CVSS oficial de NVD. 'en rango'/'fuera de rango' sale de los datos de CPE del "
               "CVE contra la versión detectada por nmap; 'sin verificar' = NVD no acotó versión._", ""]
         for v in rows_c:
-            L.append(f"### {v['product']} {v['version']} ({','.join(map(str, v['ports']))})")
+            L.append(f"### {_md_esc(v['product'])} {_md_esc(v['version'])} ({','.join(map(str, v['ports']))})")
             shown = [c for c in v["cves"] if c["status"] != "fuera_de_rango"][:15]
             for c in shown:
                 _score = f" CVSS {c['score']}" if c.get("score") is not None else ""
@@ -24582,9 +24659,10 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
             if not hits:
                 continue
             L.append(f"### Puerto {key} — directorios" if isinstance(key, int)
-                     else f"### vhost {key} — directorios")
+                     else f"### vhost {_md_esc(key)} — directorios")
             for h in sorted(hits, key=lambda x: -(x["length"] or 0))[:40]:
-                L.append(f"- `{h['status']}` /{h['path']}{(' → ' + h['redir']) if h.get('redir') else ''} ({_fmt_size(h.get('length'))})")
+                redir = f" → {_md_esc(h['redir'])}" if h.get("redir") else ""
+                L.append(f"- `{h['status']}` /{_md_esc(h['path'])}{redir} ({_fmt_size(h.get('length'))})")
             L.append("")
         _md_vh = {}   # fusiona por dominio (crt.sh + wordlist) → una sola sección por dominio (#1)
         for hn, vh in vhosts:
@@ -24596,9 +24674,9 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
                 if _k in _seen:
                     continue
                 _seen.add(_k)
-                _rows.append(f"- `{v['status']}` {v['host']} ({_fmt_size(v.get('length'))})")   # 'n/d' no '- b' (#2)
+                _rows.append(f"- `{v['status']}` {_md_esc(v['host'])} ({_fmt_size(v.get('length'))})")   # 'n/d' no '- b' (#2)
             if _rows:
-                L.append(f"### vhosts ({hn})")
+                L.append(f"### vhosts ({_md_esc(hn)})")
                 L += _rows
                 L.append("")
 
@@ -24639,7 +24717,7 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
     L.append("")
 
     L += ["---", "_palantir.py · uso solo en objetivos autorizados (labs HTB/CPTS)_"]
-    return "\n".join(L)
+    return _vis_ctrl("\n".join(L))
 
 
 def _fp_for_json(fp):
@@ -25023,7 +25101,7 @@ def _diff_port_desc(p):
     proto = p.get("proto") or "tcp"
     name = p.get("name") or "?"
     prod = " ".join(str(x) for x in (p.get("product"), p.get("version")) if x)
-    return f"{p.get('port')}/{proto} {name}" + (f" ({prod})" if prod else "")
+    return _vis_line(f"{p.get('port')}/{proto} {name}" + (f" ({prod})" if prod else ""))
 
 
 def _incomplete_reasons(data):
@@ -25154,8 +25232,8 @@ def _run_diff(path_prev, path_cur):
     if cur is None:
         err(f"--diff (nuevo): {where_cur}"); return 1
     d = _diff_scans(prev, cur)
-    tp, tc = prev.get("target", "?"), cur.get("target", "?")
-    gp, gc = prev.get("generated", "?"), cur.get("generated", "?")
+    tp, tc = (_vis_line(x.get("target", "?")) for x in (prev, cur))
+    gp, gc = (_vis_line(x.get("generated", "?")) for x in (prev, cur))
     if tp != tc:
         warn(f"los dos escaneos son de objetivos distintos: {tp} vs {tc} "
              "(se comparan igual, pero quizá no era lo que querías).")
@@ -25194,14 +25272,14 @@ def _run_diff(path_prev, path_cur):
     else:
         for sev, t in d["findings_added"]:
             col = _sevcol.get(sev, C_GREY)
-            print(f"  {C_GREEN}+{C_RESET} {col}[{sev}]{C_RESET} {t}")
+            print(f"  {C_GREEN}+{C_RESET} {col}[{sev}]{C_RESET} {_vis_line(t)}")
         for t, old, new in d["findings_resev"]:
             co, cn = _sevcol.get(old, C_GREY), _sevcol.get(new, C_GREY)
             arrow = "↑sev" if SEV_ORDER.get(new, 9) < SEV_ORDER.get(old, 9) else "↓sev"
-            print(f"  {C_YELLOW}~{C_RESET} {co}[{old}]{C_RESET}→{cn}[{new}]{C_RESET} {arrow}  {t}")
+            print(f"  {C_YELLOW}~{C_RESET} {co}[{old}]{C_RESET}→{cn}[{new}]{C_RESET} {arrow}  {_vis_line(t)}")
         for sev, t in d["findings_removed"]:
             gone = "(no comprobado o ya no detectado)" if partial else "(resuelto / ya no detectado)"
-            print(f"  {C_GREY}- [{sev}] {t}  {gone}{C_RESET}")
+            print(f"  {C_GREY}- [{sev}] {_vis_line(t)}  {gone}{C_RESET}")
 
     print()
     sp, sc = d["posture_prev"], d["posture_cur"]
@@ -26703,6 +26781,8 @@ def run_one(ip, name, args, folder=None):
     # 57s). monotonic() no se ve afectado por ajustes del reloj de pared.
     _t0 = time.monotonic()   # para el tiempo total en el resumen final (print_run_summary)
     nmapdir, webdir = base / "nmap", base / "web"
+    if not base.parent.exists():
+        _CREATED_OUTDIRS.add(base.parent)   # la creamos nosotros: bajo sudo se entrega (ver _own_outdir)
     nmapdir.mkdir(parents=True, exist_ok=True)
     webdir.mkdir(parents=True, exist_ok=True)
     chown_dirs(base)   # bajo sudo: carpetas al usuario real YA (poder borrar/leer aunque se interrumpa)
