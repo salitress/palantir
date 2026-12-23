@@ -779,6 +779,16 @@ def _log_nxc_output(cmd, out):
     _log("    » " + out.replace("\n", "\n    » "))
 
 
+# Ctrl-C con --jobs: la señal solo llega al hilo principal; este evento avisa a los demás hilos.
+_ABORT = threading.Event()
+
+
+def _check_abort():
+    """Tras un Ctrl-C no se lanza nada nuevo: el hilo que lo intente salta a su informe parcial."""
+    if _ABORT.is_set():
+        raise KeyboardInterrupt
+
+
 def run(cmd, timeout=None, outfile=None, quiet_stdout=False):
     """Ejecuta un comando: lo muestra, lo registra, y borra su fichero de salida
     ANTES de lanzarlo (para no reparsear datos viejos si el comando falla).
@@ -788,6 +798,7 @@ def run(cmd, timeout=None, outfile=None, quiet_stdout=False):
     coincidencia la imprime por su cuenta en stdout aunque -s, que solo calla la
     barra de progreso — sin esto, cada fuzzing dejaba cientos de palabras sueltas
     sin contexto ANTES del resumen limpio, duplicado y sin aportar nada)."""
+    _check_abort()   # antes del unlink: no borrar un XML que no se va a regenerar
     if outfile:
         try:
             Path(outfile).unlink()
@@ -829,6 +840,7 @@ def run_capture(cmd, timeout=None, input_text=None, env=None, quiet=False, mask=
     nunca a pantalla por eso solo, solo si --verbose/-v de palantir también está activo.
     `mask`: cadenas (secretos que van en el argv, p. ej. el 'pass' de 'smbclient -U user%pass') que se
     sustituyen por '***' en la línea que se IMPRIME y se escribe en commands.log (--hide-secrets)."""
+    _check_abort()
     cmd = _ensure_nxc_verbose(cmd)
     mask = _effective_mask(mask)   # añade los secretos en vuelo si --hide-secrets (ver _effective_mask)
     line = shlex.join(cmd)
@@ -1001,6 +1013,7 @@ def _run_capture_progressive(cmd, timeout=1800, stall_timeout=300, poll_interval
     cruda volcada a commands.log (_log_nxc_output) — tiene sentido especial aquí, ya que
     --users/--rid-brute son justo los comandos largos/silenciosos donde más cuesta saber si
     de verdad no hay nada o si nxc se quedó mudo a medio camino."""
+    _check_abort()
     cmd = _ensure_nxc_verbose(cmd)
     mask = _effective_mask(mask)   # añade los secretos en vuelo si --hide-secrets (ver _effective_mask)
     line = shlex.join(cmd)
@@ -2197,6 +2210,7 @@ def _clean(b):
 def grab_all_banners(ports, source_port=None):
     phase("Fase 4 — banner grabbing manual",
           "abrir un socket a cada puerto y leer el saludo descubre servicios que nmap dejó como 'unknown'")
+    _check_abort()
     ip_ports = [(p["ip"], p) for p in ports]
     # Por un túnel/pivot (TUNNEL): cada banner es un socket propio, y 16 a la vez saturan la pila
     # TCP userland del relay EXACTAMENTE igual que un --min-rate alto en nmap — justo lo que
@@ -2405,6 +2419,7 @@ def _run_ffuf_stream(cmd, timeout, outfile, on_rec):
     (conservando lo transmitido). En Ctrl-C ffuf ya recibió el mismo SIGINT del terminal y está
     escribiendo su JSON: se le dan unos segundos antes de matarlo y se RE-LANZA la interrupción
     (lo que ya salió por el stream queda en `records` / en el callback del llamante)."""
+    _check_abort()
     try:
         Path(outfile).unlink()
     except OSError:
@@ -13419,6 +13434,7 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
     # queda escrito y fp_kerberos se ahorra kerbrute por completo.
     _proto_order = [p for p in buckets if p != "kerberos"] + (["kerberos"] if "kerberos" in buckets else [])
     for proto in _proto_order:
+        _check_abort()
         ports = buckets[proto]
         try:
             if proto == "ftp":
@@ -14240,7 +14256,7 @@ def _ssh_post_enum(res, ip, port, user, password):
                 ss_hits, ss_term = [], ""
                 for term in _ss_terms(prod, ver):
                     ss_term = term
-                    ss_hits = searchsploit_one(term)
+                    ss_hits = searchsploit_one(term) or []
                     if ss_hits:
                         break
                 if ss_hits:
@@ -21686,6 +21702,22 @@ def _exploit_severity(title, typ=""):
     return "media"
 
 
+def _ss_json(out):
+    """El objeto JSON con RESULTS_EXPLOIT de la salida de searchsploit, o None si no lo hay (fallo).
+    run_capture junta stdout y stderr: puede haber avisos delante y detrás del JSON."""
+    dec, out = json.JSONDecoder(), out or ""
+    i = out.find("{")
+    while i >= 0:
+        try:
+            data = dec.raw_decode(out, i)[0]
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("RESULTS_EXPLOIT"), list):
+            return data
+        i = out.find("{", i + 1)
+    return None
+
+
 def _ss_parse(out):
     """Parsea el JSON de `searchsploit -j` → lista de {title, edb, path, platform, type, sev}.
     Dedupe por EDB-ID (título si no hay EDB-ID, p. ej. 'Codes' vacío): confirmado en un run
@@ -21694,18 +21726,9 @@ def _ss_parse(out):
     '.NET' — varios EDB-ID repetidos) — sin dedupe, se cuela dos veces en la lista
     Y en el conteo "N exploits en exploit-db" (hallazgos/quick-wins/HTML), que lo usa
     directamente con len(). Se mantiene el ORDEN (1ª aparición gana)."""
-    if not out:
+    data = _ss_json(out)
+    if data is None:
         return []
-    try:
-        data = json.loads(out)
-    except json.JSONDecodeError:
-        i = out.find("{")                          # searchsploit a veces antepone avisos
-        if i < 0:
-            return []
-        try:
-            data = json.loads(out[i:])
-        except json.JSONDecodeError:
-            return []
     res, seen = [], set()
     for e in data.get("RESULTS_EXPLOIT", []):
         title, typ = e.get("Title", ""), e.get("Type", "")
@@ -21730,8 +21753,9 @@ def _ss_parse(out):
 
 
 def searchsploit_one(term):
-    rc, out = run_capture(["searchsploit", "-j", term], timeout=30)
-    return _ss_parse(out)
+    """Exploits de `term`, o None si searchsploit falló (≠ sin coincidencias). Manda el JSON, no el rc."""
+    _rc, out = run_capture(["searchsploit", "-j", term], timeout=30)
+    return None if _ss_json(out) is None else _ss_parse(out)
 
 
 # ─── Productos web identificables solo por su título/cabecera (no por el banner
@@ -21859,7 +21883,7 @@ def _downgrade_old_samba_exploits(vulns, samba_version):
         return
     major = samba_version[0]
     shown = ".".join(str(n) for n in samba_version)
-    for v in vulns:
+    for v in vulns or []:
         if "samba" not in (v.get("product") or "").lower():
             continue
         for e in v.get("exploits", []):
@@ -21884,7 +21908,7 @@ def _downgrade_wrong_product_exploits(vulns, product_word):
     diferencia de _downgrade_old_samba_exploits (por eso va aparte, y aplica siempre, no solo
     cuando se conoce la versión). Muta 'vulns' en su sitio. Puro → testeable sin red."""
     rx = re.compile(r"\b" + re.escape(product_word) + r"\b", re.I)
-    for v in vulns:
+    for v in vulns or []:
         if product_word.lower() not in (v.get("product") or "").lower():
             continue
         for e in v.get("exploits", []):
@@ -21899,7 +21923,8 @@ def _downgrade_wrong_product_exploits(vulns, product_word):
 def vuln_search(services, host=None, whatweb_by_port=None):
     """Por cada versión detectada (product+version), busca en searchsploit.
     Devuelve None si no está instalado, o una lista (una fila por versión única,
-    con los puertos que la comparten y sus exploits).
+    con los puertos que la comparten y sus exploits). Si algún término falló, la fila
+    lleva "failed": sus exploits pueden estar incompletos.
 
     Dos pasadas extra sobre el matching genérico por product+version de nmap:
     - _known_web_product(): productos identificados por el título de la web, no
@@ -21918,12 +21943,13 @@ def vuln_search(services, host=None, whatweb_by_port=None):
             uniq.setdefault((prod, (p["version"] or "").strip()), []).append(p)
     out, cache = [], {}
     for (prod, ver), ps in uniq.items():
-        hits, term_used = [], ""
+        hits, term_used, failed = [], "", False
         for term in _ss_terms(prod, ver):
             term_used = term
             if term not in cache:
                 cache[term] = searchsploit_one(term)
-            hits = cache[term]
+            failed = failed or cache[term] is None
+            hits = cache[term] or []
             if hits:
                 break
         # set(): el mismo product+version puede repetirse en el mismo número de puerto
@@ -21932,6 +21958,8 @@ def vuln_search(services, host=None, whatweb_by_port=None):
         out.append({"ports": sorted({p["port"] for p in ps}),
                     "service": ps[0]["name"] or "?", "product": prod, "version": ver,
                     "term": term_used, "exploits": hits, "known": False, "known_note": ""})
+        if failed:
+            out[-1]["failed"] = True
 
     kw = _known_web_product(services, whatweb_by_port)
     if kw:
@@ -21939,7 +21967,9 @@ def vuln_search(services, host=None, whatweb_by_port=None):
         if name not in cache:
             cache[name] = searchsploit_one(name)
         out.append({"ports": [port], "service": "http", "product": name, "version": "",
-                    "term": name, "exploits": cache[name], "known": True, "known_note": note})
+                    "term": name, "exploits": cache[name] or [], "known": True, "known_note": note})
+        if cache[name] is None:
+            out[-1]["failed"] = True
 
     build = _detect_win_build(services, host)
     if build is not None and build >= WIN_MODERN_BUILD:
@@ -22729,8 +22759,11 @@ def render_vulns(vulns):
         return
     rows = [v for v in vulns if v["exploits"]]
     print(f"{C_BOLD}══ Exploits conocidos (searchsploit) ══{C_RESET}")
+    if any(v.get("failed") for v in vulns):
+        warn("searchsploit FALLÓ en alguna búsqueda: faltan resultados (NO significa que no haya exploits).")
     if not rows:
-        info("searchsploit: sin coincidencias para las versiones detectadas.")
+        if not any(v.get("failed") for v in vulns):
+            info("searchsploit: sin coincidencias para las versiones detectadas.")
         print(); return
     sevcol = {"critica": C_RED, "alta": C_YELLOW, "media": C_BLUE, "baja": C_GREY}
     # servicios con el exploit más crítico primero
@@ -24341,7 +24374,8 @@ def _fp_for_json(fp):
 
 
 def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits, vhosts, extra_domain,
-                  preliminary=False, quiet=False, phases_done=None, name="", no_fuzz=False, cves=None):
+                  preliminary=False, quiet=False, phases_done=None, name="", no_fuzz=False, cves=None,
+                  incomplete=()):
     """Vuelca report.html / report.md / findings.json con el estado actual.
     `preliminary`: marca el informe como pre-fuzzing (banner + auto-refresh).
     `no_fuzz`: --no-fuzz del operador — el aviso de "preliminar" NO puede decir que el
@@ -24421,6 +24455,8 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
             "domains": domains_out, "web": {str(k): v for k, v in web_hits.items()}, "vhosts": vhosts,
             "phases_done": phases_done or [],
         }
+        if incomplete:   # escaneos que fallaron y no dejan rastro por severidad (ver _incomplete_reasons)
+            data["incomplete"] = list(incomplete)
         # atómico: es la fuente de --resume y se reescribe cada pocos segundos durante ffuf
         _atomic_write_text(base / "findings.json", json.dumps(data, indent=2, ensure_ascii=False))
         if not quiet:
@@ -24629,6 +24665,16 @@ def _load_prev_findings(base):
     return data
 
 
+def _has_port_scan(base):
+    """¿Quedó un barrido de puertos completo y con algo dentro? Un nmap cortado deja el XML sin
+    cerrar, y --resume no lo reutilizaría."""
+    fast = base / "nmap" / "fast.xml"
+    if not fast.is_file() or _nmap_incomplete(fast):
+        return False
+    parsed = parse_nmap_xml(str(fast))
+    return bool(parsed and parsed["ports"])
+
+
 def _confirm_fresh_scan_overwrite(base, args):
     """Si `base` ya tiene un findings.json de un escaneo ANTERIOR y este run NO lleva --resume,
     ese escaneo está a punto de perderse: nmap reescribe sus XML (nmapdir) MUCHO antes de que se
@@ -24644,10 +24690,11 @@ def _confirm_fresh_scan_overwrite(base, args):
     if args.resume:
         return True
     prev = _load_prev_findings(base)
-    if prev is None:
+    if prev is None and not _has_port_scan(base):
         return True
-    prev_when = prev.get("generated", "?")
-    warn(f"{base} ya tiene un escaneo anterior ({prev_when}) y esta vez NO llevas --resume: nmap "
+    what = (f"un escaneo anterior ({prev.get('generated', '?')})" if prev is not None
+            else "puertos ya escaneados (nmap/fast.xml) de un run que no llegó a dejar informe")
+    warn(f"{base} ya tiene {what} y esta vez NO llevas --resume: nmap "
          "va a REESCRIBIR sus XML antes de que se guarde ningún informe nuevo — un Ctrl-C a "
          "mitad de este escaneo ya NO recupera el anterior. Si querías reutilizarlo (añadir "
          "credenciales nuevas, relanzar solo lo que falte…) aborta y repite el comando con --resume.")
@@ -24695,10 +24742,35 @@ def _diff_port_desc(p):
     return f"{p.get('port')}/{proto} {name}" + (f" ({prod})" if prod else "")
 
 
+def _incomplete_reasons(data):
+    """Por qué un findings.json NO recoge un run completo ([] si lo recoge). Las notas 'info' de
+    cobertura no cuentan: un run sano también las trae. Puro."""
+    out = []
+    if data.get("preliminary"):
+        out.append("informe preliminar (el run no llegó a terminar)")
+    stale = data.get("last_run_failed")
+    if stale:
+        why = stale.get("reason", "") if isinstance(stale, dict) else ""
+        out.append(f"el último intento NO completó el escaneo ({why})")
+    out += [str(x) for x in data.get("incomplete") or []]
+    for fp in data.get("footprints") or []:
+        if isinstance(fp, dict) and fp.get("phase") in ("scanmeta", "coverage"):
+            out += [str(f[1]) for f in fp.get("findings") or [] if len(f) == 2 and f[0] == "media"]
+    return list(dict.fromkeys(out))
+
+
+def _diff_missing_phases(a, b):
+    """Fases que `a` completó y `b` no (nada que decir si alguno no las registra)."""
+    pa, pb = a.get("phases_done"), b.get("phases_done")
+    if not isinstance(pa, list) or not isinstance(pb, list):
+        return []
+    return [n for n in ("footprint", "searchsploit", "cve", "creds_default") if n in pa and n not in pb]
+
+
 def _diff_scans(prev, cur):
     """Compara dos findings.json YA CARGADOS (dicts) y devuelve qué cambió. PURO → testeable en
     --selftest, sin red ni disco. Identidad de un puerto: (port, proto) normalizado; de un
-    hallazgo: su texto (el modelo de hallazgos usa el texto como clave única). TOLERA JSON
+    hallazgo: su texto sin la credencial concreta de «(cred X)», como en _all_findings. TOLERA JSON
     malformado/parcial sin reventar (clave 'ports'/'findings' a null, no-lista, o con entradas
     que no son dicts; 'posture' sin score numérico) — justo el caso de comparar escaneos de
     versiones/orígenes distintos, para el que existe este modo. Las listas salen ordenadas
@@ -24709,9 +24781,22 @@ def _diff_scans(prev, cur):
     def _ports(d):   # solo entradas que de verdad son dicts (un 'ports' null/str/escalar se ignora)
         return [p for p in (d.get("ports") or []) if isinstance(p, dict)]
 
-    def _finds(d):   # {texto: sev} de las entradas dict CON texto (el resto se ignora, no rompe)
-        return {f.get("text"): f.get("sev") for f in (d.get("findings") or [])
-                if isinstance(f, dict) and f.get("text")}
+    def _finds(d):   # {clave: (sev, texto)} de las entradas dict CON texto (el resto se ignora, no rompe)
+        found = {}
+        for f in d.get("findings") or []:
+            if not (isinstance(f, dict) and f.get("text")):
+                continue
+            sev, text = f.get("sev"), f["text"]
+            key = _CRED_TAG_RE.sub("(cred)", str(text))
+            if key not in found or SEV_ORDER.get(sev, 9) < SEV_ORDER.get(found[key][0], 9):
+                found[key] = (sev, text)
+        return found
+
+    def _why_incomplete(d, other):
+        missing = _diff_missing_phases(other, d)
+        return _incomplete_reasons(d) + ([f"fases sin hacer: {', '.join(missing)}"] if missing else [])
+
+    inc_prev, inc_cur = _why_incomplete(prev, cur), _why_incomplete(cur, prev)
 
     pv_ports = {_diff_port_key(p): p for p in _ports(prev)}
     cu_ports = {_diff_port_key(p): p for p in _ports(cur)}
@@ -24721,16 +24806,17 @@ def _diff_scans(prev, cur):
     for k in cu_ports:
         if k in pv_ports:
             a, b = pv_ports[k], cu_ports[k]
+            if inc_cur and not (b.get("name") or b.get("product")):
+                continue                     # sin enumerar en el nuevo: no es un cambio de servicio
             if (a.get("name"), a.get("product"), a.get("version")) != \
                (b.get("name"), b.get("product"), b.get("version")):
                 ports_changed.append((a, b))
-    # Hallazgos: clave = texto (el modelo (sev, texto) usa SOLO el texto como identidad).
     pv_find = _finds(prev)
     cu_find = _finds(cur)
-    find_added = [(cu_find[t], t) for t in cu_find if t not in pv_find]
-    find_removed = [(pv_find[t], t) for t in pv_find if t not in cu_find]
-    find_resev = [(t, pv_find[t], cu_find[t]) for t in cu_find
-                  if t in pv_find and pv_find[t] != cu_find[t]]
+    find_added = [cu_find[k] for k in cu_find if k not in pv_find]
+    find_removed = [pv_find[k] for k in pv_find if k not in cu_find]
+    find_resev = [(cu_find[k][1], pv_find[k][0], cu_find[k][0]) for k in cu_find
+                  if k in pv_find and pv_find[k][0] != cu_find[k][0]]
 
     def _psc(d):   # score de exposición SOLO si es numérico de verdad (ni bool ni str); si no, None
         p = d.get("posture")
@@ -24746,6 +24832,8 @@ def _diff_scans(prev, cur):
         "findings_resev": sorted(find_resev, key=lambda c: SEV_ORDER.get(c[2], 9)),
         "posture_prev": _psc(prev),
         "posture_cur": _psc(cur),
+        "incomplete_prev": inc_prev,
+        "incomplete_cur": inc_cur,
     }
 
 
@@ -24765,7 +24853,7 @@ def _diff_load(path):
         return None, f"no existe: {p}"
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, ValueError) as e:   # ValueError: JSON roto o fichero que no es UTF-8
         return None, f"no pude leer {p}: {e}"
     if not isinstance(data, dict):
         return None, f"{p} no parece un findings.json (no es un objeto JSON)"
@@ -24788,6 +24876,17 @@ def _run_diff(path_prev, path_cur):
         warn(f"los dos escaneos son de objetivos distintos: {tp} vs {tc} "
              "(se comparan igual, pero quizá no era lo que querías).")
     info(f"diff de escaneos:  ANTERIOR {tp} [{gp}]  →  NUEVO {tc} [{gc}]")
+    partial = d["incomplete_cur"]
+    for label, why, consequence in (
+            ("NUEVO", partial, "lo que falta en él NO se puede dar por resuelto"),
+            ("ANTERIOR", d["incomplete_prev"], "lo que sale como nuevo puede no serlo")):
+        if why:
+            warn(f"el escaneo {label} está INCOMPLETO: {consequence}.")
+            for reason in why[:4]:
+                reason = "".join(c if c.isprintable() else " " for c in reason[:160])   # sin perder acentos
+                print(f"    {C_GREY}· {reason}{C_RESET}")
+            if len(why) > 4:
+                print(f"    {C_GREY}· … y {len(why) - 4} motivo(s) más{C_RESET}")
     _sevcol = {"critica": C_RED + C_BOLD, "alta": C_RED, "media": C_YELLOW, "info": C_BLUE}
 
     print()
@@ -24798,7 +24897,8 @@ def _run_diff(path_prev, path_cur):
         for po in d["ports_added"]:
             print(f"  {C_GREEN}+ {_diff_port_desc(po)}{C_RESET}")
         for po in d["ports_removed"]:
-            print(f"  {C_GREY}- {_diff_port_desc(po)}  (ya no aparece){C_RESET}")
+            gone = "(no comprobado o ya no aparece)" if partial else "(ya no aparece)"
+            print(f"  {C_GREY}- {_diff_port_desc(po)}  {gone}{C_RESET}")
         for a, b in d["ports_changed"]:
             print(f"  {C_YELLOW}~ {_diff_port_desc(b)}{C_RESET}  "
                   f"{C_GREY}(antes: {_diff_port_desc(a)}){C_RESET}")
@@ -24816,13 +24916,16 @@ def _run_diff(path_prev, path_cur):
             arrow = "↑sev" if SEV_ORDER.get(new, 9) < SEV_ORDER.get(old, 9) else "↓sev"
             print(f"  {C_YELLOW}~{C_RESET} {co}[{old}]{C_RESET}→{cn}[{new}]{C_RESET} {arrow}  {t}")
         for sev, t in d["findings_removed"]:
-            print(f"  {C_GREY}- [{sev}] {t}  (resuelto / ya no detectado){C_RESET}")
+            gone = "(no comprobado o ya no detectado)" if partial else "(resuelto / ya no detectado)"
+            print(f"  {C_GREY}- [{sev}] {t}  {gone}{C_RESET}")
 
     print()
     sp, sc = d["posture_prev"], d["posture_cur"]
     if sp is not None and sc is not None:
         delta = sc - sp   # score alto = MENOS expuesto; subir es mejorar.
-        if delta > 0:
+        if delta > 0 and partial:
+            dcol, dtxt = C_YELLOW, "no comparable: el escaneo nuevo está incompleto"
+        elif delta > 0:
             dcol, dtxt = C_GREEN, f"+{delta} (menos expuesto)"
         elif delta < 0:
             dcol, dtxt = C_RED, f"{delta} (más expuesto)"
@@ -24832,7 +24935,9 @@ def _run_diff(path_prev, path_cur):
               f"{C_GREY}(100 = menos expuesto){C_RESET}")
 
     print()
-    if _diff_is_empty(d):
+    if _diff_is_empty(d) and partial:
+        warn("sin diferencias visibles, pero el escaneo nuevo está incompleto: no confirma nada.")
+    elif _diff_is_empty(d):
         good("los dos escaneos son idénticos en puertos, servicios y hallazgos.")
     else:
         na, nr = len(d["ports_added"]), len(d["ports_removed"])
@@ -24908,10 +25013,13 @@ def write_index(outdir):
         for k, v in sevs.items():
             tot_sev[k] = tot_sev.get(k, 0) + v
         stamp = data.get("generated", "")
+        prelim = bool(data.get("preliminary"))
         stale = data.get("last_run_failed") or {}
         if stale:
             stamp = (f"⚠ {stamp} — el intento de {stale.get('when', '?')} NO completó: "
                      f"{stale.get('reason', '')}")
+        if prelim:
+            stamp = f"⚠ preliminar (sin terminar) — {stamp}"
         rows.append((label, folder, n_ports, sevs, stamp, False))
 
     n_alta_total = tot_sev.get("critica", 0) + tot_sev.get("alta", 0)
@@ -24923,13 +25031,14 @@ def write_index(outdir):
 
     trs = []
     for label, folder, n_ports, sevs, when, has_errlog in sorted(
-            rows, key=lambda r: (r[2] is None, -sum(r[3].values()))):
+            rows, key=lambda r: (r[2] is None, -r[3].get("critica", 0), -r[3].get("alta", 0),
+                                 -r[3].get("media", 0), -sum(r[3].values()))):
         if n_ports is None:
             nota = "ver error.log" if has_errlog else "sin informe (petó antes del primer report.html)"
             trs.append(f'<tr><td>{_h(label)}</td><td class="miss" colspan="3">{_h(nota)}</td></tr>')
             continue
         sev_txt = ", ".join(f"{v} {k}" for k, v in sorted(sevs.items(), key=lambda kv: SEV_ORDER.get(kv[0], 9))) \
-            or "sin hallazgos"
+            or ("sin hallazgos todavía" if when.startswith("⚠ preliminar") else "sin hallazgos")
         trs.append(f'<tr><td><a href="{html.escape(folder)}/report.html">{_h(label)}</a></td>'
                    f'<td class="p">{n_ports}</td><td>{_h(sev_txt)}</td><td class="miss">{_h(when)}</td></tr>')
     tbl = ('<table><tr><th>Objetivo</th><th>Puertos</th><th>Hallazgos</th><th>Generado</th></tr>'
@@ -26077,6 +26186,11 @@ _MAX_CIDR_HOSTS = 65536   # tope de expand_targets para un CIDR: un /16 (65 534 
 # materializar millones/miles de millones de IPs en memoria antes de escanear nada.
 
 
+def _clean_spec(s):
+    """Objetivo sin comentario en línea ni BOM (un host nunca contiene '#')."""
+    return (s or "").split("#", 1)[0].strip().lstrip("\ufeff").strip()
+
+
 def expand_targets(specs):
     """Expande especificaciones a una lista de (ip, nombre): IP, CIDR (a.b.c.d/n),
     rango (a.b.c.d-e), o hostname (se resuelve a IP, conservando el nombre). Dedupe
@@ -26086,8 +26200,8 @@ def expand_targets(specs):
     por ip a secas descartaba uno de los dos en silencio."""
     out = []
     for s in specs:
-        s = (s or "").strip()
-        if not s or s.startswith("#"):
+        s = _clean_spec(s)
+        if not s:
             continue
         try:                                       # IP sola o CIDR
             net = ipaddress.ip_network(s, strict=False)
@@ -26129,7 +26243,7 @@ def expand_targets(specs):
         try:                                       # hostname → resolver
             rip = socket.gethostbyname(s)
             out.append((rip, s))
-        except OSError:
+        except (OSError, ValueError):              # ValueError: nombre imposible de codificar (IDNA)
             warn(f"no pude resolver '{s}', lo ignoro.")
     seen, dedup = set(), []
     for ip, name in out:
@@ -26316,6 +26430,7 @@ def run_one(ip, name, args, folder=None):
     _TLS.nmap_fresh_scan = False   # _nmap_run lo pone a True si --resume tuvo que re-escanear de verdad
     _TLS.nmap_problems = {}        # tag de escaneo → timeout/código de salida (ver _scan_problem)
     scan_gaps = []                 # lo que NO se llegó a comprobar (alimenta el ledger de cobertura)
+    scan_failed = []               # escaneos que fallaron: se guardan para que --diff no dé nada por resuelto
     _TLS.failed_phases = []        # fases que reventaron (ver _phase_fail)
     prev = _load_prev_findings(base) if args.resume else None
     # Lo ya rociado se conserva aunque cambien los puertos: las cuentas son las mismas
@@ -26409,6 +26524,7 @@ def run_one(ip, name, args, folder=None):
     if args.aggressive and not args.no_scripts and parsed is not None:
         _why_vuln = _scan_problem("vuln", nmapdir / "vuln.xml")
         if _why_vuln:
+            scan_failed.append(f"scripts vuln (Fase 2b) sin terminar: {_why_vuln}")
             scan_gaps.append(f"Los scripts vuln (Fase 2b) NO terminaron ({_why_vuln}): la ausencia de "
                              "hallazgos NSE de vulnerabilidad no significa que no las haya.")
     if parsed is None:
@@ -26445,6 +26561,7 @@ def run_one(ip, name, args, folder=None):
         udp_problem = _scan_problem("udp", nmapdir / "udp.xml")
         if udp_problem:
             warn(f"Barrido UDP incompleto: {udp_problem} — los puertos UDP pueden faltar en el informe.")
+            scan_failed.append(f"barrido UDP incompleto: {udp_problem}")
             scan_gaps.append(f"El barrido UDP FALLÓ o quedó incompleto ({udp_problem}): puede haber "
                              "SNMP/IPMI/TFTP sin ver. Repite con 'sudo nmap -sU'.")
 
@@ -26602,6 +26719,7 @@ def run_one(ip, name, args, folder=None):
 
     def _checkpoint():
         """Guarda lo obtenido tras cada fase: ni un Ctrl-C, ni un cierre de terminal, ni un kill lo pierden."""
+        _check_abort()
         if args.no_html:
             return
         try:
@@ -26626,7 +26744,7 @@ def run_one(ip, name, args, folder=None):
         if not args.no_html:
             write_reports(base, ip, services, host, fps + ([cov] if cov else []), v,
                           domains or discover_domains(services, host), web_hits, vhosts, extra_dom,
-                          phases_done=done, name=name, no_fuzz=args.no_fuzz, cves=c)
+                          phases_done=done, name=name, no_fuzz=args.no_fuzz, cves=c, incomplete=scan_failed)
             chown_results(base)
             warn(f"En {base} queda un informe PARCIAL con lo obtenido (--resume lo continúa).")
 
@@ -26683,7 +26801,12 @@ def run_one(ip, name, args, folder=None):
             _downgrade_old_samba_exploits(vulns, _detect_samba_version(footprints))
             _downgrade_wrong_product_exploits(vulns, "Samba")
             render_vulns(vulns)
-            searchsploit_ok = True
+            _ss_bad = [f"{v['product']} {v['version']}".strip() for v in vulns or [] if v.get("failed")]
+            if _ss_bad:
+                scan_gaps.append(("media", f"searchsploit FALLÓ para {', '.join(_ss_bad)}: NO significa que "
+                                           "no haya exploits. Repite con --resume."))
+            # sin instalar (None) o con fallos no se da por hecha: --resume la reintenta
+            searchsploit_ok = vulns is not None and not _ss_bad
         except Exception as e:
             _phase_fail("searchsploit", e, base)
 
@@ -27008,7 +27131,8 @@ def run_one(ip, name, args, folder=None):
         if not args.no_html:
             write_reports(base, ip, services, host, footprints, vulns, domains, web_hits, vhosts,
                           extra_dom, preliminary=preliminary, quiet=quiet, phases_done=phases_done,
-                          name=name, no_fuzz=args.no_fuzz, cves=cves)
+                          name=name, no_fuzz=args.no_fuzz, cves=cves,
+                          incomplete=scan_failed)
 
     # Primer informe HTML: en cuanto el footprint RÁPIDO (SMB/WinRM/RDP/NFS/DNS/SNMP/…
     # + fingerprint web básico) + exploits + credenciales están listos — y ANTES de
@@ -27353,6 +27477,7 @@ def run_one(ip, name, args, folder=None):
             footprints.append(vw)
 
         render_quick_wins(quick_wins(footprints, vulns))   # lo más accionable, al final y bien visible
+        _check_abort()   # el fuzzing se traga el Ctrl-C: que un run abortado no conste como completo
         completed = True
     finally:
         # Fase 8 — informe DEFINITIVO: se escribe SIEMPRE, aun si el fuzzing se
@@ -27389,13 +27514,16 @@ def _save_partial(base, before, reason):
     """run_one no terminó: si ya había pasado el escaneo, escribe el informe parcial (ver
     _on_interrupt); si no llegó a escribir nada nuevo, marca como antiguo el que hubiera."""
     save, _TLS.on_interrupt = getattr(_TLS, "on_interrupt", None), None
+    saved = False
     if save:
         try:
             save()
-            return
+            saved = True
         except Exception as e:
             warn(f"no pude guardar el informe parcial: {e}")
-    if before is not None and _file_stamp(base / "findings.json") == before:
+    if _file_stamp(base / "findings.json") == before and _has_port_scan(base):
+        info(f"Lo ya escaneado queda en {base / 'nmap'}: repite el mismo comando con --resume para reutilizarlo.")
+    if not saved and before is not None and _file_stamp(base / "findings.json") == before:
         _mark_stale_report(base, reason)
 
 
@@ -27427,22 +27555,46 @@ def _run_one_guarded(ip, name, args, folder=None):
 
 
 # ───────────────────────── main ─────────────────────────
+def _strip_rc_comment(line):
+    """Quita el comentario de una línea del rc: '#' solo lo abre fuera de comillas y al principio o
+    tras un espacio (shlex cortaría también 'Pa#ss')."""
+    quote, escaped = "", False
+    for i, ch in enumerate(line):
+        if escaped:
+            escaped = False
+        elif ch == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i]
+    return line
+
+
 def _load_rc_args(path=None):
     """Lee ~/.palantirrc (flags por defecto; varios por línea, '#' comenta) y los
     devuelve como lista para anteponerlos a los de la CLI: un VALOR dado en la línea de
     comandos gana, pero un interruptor puesto en el rc (--stealth, --resume…) no tiene
-    opuesto y solo se quita editando el fichero. Bajo sudo lee el del usuario real."""
+    opuesto y solo se quita editando el fichero. Bajo sudo lee el del usuario real.
+    Lanza OSError/ValueError si no se puede leer entero: con medio rc se perdería, p. ej., --stealth.
+    El mensaje no repite la línea, que puede llevar una contraseña."""
     rc = Path(path) if path else default_outdir_home() / ".palantirrc"
     if not rc.is_file():
         return []
     out = []
+    raw = rc.read_bytes()
     try:
-        for line in rc.read_text(encoding="utf-8").splitlines():
-            line = line.split("#", 1)[0].strip()
-            if line:
-                out += shlex.split(line)
-    except (OSError, ValueError) as _swallowed:
-        _dbg('no pude leer el fichero rc', _swallowed)
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"{rc}, línea {raw[:e.start].count(10) + 1}: no es UTF-8") from None
+    for n, line in enumerate(text.splitlines(), 1):
+        try:
+            out += shlex.split(_strip_rc_comment(line))
+        except ValueError as e:
+            raise ValueError(f"{rc}, línea {n}: {e}") from None
     return out
 
 
@@ -27790,7 +27942,13 @@ def _build_argparser():
 
 def main():
     ap = _build_argparser()
-    rc_args = _load_rc_args()
+    _ABORT.clear()
+    try:
+        rc_args = _load_rc_args()
+    except (OSError, ValueError) as e:
+        if not {"-h", "--help", "--version"} & set(sys.argv[1:]):
+            err(f"no pude leer el fichero rc: {e}. Corrígelo antes de seguir."); return 1
+        rc_args = []
     args = ap.parse_args(rc_args + sys.argv[1:])   # ~/.palantirrc primero → la CLI gana
     _rescue_swallowed_target(ap, args)
     _bad = _numeric_args_error(args)
@@ -27891,7 +28049,8 @@ def main():
     specs = []
     if args.targets:
         try:
-            specs += Path(args.targets).read_text().splitlines()
+            # limpiar AQUÍ: el ping-sweep mira los specs crudos, no solo expand_targets
+            specs += map(_clean_spec, _decode_dump_bytes(Path(args.targets).read_bytes()).splitlines())
         except OSError as e:
             err(f"no pude leer {args.targets}: {e}"); return 1
     if args.target:
@@ -28026,6 +28185,14 @@ def main():
 
     jobs = min(max(1, args.jobs), len(targets))   # al menos 1, nunca más que objetivos
 
+    def _index_on_abort():   # lo que sí terminó queda indexado; nada de esto cambia el rc 130
+        if args.no_html:
+            return
+        try:
+            write_index(args.outdir)
+        except (KeyboardInterrupt, Exception) as e:
+            warn(f"no pude generar el índice: {e!r}")
+
     # Secuencial (--jobs 1, por defecto): comportamiento de siempre, salida limpia y prompts.
     if jobs <= 1:
         rc = 0
@@ -28037,7 +28204,9 @@ def main():
                 if not _run_one_guarded(tip, tname, args, folder=folders[(tip, tname)]):
                     rc = 1
             except KeyboardInterrupt:
-                err("interrumpido por el usuario."); return 130
+                err("interrumpido por el usuario.")
+                _index_on_abort()
+                return 130
         if not args.no_html:
             write_index(args.outdir)
         return rc
@@ -28052,7 +28221,13 @@ def main():
 
     def _worker(tip, tname):
         _TLS.tag = f"{C_GREY}[{tip}]{C_RESET} "
-        return _run_one_guarded(tip, tname, args, folder=folders[(tip, tname)])
+        try:
+            _check_abort()
+            return _run_one_guarded(tip, tname, args, folder=folders[(tip, tname)])
+        except KeyboardInterrupt:
+            if not _ABORT.is_set():
+                raise
+            return False   # ya guardó lo que tenía; que result() no lo re-lance
 
     rc = 0
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
@@ -28062,9 +28237,20 @@ def main():
             if not fut.result():
                 rc = 1
     except KeyboardInterrupt:
-        err("interrumpido por el usuario; cancelo lo que no haya empezado "
-            "(los escaneos en curso terminan y dejan su informe)…")
-        ex.shutdown(wait=False, cancel_futures=True)
+        _ABORT.set()
+        _FUZZ_STOP.set()
+        err("interrumpido por el usuario; no lanzo nada más. Espero a los objetivos en curso: dejan informe "
+            "parcial si ya habían terminado el escaneo; si no, solo los XML de nmap (repite con --resume)…")
+        # Hay que esperarlos: un hilo vivo al apagar el intérprete ya no puede crear pools y revienta.
+        running = [f for f in futs if not f.cancel()]
+        while True:
+            try:
+                concurrent.futures.wait(running)
+                break
+            except KeyboardInterrupt:
+                warn("aún guardando los informes parciales, un momento…")
+        ex.shutdown(wait=True)
+        _index_on_abort()
         return 130
     ex.shutdown(wait=True)
     if not args.no_html:

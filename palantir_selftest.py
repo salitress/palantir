@@ -19,6 +19,232 @@ mypy ignore_errors) en vez de pedirle las mismas garantías estáticas que a un 
 
 def _selftest_nucleo():
     """Regresiones de ciclo del run: --jobs, Ctrl-C, --diff, --targets, .palantirrc, searchsploit."""
+    import contextlib
+    import io
+    import tempfile
+
+    def _quiet(fn, *a, **k):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            return fn(*a, **k), buf.getvalue()
+
+    @contextlib.contextmanager
+    def _patched(**fakes):
+        saved = {k: globals()[k] for k in fakes if k in globals()}
+        globals().update(fakes)
+        try:
+            yield
+        finally:
+            globals().update(saved)
+
+    @contextlib.contextmanager
+    def _fake_main(*argv, **fakes):
+        """main() sin nmap, sin ~/.palantirrc y sin preflight; restaura todo lo que main toca."""
+        names = ("RESUME", "SNMP_WORDLIST", "NIKTO", "CMS_SCAN", "CRAWL", "CONNECT", "NUCLEI", "SPIDER",
+                 "SPIDER_PATTERN", "TUNNEL", "USERENUM_WORDLIST", "NO_USERENUM", "SPRAY_PASSWORDS",
+                 "SHOW_SECRETS", "VERBOSE", "LOOT", "LOOT_MAX_MB", "FUZZ_BUDGET_S")
+        flags = {n: globals()[n] for n in names}
+        real = sys.argv, sys.stdout, sys.stderr, shutil.which
+        sys.argv = ["palantir", *argv]
+        shutil.which = lambda n, *a, **k: f"/usr/bin/{n}"
+        base = {"_load_rc_args": lambda path=None: [], "preflight": lambda *a, **k: True,
+                "is_root": lambda: False}
+        try:
+            with _patched(**{**base, **fakes}):
+                yield
+        finally:
+            sys.argv, sys.stdout, sys.stderr, shutil.which = real
+            globals().update(flags)
+            for ev in (globals().get("_ABORT"), _FUZZ_STOP):
+                if ev is not None:
+                    ev.clear()
+
+    with tempfile.TemporaryDirectory() as _td:
+        td = Path(_td)
+
+        # nucleo-1: con --jobs, tras el Ctrl-C no se lanza nada y se espera a los hilos antes de salir
+        started, log, index = threading.Barrier(3), [], []
+
+        def _guarded_jobs(ip, name, args, folder=None):
+            started.wait(2)
+            ev = globals().get("_ABORT")
+            if ev is None or not ev.wait(2):
+                log.append("sin aviso de aborto")
+                return True
+            for launch in (run, run_capture):
+                try:
+                    launch(["palantir-selftest-no-existe"])
+                    log.append("lanzado tras abortar")
+                except KeyboardInterrupt:
+                    pass
+            time.sleep(0.05)
+            log.append("fin")
+            raise KeyboardInterrupt        # como _run_one_guarded tras guardar el parcial
+
+        def _ctrl_c(futs):
+            started.wait(2)
+            raise KeyboardInterrupt
+
+        real_ac = concurrent.futures.as_completed
+        with _fake_main("127.0.0.1-2", "--jobs", "2", "-o", str(td / "j"),
+                        _run_one_guarded=_guarded_jobs, write_index=index.append):
+            concurrent.futures.as_completed = _ctrl_c
+            try:
+                rc, _out = _quiet(main)
+            finally:
+                concurrent.futures.as_completed = real_ac
+            seen = list(log)
+        time.sleep(0.1)
+        assert rc == 130 and seen == ["fin", "fin"], (rc, seen, log)
+        assert len(index) == 1, index     # nucleo-8 (rama --jobs)
+
+        # nucleo-8: Ctrl-C en el segundo objetivo deja índice de lo ya escaneado
+        done, index = [], []
+
+        def _guarded_seq(ip, name, args, folder=None):
+            if done:
+                raise KeyboardInterrupt
+            done.append(ip)
+            return True
+        with _fake_main("127.0.0.1-2", "-o", str(td / "s"),
+                        _run_one_guarded=_guarded_seq, write_index=index.append):
+            rc, _out = _quiet(main)
+        assert rc == 130 and len(index) == 1, (rc, index)
+
+        # nucleo-5 / nucleo-6: comentarios en línea, BOM y UTF-16 en --targets; --diff con bytes raros
+        assert _quiet(expand_targets, ["127.0.0.1 # dc01"])[0] == [("127.0.0.1", "")]
+        assert _quiet(expand_targets, ["\ufeff127.0.0.1"])[0] == [("127.0.0.1", "")]
+        tf, got = td / "t.txt", []
+        for enc in ("utf-8-sig", "utf-16"):
+            tf.write_bytes("127.0.0.1 # dc01\r\n# nota\r\n127.0.0.2\r\n".encode(enc))
+            got.clear()
+            with _fake_main("--targets", str(tf), "-o", str(td / "t"), write_index=lambda o: None,
+                            _run_one_guarded=lambda ip, name, a, folder=None: got.append((ip, name)) or True):
+                rc, _out = _quiet(main)
+            assert rc == 0 and got == [("127.0.0.1", ""), ("127.0.0.2", "")], (enc, rc, got, _out)
+        tf.write_bytes(b"\xff\x00basura")
+        data, why = _diff_load(str(tf))
+        assert data is None and "no pude leer" in why, why
+        tf.write_bytes(b"127.0.0.1\n\xff\n")
+        with _fake_main("--targets", str(tf), "-o", str(td / "t"), write_index=lambda o: None,
+                        _run_one_guarded=lambda *a, **k: True):
+            assert _quiet(main)[0] == 0
+
+        # nucleo-4: '#' dentro de comillas o pegado a palabra no es comentario; un rc roto se ve
+        rc_file = td / "rc"
+        rc_file.write_bytes("--spray 'Verano2024#'  # it's x\n-p Pa#ss\n--stealth # no\n'#abc'\n"
+                            .encode("utf-8-sig"))
+        assert _load_rc_args(rc_file) == ["--spray", "Verano2024#", "-p", "Pa#ss", "--stealth", "#abc"]
+        for bad in (b"--stealth\n-p 'secreto\n", b"--stealth\n\xff\n"):
+            rc_file.write_bytes(bad)
+            try:
+                _load_rc_args(rc_file)
+                raise AssertionError("un rc roto se aceptó a medias")
+            except ValueError as e:
+                assert "línea 2" in str(e) and "secreto" not in str(e), e
+        real_load = _load_rc_args
+        with _fake_main("127.0.0.1", "-o", str(td / "rc_out"), _load_rc_args=lambda: real_load(rc_file)):
+            rc, _out = _quiet(main)
+        assert rc == 1 and "línea 2" in _out, (rc, _out)
+
+        # nucleo-2: searchsploit que falla no es «sin coincidencias»
+        js = '{"RESULTS_EXPLOIT": [{"Title": "X RCE", "EDB-ID": "1"}]}'
+        for res, ok in (((None, ""), False), ((2, "database missing"), False), ((0, "no json"), False),
+                        ((0, "aviso {x}\n" + js + "\ngrep: warning"), True), ((2, js), True)):
+            with _patched(run_capture=lambda *a, _r=res, **k: _r):
+                hits = searchsploit_one("x")
+            assert (hits is not None and len(hits) == 1) if ok else hits is None, (res, hits)
+        svc = {"port": 80, "proto": "tcp", "name": "http", "product": "Apache httpd", "version": "2.4.49",
+               "scripts": {}}
+        with _patched(have=lambda n: True, searchsploit_one=lambda t: None):
+            rows, _out = _quiet(vuln_search, [svc])
+        assert rows[0].get("failed") and "sin coincidencias" not in _quiet(render_vulns, rows)[1]
+        # web-11: sin searchsploit (None) las rebajas no revientan
+        _downgrade_wrong_product_exploits(None, "Samba")
+        _downgrade_old_samba_exploits(None, (4, 1, 0))
+
+        # run_one de punta a punta con la red simulada (nucleo-2, web-11, nucleo-3)
+        def _run(outdir, **over):
+            args = _build_argparser().parse_args(["10.9.9.9", "-o", str(outdir), "--no-creds", "--no-fuzz"])
+            args._noninteractive = True
+            fakes = dict(fast_ports=lambda *a, **k: [22], grab_all_banners=lambda *a, **k: None,
+                         deep_scan=lambda *a, **k: {"ports": [dict(svc, port=22, extrainfo="", banner="",
+                                                                   tunnel="", state="open")], "host": {}},
+                         footprint_services=lambda *a, **k: ([], {}), primary_web_ports=lambda i, w, h=(): (w, {}, []),
+                         udp_scan=lambda *a, **k: [], maybe_add_hosts=lambda *a, **k: None,
+                         chown_dirs=lambda *a: None, chown_results=lambda *a: None,
+                         _make_hostname_symlinks=lambda *a, **k: None, is_root=lambda: False)
+            old_log = _commands_log()
+            try:
+                with _patched(**{**fakes, **over}):
+                    _ret, out = _quiet(run_one, "10.9.9.9", "", args)
+            finally:
+                _set_commands_log(old_log)
+                _TLS.nmap_problems = {}
+            return json.loads((Path(outdir) / "10.9.9.9" / "findings.json").read_text()), out
+
+        d, _out = _run(td / "ss", have=lambda n: True, searchsploit_one=lambda t: None)
+        assert "searchsploit" not in d["phases_done"], d["phases_done"]
+        assert any("searchsploit FALLÓ" in f["text"] for fp in d["footprints"]
+                   for f in [{"text": x[1]} for x in fp["findings"]]), d["footprints"]
+        d, out = _run(td / "noss", have=lambda n: False)
+        assert "searchsploit" not in d["phases_done"] and "falló" not in out and "no está instalado" in out, out
+        # el fallo de UDP no lleva severidad 'media': --diff lo sabe por la clave 'incomplete'
+        def _udp_cut(*a, **k):
+            _TLS.nmap_problems["udp"] = "timeout"
+            return []
+        d, _out = _run(td / "udp", have=lambda n: False, is_root=lambda: True, udp_scan=_udp_cut)
+        assert any("UDP" in x for x in d.get("incomplete", [])), d.get("incomplete")
+
+        # nucleo-3 / informe-2: un run incompleto no «resuelve» nada
+        full = {"target": "10.0.0.1", "phases_done": ["footprint", "searchsploit"], "posture": {"score": 59},
+                "ports": [{"port": 22, "proto": "tcp", "name": "ssh"}, {"port": 80, "proto": "tcp", "name": "http"}],
+                "findings": [{"sev": "critica", "text": "EternalBlue"}], "footprints": []}
+        empty = dict(full, ports=[{"port": 22, "proto": "tcp", "name": ""}], findings=[], posture={"score": 100})
+        (td / "a.json").write_text(json.dumps(full))
+        media = [{"phase": "scanmeta", "findings": [["media", "Escaneo: la Fase 2 NO terminó limpia"]]}]
+        for mark in ({"preliminary": True}, {"last_run_failed": {"reason": "x"}}, {"footprints": media},
+                     {"incomplete": ["udp"]}, {"phases_done": ["footprint"]}):
+            (td / "b.json").write_text(json.dumps(dict(empty, **mark)))
+            _rc, out = _quiet(_run_diff, str(td / "a.json"), str(td / "b.json"))
+            assert "INCOMPLETO" in out and "no comprobado" in out, (mark, out)
+            assert "resuelto /" not in out and "(menos expuesto)" not in out, (mark, out)
+            assert _diff_scans(full, dict(empty, **mark))["ports_changed"] == [], mark
+        (td / "b.json").write_text(json.dumps(dict(empty, footprints=[
+            {"phase": "coverage", "findings": [["info", "No se lanzó nikto"]]}])))
+        _rc, out = _quiet(_run_diff, str(td / "a.json"), str(td / "b.json"))
+        assert "INCOMPLETO" not in out and "resuelto /" in out and "(menos expuesto)" in out, out
+        one = {"findings": [{"sev": "info", "text": "AD (cred alice): sin bloqueo"}]}
+        two = {"findings": [{"sev": "info", "text": "AD (cred alice, bob): sin bloqueo"}]}
+        assert _diff_is_empty(_diff_scans(one, two))
+
+        # informe-7: el índice ordena por gravedad y marca los preliminares
+        for name, sevs, prelim in (("ruido", ["info"] * 40, False), ("grave", ["critica"], False),
+                                   ("cortado", [], True)):
+            (td / "idx" / name).mkdir(parents=True)
+            (td / "idx" / name / "findings.json").write_text(json.dumps(
+                {"target": name, "preliminary": prelim, "findings": [{"sev": s} for s in sevs]}))
+        _quiet(write_index, str(td / "idx"))
+        page = (td / "idx" / "index.html").read_text()
+        assert page.index("grave/report.html") < page.index("ruido/report.html"), page
+        assert "preliminar (sin terminar)" in page and "sin hallazgos todavía" in page
+
+        # nucleo-7: un fast.xml completo cuenta como escaneo previo, y el Ctrl-C sugiere --resume
+        base = td / "n7"
+        (base / "nmap").mkdir(parents=True)
+        fast = base / "nmap" / "fast.xml"
+        xml = ('<?xml version="1.0"?><nmaprun><host><ports><port protocol="tcp" portid="22"><state state="open"/>'
+               '</port></ports></host><runstats><finished exit="success"/></runstats></nmaprun>')
+        args = _build_argparser().parse_args(["10.9.9.9"])
+        args._noninteractive = True
+        for text, warned in ((xml, True), (xml[:80], False)):
+            fast.write_text(text)
+            ok, out = _quiet(_confirm_fresh_scan_overwrite, base, args)
+            assert ok and ("--resume" in out) is warned, (text, out)
+        fast.write_text(xml)
+        _TLS.on_interrupt = None
+        _rc, out = _quiet(_save_partial, base, None, "interrumpido con Ctrl-C")
+        assert "--resume" in out, out
 
 
 def _selftest_web():
