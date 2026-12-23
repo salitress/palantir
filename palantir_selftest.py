@@ -1126,7 +1126,220 @@ def _selftest_aud_smb():
 
 def _selftest_aud_nxc():
     """Regresiones de la auditoría 2.39.2: lote nxc."""
-    pass
+
+    def _nxl(mod, msg, proto_port="445", host="DC01"):
+        """Copia local del helper de _selftest_impl (es un cierre suyo, no llega aquí): línea con
+        el formato REAL del logger de nxc (nxc/logger.py v1.5.1)."""
+        n = mod.upper()
+        n = n[:8] + "..." if len(n) > 11 else n
+        return f"{n:<11} 10.10.11.222    {proto_port:<6} {host:<16} {msg}"
+
+    # NXC-1: use_krb/dc_host tienen que llegar desde _dump_sam_lsa hasta sus propias llamadas
+    # ('-k' en --sam/--lsa, que comparten base_cmd; use_krb aparte en _dump_lsassy, que con
+    # Kerberos-only se omite limpio en vez de intentar una sesión SMB sin Kerberos que fallaría
+    # SIEMPRE). Con el bug viejo _dump_sam_lsa ni siquiera aceptaba use_krb/dc_host.
+    _seen_cmds_n1 = []
+
+    def _fake_rc_n1(cmd, timeout=None, quiet=False, **kw):
+        _seen_cmds_n1.append(cmd)
+        if "--sam" in cmd:
+            return 0, "SMB         10.0.0.5        445    DC01             [+] CORP\\adm:Pw (Pwn3d!)\n"
+        return 0, ""
+
+    _orig_rc_n1 = globals()["run_capture"]
+    globals()["run_capture"] = _fake_rc_n1
+    try:
+        _res1 = {"findings": [], "steps": [], "next": []}
+        _dump_sam_lsa(_res1, "nxc", "10.0.0.5", "adm", "Pw", use_krb=True, dc_host="dc01.corp.local")
+        assert _seen_cmds_n1 and "-k" in _seen_cmds_n1[0], _seen_cmds_n1[0]          # --sam con '-k'
+        assert "-k" in _seen_cmds_n1[1] and "--lsa" in _seen_cmds_n1[1], _seen_cmds_n1[1]   # --lsa (mismo base_cmd)
+        assert any(st["cmd"].endswith("-M lsassy") and st["ok"] is False and "Kerberos" in st["note"]
+                   for st in _res1["steps"]), _res1["steps"]   # lsassy se omite limpio, no se lanza sin Kerberos
+    finally:
+        globals()["run_capture"] = _orig_rc_n1
+
+    # NXC-5: un rc=None (timeout real, no 'sin hallazgo') en --sam/--lsa/lsassy/iis/los 2 lotes
+    # batched tiene que dejar un hueco de cobertura explícito — antes se leía exactamente igual
+    # que "no había nada que sacar".
+    def _fake_rc_timeout(cmd, timeout=None, quiet=False, **kw):
+        return None, "salida parcial"
+
+    _orig_rc_n5 = globals()["run_capture"]
+    globals()["run_capture"] = _fake_rc_timeout
+    try:
+        _res5 = {"findings": [], "steps": [], "next": []}
+        login_ok_n5 = _dump_sam(_res5, ["nxc", "smb", "10.0.0.5", "-u", "a", "-p", "b"], "nxc smb 10.0.0.5 -u a -p b", "10.0.0.5", "b", None)
+        # un timeout NO es un login rechazado: _dump_sam devuelve None (no False) para que
+        # _dump_sam_lsa no lo cuente como credencial inválida.
+        assert login_ok_n5 is None, login_ok_n5
+        assert any("timeout" in g and "--sam" in g for g in _res5.get("gaps", [])), _res5.get("gaps")
+
+        _res5b = {"findings": [], "steps": [], "next": []}
+        _dump_lsassy(_res5b, ["nxc", "smb", "10.0.0.5", "-u", "a", "-p", "b"], "nxc smb 10.0.0.5 -u a -p b", "10.0.0.5", "b", None)
+        assert any("LSASS" in g and "timeout" in g for g in _res5b.get("gaps", [])), _res5b.get("gaps")
+
+        # Un timeout de --sam dentro de _dump_sam_lsa deja UN solo hueco (el del timeout) y NO el
+        # falso "login rechazado"/"no pudo autenticar" (motivos distintos: la regla pide decir lo no
+        # comprobado una vez y en su sitio).
+        _res5c = {"findings": [], "steps": [], "next": []}
+        _dump_sam_lsa(_res5c, "nxc", "10.0.0.5", "adm", "Pw")
+        assert any("timeout" in g for g in _res5c.get("gaps", [])), _res5c.get("gaps")
+        assert not any("login rechazado" in g for g in _res5c.get("gaps", [])), _res5c.get("gaps")
+        assert not any("no pudo autenticar" in t for _s, t in _res5c["findings"]), _res5c["findings"]
+    finally:
+        globals()["run_capture"] = _orig_rc_n5
+
+    # NXC-5 (login RECHAZADO, no timeout): un rechazo real de la credencial en el volcado (rc=0 con
+    # STATUS_NOT_SUPPORTED) SÍ deja el hueco 'login rechazado' y corta la cadena — distinto del timeout.
+    def _fake_rc_reject(cmd, timeout=None, quiet=False, **kw):
+        return 0, "SMB  10.0.0.5  445  DC01  [-] CORP\\adm:Pw STATUS_NOT_SUPPORTED\n"
+
+    _orig_rc_n5r = globals()["run_capture"]
+    globals()["run_capture"] = _fake_rc_reject
+    try:
+        _res5r = {"findings": [], "steps": [], "next": []}
+        _dump_sam_lsa(_res5r, "nxc", "10.0.0.5", "adm", "Pw", use_krb=True)
+        assert any("login rechazado" in g for g in _res5r.get("gaps", [])), _res5r.get("gaps")
+        assert len(_res5r["steps"]) == 1, _res5r["steps"]   # cadena cortada: solo el paso '--sam'
+    finally:
+        globals()["run_capture"] = _orig_rc_n5r
+
+    # NXC-5 (--lsa falso 'ok'): con --verbose un login FALLIDO deja líneas de log INFO indentadas
+    # (RichHandler las sangra a la columna del mensaje) que _parse_nxc_lsa metía en "raw" → el paso
+    # salía en VERDE sin haber volcado nada. _strip_nxc_noise ANTES de parsear las quita.
+    _pad = " " * 20
+    def _fake_rc_lsa_noise(cmd, timeout=None, quiet=False, **kw):
+        return 0, ("SMB         10.0.0.5        445    DC01             [-] CORP\\a:b STATUS_LOGON_FAILURE\n"
+                   + _pad + "hostname=DC01, kerberos=False, domain=CORP, ipv6=False\n"
+                   + _pad + "Creating SMBv1 connection...\n")
+
+    _orig_rc_n5l = globals()["run_capture"]
+    globals()["run_capture"] = _fake_rc_lsa_noise
+    try:
+        _res5l = {"findings": [], "steps": [], "next": []}
+        _dump_lsa(_res5l, ["nxc", "smb", "10.0.0.5", "-u", "a", "-p", "b"], "nxc smb 10.0.0.5 -u a -p b", "10.0.0.5", "b", None)
+        assert _res5l["steps"] and _res5l["steps"][-1]["ok"] is False, _res5l["steps"]
+    finally:
+        globals()["run_capture"] = _orig_rc_n5l
+
+    # NXC-7: keepass_discover.py junta TODAS las rutas tras un único 'Found <file1>' (bug del
+    # propio módulo: separa por '\r\n' lo que connection.execute() unió con '\n') — las rutas
+    # siguientes llegan SUELTAS, sin prefijo de módulo ni 'Found' delante (caso REAL: solo la 1ª
+    # línea física lo lleva). _nxc_split_by_module las asigna al último módulo y
+    # _parse_keepass_discover las acepta como fichero. Antes se perdían.
+    _kp7_out = "\n".join([
+        _nxl("keepass_discover", "Found C:\\Users\\bob\\Documents\\vault.kdbx"),
+        "C:\\Program Files\\KeePass\\KeePass.config.xml",   # SIN prefijo (bug real del módulo)
+        "C:\\Program Files\\KeePass\\KeePass.exe"])
+    _kp7 = _parse_keepass_discover(_kp7_out)
+    assert _kp7["files"] == ["C:\\Users\\bob\\Documents\\vault.kdbx",
+                              "C:\\Program Files\\KeePass\\KeePass.config.xml",
+                              "C:\\Program Files\\KeePass\\KeePass.exe"], _kp7["files"]
+
+    # NXC-7 (caller): keepass2john SOLO sobre el .kdbx (no KeePass.exe/.config.xml), con la
+    # descarga previa y el nombre LOCAL como basename limpio ('vault.kdbx', no la ruta Windows
+    # entera — Path(...).name no parte por '\' en Linux).
+    def _fake_rc_kp7(res, base_cmd, mods, timeout, runner=None):
+        return 0, (_kp7_out if "keepass_discover" in mods else ""), {}
+    _orig_runmods_kp7 = globals()["_run_nxc_mods"]
+    globals()["_run_nxc_mods"] = _fake_rc_kp7
+    try:
+        _res_kp7 = {"findings": [], "steps": [], "next": [], "_cmd_for": {}}
+        _dump_creds_batch1(_res_kp7, ["nxc", "smb", "10.0.0.5", "-u", "a", "-p", "b"],
+                            "nxc smb 10.0.0.5 -u a -p b", "10.0.0.5", "b", None)
+        _cmds_kp7 = [c for cs in _res_kp7.get("_cmd_for", {}).values() for c in cs]
+        _kp7_txt = "\n".join(_cmds_kp7)
+        assert "keepass2john vault.kdbx" in _kp7_txt, _cmds_kp7      # basename limpio, sobre el .kdbx
+        assert "KeePass.exe" not in _kp7_txt, _cmds_kp7             # NUNCA keepass2john sobre el .exe
+        assert "--get-file" in _kp7_txt, _cmds_kp7                  # descarga previa (keepass2john corre local)
+    finally:
+        globals()["_run_nxc_mods"] = _orig_runmods_kp7
+
+    # NXC-9: dos GptTmpl.inf (GPO) que dan el MISMO privilegio a titulares DISTINTOS ya no se
+    # dedupean por el nombre del privilegio a secas (se perdía la 2ª GPO); y con titulares SOLO
+    # de fábrica (Administrators/Backup Operators/…) ya no sale un 'alta' por cada privilegio
+    # peligroso de cualquier DC (ruido).
+    _gpp9_out = "\n".join([
+        _nxl("gpp_privileges", "[+] Privileges extracted from GPO-A/GptTmpl.inf:"),
+        _nxl("gpp_privileges", "SeDebugPrivilege: Administrators"),
+        _nxl("gpp_privileges", "[+] Privileges extracted from GPO-B/GptTmpl.inf:"),
+        _nxl("gpp_privileges", "SeDebugPrivilege: rogue_svc")])
+    _gpp9_res, _gpp9_seen = {"findings": []}, set()
+    assert _gpp_priv_findings(_gpp9_res, "op", _gpp9_out, _gpp9_seen) is True
+    assert any("rogue_svc" in t and "NO de fábrica" in t for _s, t in _gpp9_res["findings"]), _gpp9_res["findings"]
+
+    _gpp9b_out = "\n".join([
+        _nxl("gpp_privileges", "[+] Privileges extracted from GPO-A/GptTmpl.inf:"),
+        _nxl("gpp_privileges", "SeBackupPrivilege: Administrators, Backup Operators")])
+    _gpp9b_res, _gpp9b_seen = {"findings": []}, set()
+    assert _gpp_priv_findings(_gpp9b_res, "op", _gpp9b_out, _gpp9b_seen) is True
+    assert not any(s == "alta" for s, _t in _gpp9b_res["findings"]), _gpp9b_res["findings"]   # solo fábrica → sin 'alta'
+
+    # NXC-11: cuenta local/LDAP con ESPACIO en el nombre ya no se corta por el primer espacio.
+    _sam11_out = (
+        "SMB         10.0.0.9         445    H                John Smith:1005:aad3b435b51404eeaad3b435b51404ee:3c0e5d303ec84884ad5c3b7876a06ea6:::\n")
+    _sam11 = _parse_nxc_sam(_sam11_out)
+    assert any(a["user"] == "John Smith" for a in _sam11), _sam11
+
+    _info11_out = _nxl("get-info-users", "User: John Smith         Info: VPN admin")
+    assert _parse_get_info_users(_info11_out) == [("John Smith", "VPN admin")], _parse_get_info_users(_info11_out)
+
+    _ls11_out = _nxl("lsassy", 'CORP\\John Smith aad3b435b51404eeaad3b435b51404ee:3c0e5d303ec84884ad5c3b7876a06ea6')
+    _ls11_creds, _ = _parse_lsassy(_ls11_out)
+    assert any(u == "CORP\\John Smith" for u, _s, _h in _ls11_creds), _ls11_creds
+
+    _pup11 = _parse_get_user_password(_nxl("get-userPassword", "User: John Smith         userPassword: S3cr3t pass"))
+    assert _pup11 == [("John Smith", "S3cr3t pass")], _pup11
+
+    # NXC-11 (spray): la línea GANADORA del spray con un usuario que lleva espacio ('John Smith')
+    # ya no se pierde entera (antes user/password salían a None y la credencial no iba al pool ni
+    # encadenaba el volcado). El usuario es todo lo anterior al primer ':'.
+    _spray11 = _parse_nxc_bulk_successes("SMB 10.0.0.9 445 WIN [+] WIN\\John Smith:password (Pwn3d!)")
+    assert _spray11 == [{"user": "John Smith", "password": "password", "pwn3d": True}], _spray11
+
+    # NXC-4 (continuación multilínea): un 'Info'/'description' con un salto de línea real dentro
+    # (nxc solo pone el prefijo en la 1ª línea física) ya no pierde todo menos la 1ª línea.
+    _info4_out = "\n".join([
+        _nxl("get-info-users", "User: bob             Info: Contrasena inicial"),
+        _nxl("get-info-users", "Hola123!")])
+    assert _parse_get_info_users(_info4_out) == [("bob", "Contrasena inicial Hola123!")], _parse_get_info_users(_info4_out)
+    # Una descripción con PINTA de contraseña (letras+dígitos, sin palabra clave) o con 'clave'
+    # se marca; una normal de una palabra ('Contractor') no.
+    _desc4_out = "\n".join([
+        _nxl("get-desc-users", "User: alice           description: Ironclad99rainbow12Harbor"),
+        _nxl("get-desc-users", "User: dan             description: Contractor"),
+        _nxl("get-desc-users", "User: eve             description: clave inicial Hola123")])
+    _desc4 = dict(_desc_users_hits(_desc4_out))
+    assert "alice" in _desc4 and "eve" in _desc4 and "dan" not in _desc4, _desc4
+
+    # NXC-14a: la clave PuTTY descargada es formato PPK (no OpenSSH: ssh la rechaza tal cual) y
+    # 'Sessionname' es la etiqueta de PuTTY, NO el usuario remoto — antes se usaba directamente
+    # como argumento de 'ssh -i … usuario@host'.
+    _pu14_out = "\n".join([
+        _nxl("putty", '[+] Private key found for user "alice", saved to /root/.nxc/modules/PuTTY/k.sec'),
+        _nxl("putty", "Sessionname: prodbox"), _nxl("putty", "Host: 10.0.0.9:22"), _nxl("putty", "Protocol: ssh")])
+    _pu14 = _parse_putty_sessions(_pu14_out)
+    assert _pu14 == [("prodbox", "10.0.0.9:22", "ssh", "alice", "/root/.nxc/modules/PuTTY/k.sec")], _pu14
+
+    # NXC-14c: powershell_history.py (v1.5.1) NO descarga el historial a tu máquina por
+    # defecto (lo lee del objetivo e imprime cada línea inline) — un 'grep' LOCAL contra la
+    # ruta REMOTA que antes se sugería nunca encuentra el fichero. Ahora se sugiere repetir el
+    # módulo con -o EXPORT=true.
+    def _fake_rc_n14c(cmd, timeout=None, quiet=False, **kw):
+        return 0, _nxl("powershell_history",
+            "C:\\Users\\bob\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\ConsoleHost_history.txt [ PASSW ]")
+
+    _orig_rc_n14c = globals()["run_capture"]
+    globals()["run_capture"] = _fake_rc_n14c
+    try:
+        _res14c = {"findings": [], "steps": [], "next": [], "_cmd_for": {}}
+        _dump_creds_batch1(_res14c, ["nxc", "smb", "10.0.0.5", "-u", "a", "-p", "b"],
+                            "nxc smb 10.0.0.5 -u a -p b", "10.0.0.5", "b", None)
+        _cmds14c = [c for cs in _res14c.get("_cmd_for", {}).values() for c in cs]
+        assert any("EXPORT=true" in c for c in _cmds14c), _cmds14c
+        assert not any(c.strip().startswith("grep ") for c in _cmds14c), _cmds14c   # ya no hay grep LOCAL contra una ruta remota
+    finally:
+        globals()["run_capture"] = _orig_rc_n14c
 
     # fin del lote nxc
 
@@ -6476,7 +6689,13 @@ def _selftest_impl():
     def _fake_pn(cmd, timeout=None, quiet=False, **kw):
         if "printnightmare" in cmd:
             return 0, _nxl("printnightmare", "Vulnerable, next step https://github.com/ly4k/PrintNightmare")
-        return 0, ""   # --sam/--lsa/lsassy/iis/lote 1: vacío, sin hallazgos de por medio
+        if "--sam" in cmd:
+            # NXC-1/NXC-5: _dump_sam_lsa corta la cadena si el login de ESTE volcado no se
+            # confirma (_nxc_login_ok) — un '[+]' real de login hace falta aquí para que la
+            # cadena llegue hasta el lote de detección (donde vive printnightmare), igual que
+            # en cualquier Pwn3d! real (nxc SIEMPRE imprime el banner de login).
+            return 0, "SMB 10.0.0.9 445 HOST [+] DOM\\jdoe:Adm1nPass! (Pwn3d!)\n"
+        return 0, ""   # --lsa/lsassy/iis/lote 1: vacío, sin hallazgos de por medio
     globals()["nxc_bin"], globals()["run_capture"] = (lambda: "FAKE_NXC"), _fake_pn
     _pn_res = _fp("reuse", "t", [445])
     try:
@@ -7040,7 +7259,12 @@ def _selftest_impl():
     finally:
         globals()["nxc_bin"], globals()["run_capture"] = _real_nxc_bin2, _real_run_capture
         globals()["_run_capture_progressive"] = _real_rcp_bulk
-    assert len(_seen_cmds) == 12   # 1 spray + 6 del volcado (SAM/LSA/-M lsassy/-M iis + batched loot + batched det) + 5 de _creds_enum (--shares/--users/--pass-pol/--rid-brute/--loggedon-users) — todo por el Pwn3d! de alice
+    # NXC-5: el mock hace fallar el LOGIN del volcado (--sam → STATUS_LOGON_FAILURE, sin '[+]') a
+    # propósito — _dump_sam_lsa corta la cadena tras el 1er rechazo (antes seguía con los otros 5
+    # IGUAL, 6 rechazos idénticos en silencio): 1 spray + 1 (--sam, rechazado) + 5 de _creds_enum
+    # (--shares/--users/--pass-pol/--rid-brute/--loggedon-users) — todo por el Pwn3d! de alice.
+    assert len(_seen_cmds) == 7, len(_seen_cmds)
+    assert any(s == "info" and "NO se pudo comprobar" in t for s, t in _bres[0]["findings"])   # ya no es silencio
     _cmd, _timeout, _quiet = _seen_cmds[0]
     assert _quiet is True and "--continue-on-success" in _cmd and "--no-bruteforce" not in _cmd
     assert _timeout and _timeout > 0
@@ -7073,10 +7297,12 @@ def _selftest_impl():
                                     bulk=(["alice", "bob"], ["Summer2024", "Winter2024"], False))
     finally:
         globals()["nxc_bin"], globals()["run_capture"] = _real_nxc_bin2, _real_run_capture
-    # 1 bulk + 6 del volcado encadenado (alice: --sam/--lsa/-M lsassy/-M iis/batched loot/batched det)
-    # + 5 de _creds_enum (alice: --shares/--users/--pass-pol/--rid-brute/--loggedon-users) + 1
-    # explícito de "dave" ("dave" no vuelve a disparar _creds_enum: "smb" ya está en 'enriched')
-    assert len(_mix[0]["steps"]) == 13
+    # NXC-5: el mock rechaza el login del volcado (STATUS_LOGON_FAILURE) → _dump_sam_lsa corta
+    # tras el 1er paso (--sam) en vez de encadenar los otros 5 IGUAL. 1 bulk + 1 del volcado
+    # (alice: --sam, rechazado) + 5 de _creds_enum (alice: --shares/--users/--pass-pol/
+    # --rid-brute/--loggedon-users) + 1 explícito de "dave" ("dave" no vuelve a disparar
+    # _creds_enum: "smb" ya está en 'enriched')
+    assert len(_mix[0]["steps"]) == 8, len(_mix[0]["steps"])
 
     # Orden de protocolos (_CREDS_PROTO_PRIORITY): SMB y LDAP antes que WMI (más lento y con un
     # bug confirmado de nxc contra listas de usuarios) y que WinRM/RDP/MSSQL, sea el orden de
@@ -12690,7 +12916,9 @@ def _selftest_impl():
         _nxl("putty", '[+] Found proxy credentials for user "alice"'),
         _nxl("putty", "Sessionname: s2"), _nxl("putty", "Host: h2:22"), _nxl("putty", "Protocol: ssh"),
         _nxl("putty", "Proxy Host: px:8080"), _nxl("putty", "Proxy Username: pu"), _nxl("putty", "Proxy Password: pp")])
-    assert _parse_putty_sessions(_pu_out) == [("s1", "h1:22", "ssh")]
+    # NXC-14a: 'owner' (usuario Windows dueño del perfil) y 'local_path' (ruta YA descargada por
+    # nxc) ya no se tiran — antes el informe no podía decir ni de quién era ni dónde estaba.
+    assert _parse_putty_sessions(_pu_out) == [("s1", "h1:22", "ssh", "alice", "/root/.nxc/modules/PuTTY/k.sec")]
     assert _parse_putty_proxy(_pu_out) == [("s2", "px:8080", "pu", "pp")]
 
     # keepass_discover: procesos + ficheros
@@ -12716,20 +12944,48 @@ def _selftest_impl():
     assert _parse_ntlmv1("NTLMv1 supported") is None   # el formato inventado de antes ya no casa
 
     # gpp_privileges (SMB, gpp_privileges.py v1.5.1): '[+] Privileges extracted from <ruta>:' + '<Priv>: a, b'
+    # — DOS GptTmpl.inf (Default Domain Policy con titulares de FÁBRICA + una 2ª GPO que da el
+    # MISMO SeBackupPrivilege a un titular RARO): NXC-9/SMB-17, antes la 2ª desaparecía al
+    # dedupear solo por el nombre del privilegio.
     _gpp_out = "\n".join([
         "SMB         10.10.11.222    445    DC01             [+] corp.local\\bob:Pw",
         _nxl("gpp_privileges", "[*] Searching for GptTmpl.inf files"),
-        _nxl("gpp_privileges", "[+] Privileges extracted from corp.local/Policies/{31B2F340-016D-11D2-945F-00C04FB984F9}/MACHINE/Microsoft/Windows NT/SecEdit/GptTmpl.inf:"),
-        _nxl("gpp_privileges", "SeDebugPrivilege: Administrators, svc_dbg"),
-        _nxl("gpp_privileges", "SeNetworkLogonRight: Everyone, BUILTIN\\Remote Desktop Users")])
+        _nxl("gpp_privileges", "[+] Found Default Domain Policy GptTmpl.inf: {31B2F340-...}\\GptTmpl.inf"),
+        _nxl("gpp_privileges", "[+] Privileges extracted from {31B2F340-016D-11D2-945F-00C04FB984F9}/MACHINE/Microsoft/Windows NT/SecEdit/GptTmpl.inf:"),
+        _nxl("gpp_privileges", "SeDebugPrivilege: Administrators"),
+        _nxl("gpp_privileges", "SeNetworkLogonRight: Everyone, BUILTIN\\Remote Desktop Users"),
+        _nxl("gpp_privileges", "[*] Found GptTmpl.inf: {CUSTOM-GPO-GUID}\\GptTmpl.inf"),
+        _nxl("gpp_privileges", "[+] Privileges extracted from {CUSTOM-GPO-GUID}/MACHINE/Microsoft/Windows NT/SecEdit/GptTmpl.inf:"),
+        _nxl("gpp_privileges", "SeDebugPrivilege: CORP\\helpdesk")])
     _gper = _nxc_split_by_module(_gpp_out, ("gpp_privileges",))["gpp_privileges"]
-    assert _parse_gpp_privileges(_gper) == [("SeDebugPrivilege", ["Administrators", "svc_dbg"]),
-                                            ("SeNetworkLogonRight", ["Everyone", "BUILTIN\\Remote Desktop Users"])]
+    assert _parse_gpp_privileges(_gper) == [
+        ("{31B2F340-016D-11D2-945F-00C04FB984F9}/MACHINE/Microsoft/Windows NT/SecEdit/GptTmpl.inf", "SeDebugPrivilege", ["Administrators"]),
+        ("{31B2F340-016D-11D2-945F-00C04FB984F9}/MACHINE/Microsoft/Windows NT/SecEdit/GptTmpl.inf", "SeNetworkLogonRight", ["Everyone", "BUILTIN\\Remote Desktop Users"]),
+        ("{CUSTOM-GPO-GUID}/MACHINE/Microsoft/Windows NT/SecEdit/GptTmpl.inf", "SeDebugPrivilege", ["CORP\\helpdesk"]),
+    ], _parse_gpp_privileges(_gper)
     _gres, _gseen = {"findings": []}, set()
     assert _gpp_priv_findings(_gres, "bob", _gper, _gseen) is True
-    assert any(sv == "alta" and "SeDebugPrivilege" in t and t.startswith("SMB (cred bob)") for sv, t in _gres["findings"])
-    assert any(sv == "info" and "SeNetworkLogonRight" in t for sv, t in _gres["findings"])
+    # SeDebugPrivilege: Administrators (fábrica) + CORP\helpdesk (NO fábrica, de la 2ª GPO) → 'alta' con los DOS titulares
+    assert any(sv == "alta" and "SeDebugPrivilege" in t and "CORP\\helpdesk" in t and "Administrators" in t
+               and "NO de fábrica" in t and t.startswith("SMB (cred bob)") for sv, t in _gres["findings"]), _gres["findings"]
+    # SeNetworkLogonRight: Everyone/Remote Desktop Users NO son de fábrica tampoco → sale (como 'info', no es peligroso)
+    assert any(sv == "info" and "SeNetworkLogonRight" in t and "NO de fábrica" in t for sv, t in _gres["findings"])
     assert _gpp_priv_findings(_gres, "bob", _gper, _gseen) is True and len(_gres["findings"]) == 2   # dedup por _add_once
+
+    # Con SOLO titulares de fábrica (caso típico: cualquier DC, política por defecto nada más):
+    # UNA sola 'info' resumen, nada de 'alta' repetidas.
+    _gpp_default_out = "\n".join([
+        _nxl("gpp_privileges", "[+] Privileges extracted from DefaultDomainPolicy/GptTmpl.inf:"),
+        _nxl("gpp_privileges", "SeBackupPrivilege: Administrators, Backup Operators"),
+        _nxl("gpp_privileges", "SeTakeOwnershipPrivilege: Administrators"),
+        _nxl("gpp_privileges", "SeAssignPrimaryTokenPrivilege: NT Authority"),
+        _nxl("gpp_privileges", "SeIncreaseWorkingSetPrivilege: S-1-5-80-0")])
+    _gper_def = _nxc_split_by_module(_gpp_default_out, ("gpp_privileges",))["gpp_privileges"]
+    _gres_def, _gseen_def = {"findings": []}, set()
+    assert _gpp_priv_findings(_gres_def, "bob", _gper_def, _gseen_def) is True
+    assert not any(sv in ("alta", "critica") for sv, _ in _gres_def["findings"]), _gres_def["findings"]
+    assert len(_gres_def["findings"]) == 1 and _gres_def["findings"][0][0] == "info"
+    assert "SeBackupPrivilege" in _gres_def["findings"][0][1] and "SeIncreaseWorkingSetPrivilege" in _gres_def["findings"][0][1]
     # y ya NO va en el lote LDAP (módulo SMB: nxc abortaría el lote entero)
     assert _nxc_bad_module(" Module GPP_PRIVILEGES is not supported for protocol ldap", ("dump-computers", "gpp_privileges")) == "gpp_privileges"
 
@@ -13012,7 +13268,9 @@ def _selftest_impl():
     _ppl_out_batched = _nxl("runasppl", "RunAsPPL enabled") + "\n"
     _real_nxc_bin_g, _real_rc_g = globals()["nxc_bin"], run_capture
     def _fake_ppl_run(cmd, timeout=None, quiet=False, **kw):
-        if "--sam" in cmd: return 0, ""
+        # NXC-1/NXC-5: _dump_sam_lsa corta la cadena si --sam no confirma login (_nxc_login_ok) —
+        # hace falta un '[+]' real para que la cadena llegue hasta el lote de detección (RunAsPPL).
+        if "--sam" in cmd: return 0, "SMB 1.1.1.1 445 H [+] DOM\\bob:x (Pwn3d!)\n"
         if "--lsa" in cmd: return 0, ""
         if "-M" in cmd and "lsassy" in cmd: return 0, ""
         if "-M" in cmd and "iis" in cmd: return 0, ""
@@ -13032,7 +13290,9 @@ def _selftest_impl():
     # Gating KeePass: proceso corriendo → sugiere keepass_trigger como MANUAL
     _kp_batched = ('keepass_... 1.1.1.1 445 H Found process "KeePass.exe" with PID 999 (user admin)\n')
     def _fake_kp_run(cmd, timeout=None, quiet=False, **kw):
-        if "--sam" in cmd: return 0, ""
+        # NXC-1/NXC-5: mismo motivo que _fake_ppl_run arriba — login confirmado para que la
+        # cadena llegue hasta el lote de loot (keepass_discover).
+        if "--sam" in cmd: return 0, "SMB 1.1.1.1 445 H [+] DOM\\bob:x (Pwn3d!)\n"
         if "--lsa" in cmd: return 0, ""
         if "-M" in cmd and "lsassy" in cmd: return 0, ""
         if "-M" in cmd and "iis" in cmd: return 0, ""
