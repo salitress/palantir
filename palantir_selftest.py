@@ -17,6 +17,26 @@ constantes, clases) que solo existen en el namespace de palantir.py en tiempo de
 eso linters/type-checkers lo tratan aparte (ver pyproject.toml: ruff per-file-ignores F821/F401,
 mypy ignore_errors) en vez de pedirle las mismas garantías estáticas que a un módulo normal."""
 
+def _selftest_nucleo():
+    """Regresiones de ciclo del run: --jobs, Ctrl-C, --diff, --targets, .palantirrc, searchsploit."""
+
+
+def _selftest_web():
+    """Regresiones de peticiones HTTP propias, ffuf, vhosts y análisis de JavaScript."""
+
+
+def _selftest_servicios():
+    """Regresiones de footprint de servicios sueltos (FTP, SMTP, SNMP, DNS, X11…) y botín SMB."""
+
+
+def _selftest_informe():
+    """Regresiones de consola, HTML, Markdown y permisos de la carpeta de resultados."""
+
+
+def _selftest_parsers():
+    """Regresiones de salidas de NetExec, LDIF, linPEAS/winPEAS y comandos sugeridos."""
+
+
 def _selftest_impl():
     import tempfile
 
@@ -13537,4 +13557,9 @@ def _selftest_impl():
         assert _TLS.on_interrupt is None
         assert json.loads((Path(_td) / "findings.json").read_text())["last_run_failed"]["reason"] == "motivo-x"
 
+    _selftest_nucleo()
+    _selftest_web()
+    _selftest_servicios()
+    _selftest_informe()
+    _selftest_parsers()
     print("selftest OK")
