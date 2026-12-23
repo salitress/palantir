@@ -6,6 +6,37 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Cambios de comportamiento
+
+- `--diff` con un escaneo nuevo incompleto avisa del motivo y dice «no comprobado o ya no detectado», no «resuelto».
+- `~/.palantirrc` mal escrito: palantir se para e indica la línea (antes ignoraba el resto en silencio). Un `#`
+  entre comillas o pegado a una palabra ya no es un comentario.
+- Las peticiones web propias no siguen redirecciones a otra máquina; se avisa de qué nombre añadir a `/etc/hosts`.
+- `--outdir` con sudo: una carpeta que ya existía fuera de tu home no cambia de dueño.
+- El índice de objetivos ordena por gravedad y marca los informes preliminares.
+
+### Fixed
+
+- **No comprobado ≠ limpio**: `searchsploit` o NVD que fallan, objetivo caído durante `ffuf`, web que no contesta,
+  enumeración de usuarios cortada, `daclread`/Kerberoast/`ldapsearch` fallidos y herramientas ausentes salen como
+  no comprobados; `--resume` repite lo que faltó.
+- **Ctrl-C**: con `--jobs` se guardan los informes a medias y no se lanza nada nuevo; `index.html` se escribe siempre.
+- **Cuelgues y caídas**: JavaScript con base64 largo en `--crawl`, `robots.txt` hostil, respuestas HTTP cortadas, mal
+  formadas o sin fin, y ficheros que no son UTF-8 en `--targets` y `--diff`.
+- **Comandos sugeridos**: nombres de ficheros FTP, shares, cuentas, URLs y contraseñas van entrecomillados: un nombre
+  preparado por el objetivo ya no puede ejecutar nada al pegar el comando. Los puertos no estándar se respetan.
+- **Caracteres de control** del objetivo: visibles y sin efecto en la consola, el HTML y el Markdown.
+- **Usuarios** con acentos, apóstrofos o espacios (`nxc --users`, LDIF, LAPS, PASSWD_NOTREQD) ya no se pierden ni se cortan.
+- **linPEAS/winPEAS**: los binarios `NOPASSWD` salen aunque haya `(ALL : ALL) ALL`; `whoami` de un Windows en español.
+- **Web**: vhosts que reflejan el nombre pedido, respuestas gzip, favicon de una página de error, varias `Set-Cookie`.
+- **Servicios**: SMTP con AUTH sin STARTTLS, falsos positivos de SNMP, DNS TXT y Finger, X11 e IPP con el ping
+  bloqueado, y listados FTP con espacios, enlaces o latin-1.
+- **`--cve`**: las respuestas grandes de NVD se cortaban y daban 0 CVEs; dos versiones de un producto compartían resultado.
+- **Tomcat**: la prueba de credenciales ya no las reenvía a otra máquina tras una redirección.
+- **Informe**: MITRE y confianza no se asignan a lo no comprobado; se imprime legible; los filtros van con teclado.
+
 ## [2.38.0] - 2026-12-22
 
 Informe HTML reorganizado, un informe que ya no presenta como completo lo que quedó a medias, más
