@@ -2543,6 +2543,22 @@ def _ffuf_rc_problem(rc):
     return f"ffuf FALLÓ, código {rc}"
 
 
+def _ffuf_target_problem(url, host=None, stealth=False):
+    """ffuf sale con rc=0 aunque fallen TODAS las peticiones (VPN caída, máquina reiniciando) o las
+    rechacen con 429: la lista vacía se daba por completa. GET de control a la misma raíz; '' si
+    contesta. Un reintento para no marcar parcial por un fallo suelto."""
+    hdrs = {"User-Agent": _STEALTH_UA} if stealth else None
+    for _ in range(2):
+        st = _http_get(url, host=host, follow=False, extra_headers=hdrs)[0]
+        if st is not None:
+            break
+    if st is None:
+        return "el objetivo dejó de responder"
+    if st in (429, 503):
+        return f"el objetivo limita peticiones o no está disponible, HTTP {st}"
+    return ""
+
+
 def _ffuf_done_path(outfile):
     return Path(str(outfile) + ".done")
 
@@ -2755,7 +2771,7 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
         # completa → se relanza. Con marcador 'partial' (la cortó -maxtime) se reutiliza lo que
         # hay —relanzarla la volvería a cortar en el mismo punto— pero AVISANDO de que la
         # cobertura es parcial, en vez de dar por completo un diccionario a medias.
-        cached = None
+        cached, down_stop = None, False
         if RESUME and outfile.is_file():
             try:
                 cached = _parse_ffuf_json(outfile.read_text())
@@ -2795,9 +2811,21 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
                 if partial is not None:
                     partial.append(f"{Path(wl).name} (interrumpida con Ctrl-C)")
             elif _ri.get("rc") == 0:                 # ffuf terminó SOLO (no Ctrl-C/kill/fallo)
+                # Con --proxy (ffuf -x) no hay control: el GET propio no pasa por él y mentiría.
+                _down = "" if proxy else _ffuf_target_problem(root, host_header, stealth)
                 _cut = _ffuf_was_cut(_ri["elapsed"], _ri["maxtime"])
-                _ffuf_mark(outfile, _cut, _ri["elapsed"], _ri["maxtime"])
-                if _cut:
+                if _down:
+                    warn(f"ffuf: {Path(wl).name} — {_down}: la lista NO cuenta como recorrida")
+                    if partial is not None:
+                        partial.append(f"{Path(wl).name} ({_down})")
+                    down_stop = _down == "el objetivo dejó de responder"
+                    try:                         # un '.done' de antes avalaría el JSON vacío de ahora
+                        _ffuf_done_path(outfile).unlink(missing_ok=True)
+                    except OSError as _swallowed:
+                        _dbg('ffuf: no pude borrar el marcador anterior', _swallowed)
+                else:
+                    _ffuf_mark(outfile, _cut, _ri["elapsed"], _ri["maxtime"])
+                if _cut and not _down:
                     warn(f"ffuf: {Path(wl).name} se CORTÓ por -maxtime ({_ri['maxtime']} s) — "
                          "resultados parciales para esa lista")
                     if partial is not None:
@@ -2820,6 +2848,10 @@ def fuzz_dirs(ip, p, wordlists, ext, webdir, stealth=False, proxy=None, hostname
             if hit is None:
                 continue
             hits[(hit["path"], hit["status"])] = hit
+        if down_stop:                             # objetivo caído: las demás listas darían lo mismo
+            if partial is not None:
+                partial.extend(f"{Path(w).name} (no lanzada: el objetivo no responde)" for w in wordlists[_idx + 1:])
+            break
     # #23: colapsa el catch-all (un status que el server devuelve a casi todo) antes de
     # devolver — evita que web_hits/findings.json/informe se llenen de decenas de miles de
     # filas de ruido idéntico. No afecta a cajas normales (umbrales dentro del helper).
@@ -3090,14 +3122,20 @@ def _seed_urls(scheme, target, port, hits, cap=12):
     return out[:cap]
 
 
-def _vhost_sig(ip, p, host, max_bytes=65536):
+def _vhost_sig(ip, p, host, max_bytes=65536, raw=False):
     """Firma (status, len, muestra) de la respuesta web para un `Host` dado. Distingue
     un vhost real del catch-all/comodín (responde IGUAL a cualquier Host). Comparable
-    dentro de una misma ejecución. `max_bytes`: tope de lectura; para medir el tamaño que
-    usará ffuf en '-fs' hay que leer el cuerpo ENTERO (ffuf cuenta todos los bytes), no los
-    64 KiB por defecto — ver fuzz_vhost (#10)."""
-    st, _h, body = _http_get(f"{web_scheme(p)}://{ip}:{p['port']}/", host=host, max_bytes=max_bytes)
-    return (st, len(body), body[:200])
+    dentro de una misma ejecución. El nombre enviado se sustituye por un marcador: un comodín que lo
+    refleja (el 403 de Apache: 'Server at <Host> Port 80') cambiaba de longitud con cada candidato y
+    todos pasaban por vhosts. Solo el FQDN: quitar también la etiqueta ('a') destrozaría el cuerpo.
+    `raw`: tamaño tal cual, para '-fs' (ffuf cuenta todos los bytes, por eso ahí se lee ENTERO con
+    `max_bytes` alto — ver fuzz_vhost, #10); un cuerpo cortado cuenta como `max_bytes`."""
+    st, hdrs, body = _http_get(f"{web_scheme(p)}://{ip}:{p['port']}/", host=host, max_bytes=max_bytes)
+    size = max_bytes if hdrs.get(":truncated") else len(body)
+    if not raw:
+        body = re.sub(re.escape(host), "{HOST}", body, flags=re.I)
+        size = max_bytes if size >= max_bytes else len(body)
+    return (st, size, body[:200])
 
 
 def _drop_catchall(hits, control_sig, sig_of):
@@ -3142,6 +3180,10 @@ def fuzz_vhost(ip, p, domain, wordlist, webdir, stealth=False, proxy=None, probl
             why.append(_ffuf_rc_problem(ri["rc"]))
         elif "rc" in ri and _ffuf_was_cut(ri["elapsed"], ri["maxtime"]):
             why.append(f"cortado a los {ri['maxtime']} s")
+        elif "rc" in ri and not proxy:
+            _down = _ffuf_target_problem(url, stealth=stealth)
+            if _down:
+                why.append(_down)
         return res
 
     out = _collect(_run())
@@ -3156,7 +3198,7 @@ def fuzz_vhost(ip, p, domain, wordlist, webdir, stealth=False, proxy=None, probl
         # respuesta real → ffuf devolvía TODO como hit y _drop_catchall tenía que sondear cada uno
         # (lento sobre el túnel, con falsos positivos en los que expiraban) (#10).
         _CAP = 5_000_000
-        base = _vhost_sig(ip, p, os.urandom(6).hex() + "." + domain, max_bytes=_CAP)
+        base = _vhost_sig(ip, p, os.urandom(6).hex() + "." + domain, max_bytes=_CAP, raw=True)
         # Solo se usa '-fs' si se pudo medir el tamaño REAL (no truncado): si ni con 5 MB cabe, se
         # omite el reintento '-fs' (mejor sin él que con un tamaño equivocado que lo marca todo).
         if base[0] is not None and base[1] < _CAP:
@@ -3167,6 +3209,17 @@ def fuzz_vhost(ip, p, domain, wordlist, webdir, stealth=False, proxy=None, probl
     if out:
         control = _vhost_sig(ip, p, os.urandom(6).hex() + "." + domain)
         out = _drop_catchall(out, control, lambda h: _vhost_sig(ip, p, h["host"]))
+    # Red de seguridad: si sobrevive la MAYORÍA de un diccionario es un comodín que la firma no
+    # reconoce (contenido dinámico), no cientos de vhosts.
+    if len(out) > 20:
+        try:
+            _n = sum(1 for w in Path(wordlist).read_text(errors="ignore").splitlines()
+                     if w.strip() and not w.startswith("#"))
+        except OSError:
+            _n = 0
+        if _n and len(out) > _n / 2:
+            why.append(f"comodín: {len(out)} de {_n} candidatos parecen vhosts, no se dan por confirmados")
+            out = []
     if problems is not None:
         problems.extend(why)
     return out
@@ -3304,7 +3357,11 @@ def primary_web_ports(ip, webs, hostnames=()):
 
     def redir(p):
         if p["port"] not in locs:
-            st, hdrs, _ = _http_get(f"{web_scheme(p)}://{ip}:{p['port']}/", follow=False)
+            try:                        # corre antes de todo: un fallo aquí abortaba el objetivo
+                st, hdrs, _ = _http_get(f"{web_scheme(p)}://{ip}:{p['port']}/", follow=False)
+            except Exception as e:
+                _dbg(f"no pude ver si :{p['port']} es un espejo", e)
+                st, hdrs = None, {}
             locs[p["port"]] = hdrs.get("location", "") if st in (301, 302, 307, 308) else ""
         return locs[p["port"]]
     targets = [ip] + list(hostnames)
@@ -8468,8 +8525,8 @@ def _parse_creds_search(out):
     return rows
 
 
-_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
-_HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.S)
+# El lookbehind ancla el inicio: sin él, una ristra larga se reescaneaba desde cada posición (cuadrático).
+_EMAIL_RE = re.compile(r"(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 _ASSET_TLDS = frozenset("png jpg jpeg gif svg webp avif bmp ico js mjs css map woff woff2 ttf otf eot "
                         "mp4 webm mp3 json html htm php".split())
 # El truco clásico de ocultar CSS de navegadores viejísimos ('<style><!-- selector {
@@ -8478,21 +8535,33 @@ _ASSET_TLDS = frozenset("png jpg jpeg gif svg webp avif bmp ico js mjs css map w
 # filtrarlo, cualquier web con ese patrón generaba un hallazgo 'alta' de puro ruido (caso
 # real: 'body { color:#000000; ... } #container { ... }' marcado como comentario HTML
 # sospechoso, encima elegido como Quick Win #1 por delante de hallazgos de verdad).
-_CSS_RULE_RX = re.compile(r"\{[^{}]*:[^{}]*;[^{}]*\}")
+_CSS_RULE_RX = re.compile(r"\{[^{}:]*:[^{};]*;[^{}]*\}")   # clases excluyentes: sin backtracking
+
+
+def _html_comments(body):
+    """Contenido de cada '<!-- … -->'. Con str.find y parando cuando no queda '-->': el regex lazy
+    era cuadrático ante muchos '<!--' sin cerrar."""
+    out, i = [], 0
+    while True:
+        a = body.find("<!--", i)
+        b = body.find("-->", a + 4) if a >= 0 else -1
+        if b < 0:
+            return out
+        out.append(body[a + 4:b])
+        i = b + 3
 
 
 def _extract_emails_comments(body):
     """Emails y comentarios HTML de un body (puro, testable sin red). Es lo que
     ReconSpider (Scrapy, del módulo Crawling de HTB Academy) separa en 'emails'/
     'comments' de su results.json — aquí sin esa dependencia, con dos regex sobre
-    el body que ya trae `_http_get`. `re.S` para que el comentario cace aunque
-    ocupe varias líneas. Un comentario que es solo CSS (ver _CSS_RULE_RX) se descarta:
+    el body que ya trae `_http_get`. El comentario puede ocupar varias líneas. Un comentario que es solo CSS (ver _CSS_RULE_RX) se descarta:
     no aporta nada de seguridad y genera falsos positivos 'alta' de pura plantilla vieja."""
     # 'logo@2x.png' / 'jquery@3.6.0.min.js' (nombres de recurso con @) casan el regex: se descartan
     # por TLD de fichero estático — si no, acaban como "usuarios" en ad_users.txt (kerbrute/spray).
     emails = sorted({e for e in _EMAIL_RE.findall(body or "")
                      if e.rsplit(".", 1)[-1].lower() not in _ASSET_TLDS})
-    comments = [c.strip() for c in _HTML_COMMENT_RE.findall(body or "") if c.strip()]
+    comments = [c.strip() for c in _html_comments(body or "") if c.strip()]
     comments = [c for c in comments if not _CSS_RULE_RX.search(c)]
     return emails, comments
 
@@ -8504,8 +8573,10 @@ def _extract_emails_comments(body):
 # solo como URL — palantir solo la había tenido a la vista al leer el .js a mano.
 # 'referer' resultó ser un LFI de libro contra ese mismo index.php (confirmado:
 # ?referer=/etc/passwd devolvía el fichero). Ver _extract_js_params/_lfi_probe.
+# Anclado al inicio de la ruta y sin cuantificadores solapados: la versión anterior era CÚBICA y un
+# data-URI de 8 KB en un .js colgaba --crawl.
 _JS_PARAM_RX = re.compile(
-    r'(?:https?://[^/\s"\'<>]+)?([\w./-]*?[\w-]+\.(?:php|phtml|asp|aspx|jsp|cgi))\?([a-zA-Z_]\w*)=',
+    r'(?<![\w./-])(?:https?://[^/\s"\'<>]+(?=/))?([\w./-]*[\w-]\.(?:php|phtml|asp|aspx|jsp|cgi))\?([a-zA-Z_]\w*)=',
     re.I)
 _LFI_PASSWD_RX = re.compile(r"root:.*:0:0:")
 # absoluto primero (sin prefijo/sufijo en el include()); si no, traversal clásico
@@ -10971,6 +11042,11 @@ _UNIQ_NAME_RX = re.compile(
     re.I)
 
 
+def _no_ctrl(s):
+    """`s` sin caracteres de control (para valores del objetivo que acaban en un comando sugerido)."""
+    return re.sub(r"[\x00-\x1f\x7f]", "", str(s))
+
+
 def _sqli_recos(param_urls=None, form_details=None, forms=None, base_url=None, limit=5):
     """Recomendaciones de sqlmap para los puntos de inyección que el crawl (--crawl/katana) ya
     destapó: URLs con parámetros GET y formularios POST. SOLO recomienda — NUNCA ejecuta sqlmap
@@ -10985,9 +11061,15 @@ def _sqli_recos(param_urls=None, form_details=None, forms=None, base_url=None, l
     --random-agent de serie (evita la blacklist del User-Agent por defecto de sqlmap). Caps a `limit`
     los puntos concretos (GET/POST) para no inundar; las líneas de escalada se emiten una sola vez."""
     recos = []
-    param_urls = param_urls or []
-    form_details = form_details or []
-    forms = forms or []
+    # URLs y nombres de campo los controla la página objetivo y estas líneas se copian a una shell:
+    # siempre shlex.quote, y sin caracteres de control (un salto de línea rompe el comentario '#').
+    q = shlex.quote
+    param_urls = [_no_ctrl(u) for u in param_urls or []]
+    form_details = [dict(fd, action=_no_ctrl(fd.get("action") or ""),
+                         parameters=[_no_ctrl(p) for p in fd.get("parameters") or [] if p])
+                    for fd in form_details or []]
+    forms = [_no_ctrl(f) for f in forms or []]
+    base_url = _no_ctrl(base_url or "")
     import urllib.parse as _up
 
     # 0) Auto-descubrimiento SIEMPRE primero (lo pidió el operador): antes de atacar puntos
@@ -11005,7 +11087,7 @@ def _sqli_recos(param_urls=None, form_details=None, forms=None, base_url=None, l
         _crawl_base = forms[0]
     if _crawl_base:
         recos.append(
-            f'sqlmap -u "{_crawl_base}" --crawl=2 --forms --batch --random-agent   # 1º DESCUBRIMIENTO: '
+            f'sqlmap -u {q(_crawl_base)} --crawl=2 --forms --batch --random-agent   # 1º DESCUBRIMIENTO: '
             "deja que sqlmap recorra el sitio y descubra ÉL los params/formularios inyectables (no "
             "dependas solo de lo que vio katana: pierde endpoints JS/SPA, params ocultos, forms tras "
             "login). Sube --crawl=3/4 para más profundidad; luego fija el punto concreto con -p/-u")
@@ -11013,24 +11095,24 @@ def _sqli_recos(param_urls=None, form_details=None, forms=None, base_url=None, l
     # 1) Parámetros GET: cada URL con ?x= que vio el crawl es un punto de inyección candidato.
     for u in param_urls[:limit]:
         line = (
-            f'sqlmap -u "{u}" --batch --random-agent   # SQLi en los parámetros GET de esta URL que vio '
+            f'sqlmap -u {q(u)} --batch --random-agent   # SQLi en los parámetros GET de esta URL que vio '
             "katana (--batch: sin preguntas; --random-agent: evita la blacklist del User-Agent de sqlmap). "
             "A mano: añade ' al valor → ¿error SQL? = candidato. -p <param> fija un parámetro concreto")
         # Si entre los params hay un valor único anti-automatización (uid/rnd/ts…) o un token anti-CSRF, sqlmap
         # puede dar el param real como "not dynamic"/"not injectable" aunque SÍ lo sea → avisamos del switch.
         try:
-            _names = list(_up.parse_qs(_up.urlsplit(u).query, keep_blank_values=True))
+            _names = [_no_ctrl(n) for n in _up.parse_qs(_up.urlsplit(u).query, keep_blank_values=True)]
         except ValueError:
             _names = []
         _uq = next((n for n in _names if _UNIQ_NAME_RX.search(n)), None)
         _tk = next((n for n in _names if _CSRF_NAME_RX.search(n)), None)
         if _uq:
             line += (f". OJO: si sale 'not dynamic'/'not injectable' pese a serlo, '{_uq}' puede ser un valor "
-                     f"único exigido por petición (anti-automatización) → --randomize={_uq} (valor nuevo por "
+                     f"único exigido por petición (anti-automatización) → --randomize={q(_uq)} (valor nuevo por "
                      "petición, sin leer la respuesta → compatible con --threads)")
         if _tk:
             line += (f". Si '{_tk}' es un token anti-CSRF (validado contra algo emitido antes) → "
-                     f'--csrf-token="{_tk}" (renueva leyendo cada respuesta → fuerza single-thread)')
+                     f'--csrf-token={q(_tk)} (renueva leyendo cada respuesta → fuerza single-thread)')
         recos.append(line)
 
     # 2) Formularios POST con campos reales → --data con cada campo. Marca token anti-CSRF y detecta logins.
@@ -11050,7 +11132,7 @@ def _sqli_recos(param_urls=None, form_details=None, forms=None, base_url=None, l
         # nombre lleva csrf/xsrf/token, así que ampliamos la detección a ambas familias y avisamos del switch.
         csrf = next((p for p in fp if _CSRF_NAME_RX.search(p)), None)
         uniq = next((p for p in fp if p != csrf and _UNIQ_NAME_RX.search(p)), None)
-        extra = f' --csrf-token="{csrf}"' if csrf else ""
+        extra = f" --csrf-token={q(csrf)}" if csrf else ""
         login = (any(re.search(r"user|email|login|name", p, re.I) for p in fp)
                  and any(re.search(r"pass|pwd", p, re.I) for p in fp))
         tips = []
@@ -11061,7 +11143,7 @@ def _sqli_recos(param_urls=None, form_details=None, forms=None, base_url=None, l
                         "respuesta (si además cambia de página: --csrf-url=<url_del_form>); OJO: --csrf-token "
                         "fuerza single-thread (incompatible con --threads)")
         if uniq:
-            tips.append(f"'{uniq}' parece un valor único anti-automatización (NO un token) → --randomize={uniq} "
+            tips.append(f"'{uniq}' parece un valor único anti-automatización (NO un token) → --randomize={q(uniq)} "
                         "(valor nuevo por petición, sin leer la respuesta → SÍ compatible con --threads)")
         if not csrf and not uniq and len(fp) >= 2 and not login:
             tips.append("si sqlmap dice 'not injectable' aquí pese a serlo, sospecha de un mecanismo anti-"
@@ -11071,7 +11153,7 @@ def _sqli_recos(param_urls=None, form_details=None, forms=None, base_url=None, l
             tips.append("form multipart: mejor captúralo con Burp y pásalo con -r (sqlmap maneja multipart mejor)")
         tip = "; ".join(tips) or "ajusta los valores si la app espera un formato concreto"
         recos.append(
-            f'sqlmap -u "{action}" --data "{data}" --batch --random-agent{extra}   # SQLi en el formulario '
+            f'sqlmap -u {q(action)} --data {q(data)} --batch --random-agent{extra}   # SQLi en el formulario '
             f"POST con los campos reales que vio katana — {tip}")
 
     # (El "deja que sqlmap recorra el sitio" de formularios-sin-campos ya lo cubre el paso 0 de
@@ -11083,15 +11165,15 @@ def _sqli_recos(param_urls=None, form_details=None, forms=None, base_url=None, l
 
     # Ancla para las líneas compartidas: un spec -u válido del primer candidato (GET > form con campos > forms).
     if param_urls:
-        anchor = f'-u "{param_urls[0]}"'
+        anchor = f"-u {q(param_urls[0])}"
     elif any(fd.get("parameters") for fd in form_details):
         fd0 = next(fd for fd in form_details if fd.get("parameters"))
         _d = "&".join(f"{p}=1" for p in fd0["parameters"] if p)
-        anchor = f'-u "{fd0.get("action") or base_url}" --data "{_d}"'
+        anchor = f"-u {q(fd0.get('action') or base_url)} --data {q(_d)}"
     elif forms:
-        anchor = f'-u "{base_url or forms[0]}" --forms'
+        anchor = f"-u {q(base_url or forms[0])} --forms"
     else:
-        anchor = f'-u "{base_url or ""}"'
+        anchor = f"-u {q(base_url)}"
 
     # 4) Endpoints tras login / con token / APIs JSON: captura la petición entera con Burp (-r), o marca cookie/JSON.
     recos.append(
@@ -11105,7 +11187,7 @@ def _sqli_recos(param_urls=None, form_details=None, forms=None, base_url=None, l
     _uref = ((param_urls[0] if param_urls else "") or base_url
              or (form_details[0].get("action") if form_details else "") or (forms[0] if forms else "") or "")
     recos.append(
-        f'sqlmap -u "{_uref}" --batch --level=5   # sqlmap NO prueba cabeceras salvo que subas --level: Cookie@2, '
+        f'sqlmap -u {q(_uref)} --batch --level=5   # sqlmap NO prueba cabeceras salvo que subas --level: Cookie@2, '
         "User-Agent/Referer@3, Host@5 (sinks: logging/analytics/panel 'visitor'). Las cabeceras de IP NO se prueban a "
         'NINGÚN level → márcalas a mano: -H "X-Forwarded-For: 1*" (+X-Real-IP/True-Client-IP; sinks: geo/ban/'
         'rate-limit — CVE-2017-12650 Loginizer). Parámetro en la RUTA (REST): márcalo con * → -u ".../api/user/1*" '
@@ -11192,11 +11274,11 @@ def _dalfox_recos(param_urls=None, form_details=None, base_url=None, hostname=No
     same-origin está `--analyze-external-js` (no el extinto --deep-domxss). Blind/stored XSS:
     `-b <callback>`. Marca manual del punto: `?p=FUZZ --inject-marker FUZZ`."""
     recos = []
-    param_urls = param_urls or []
+    param_urls = [_no_ctrl(u) for u in param_urls or []]   # las URLs las controla el objetivo (ver _sqli_recos)
     form_details = form_details or []
     import urllib.parse as _up
 
-    _base = base_url
+    _base = _no_ctrl(base_url or "")
     if not _base and param_urls:
         try:
             _cs = _up.urlsplit(param_urls[0])
@@ -11208,7 +11290,7 @@ def _dalfox_recos(param_urls=None, form_details=None, base_url=None, hostname=No
     #    saca TODAS las URLs y Dalfox minería cada parámetro reflejado, sin que marques el punto.
     if _base:
         recos.append(
-            f"katana -u {_base} -silent | dalfox scan   # 1º BARRIDO XSS: katana saca todas las URLs y "
+            f"katana -u {shlex.quote(_base)} -silent | dalfox scan   # 1º BARRIDO XSS: katana saca todas las URLs y "
             "Dalfox mina cada parámetro reflejado (contexto HTML/JS/atributo). v3: `scan` autodetecta "
             "stdin. Con WAF delante: añade --waf-evasion (jitter + cooldown). palantir NO lo ejecuta")
 
@@ -11217,14 +11299,14 @@ def _dalfox_recos(param_urls=None, form_details=None, base_url=None, hostname=No
         extra = (" DOM-XSS en bundles JS same-origin: añade --analyze-external-js (v3 = AST estático, "
                  "ya no Chrome). Marca manual: ?param=FUZZ --inject-marker FUZZ") if i == 0 else ""
         recos.append(
-            f"dalfox scan '{u}'   # XSS reflejado en los parámetros GET de esta URL que vio katana.{extra}")
+            f"dalfox scan {shlex.quote(u)}   # XSS reflejado en los parámetros GET de esta URL que vio katana.{extra}")
 
     # 2) Blind / stored XSS (payload que se renderiza en OTRA vista: panel admin, logs, feedback):
     #    necesita un callback OOB propio (interactsh / XSS Hunter). Una sola línea si hay superficie.
     if _base or form_details:
         _bt = param_urls[0] if param_urls else (_base or "")
         recos.append(
-            f"dalfox scan '{_bt}' -b 'https://TU-SERVIDOR-OOB'   # blind/stored XSS: inyecta un payload "
+            f"dalfox scan {shlex.quote(_bt)} -b 'https://TU-SERVIDOR-OOB'   # blind/stored XSS: inyecta un payload "
             "que llama de vuelta a tu colaborador → caza el XSS que NO se refleja en la respuesta sino "
             "al renderizar otra vista (panel admin, 'últimos mensajes'). OOB con interactsh: --blind-oob")
 
@@ -11319,16 +11401,98 @@ _NUCLEI_NO_TPL_RE = re.compile(
     r"templates directory does not exist|-update-templates")
 
 
+_HTTP_DEADLINE_MIN = 30   # plazo TOTAL mínimo del cuerpo: holgado para 5 MB por un túnel lento
+
+
+def _http_body(r, hdrs, max_bytes, timeout):
+    """Cuerpo (bytes) de una respuesta. El timeout del socket es por lectura, no total: un SSE o un
+    goteo no terminaban nunca, así que se lee a trozos con plazo total. Lo que ya llegó se conserva
+    si la respuesta se corta o está mal formada. Anota hdrs[':truncated'] cuando no está entero (':'
+    no puede salir en una cabecera real). Descomprime gzip/deflate: hay servidores que comprimen aunque
+    se pida identity, y entonces ninguna firma casaba."""
+    import http.client
+    import zlib
+    chunks, got, cut = [], 0, False
+    deadline = time.monotonic() + max(2 * timeout, _HTTP_DEADLINE_MIN)
+    try:
+        read = getattr(r, "read1", None) or r.read
+        while got < max_bytes:
+            if time.monotonic() >= deadline:
+                cut = True
+                break
+            chunk = read(min(max_bytes - got, 65536))
+            if not chunk:
+                cut = bool(getattr(r, "length", 0))        # faltan bytes del Content-Length
+                break
+            chunks.append(chunk)
+            got += len(chunk)
+    except http.client.HTTPException as e:                 # IncompleteRead: chunked cortado
+        chunks.append(getattr(e, "partial", b""))
+        cut = True
+    except (OSError, ValueError, AttributeError, KeyError):
+        cut = True
+    data = b"".join(chunks)[:max_bytes]
+    if data and hdrs.get("content-encoding", "").strip().lower() in ("gzip", "x-gzip", "deflate"):
+        d = zlib.decompressobj(47)                         # con tope de salida: sin bombas
+        try:
+            data = d.decompress(data, max_bytes)
+            cut = cut or (len(data) < max_bytes and not d.eof)
+        except zlib.error:
+            pass                                           # decía gzip y no lo era: tal cual
+    if cut:
+        hdrs[":truncated"] = "1"
+    return data
+
+
+def _http_headers(msg):
+    """Cabeceras con la clave en minúscula. Set-Cookie y Allow repetidas se UNEN (antes solo quedaba
+    la última y se perdía la cookie de sesión); el resto se compara entero y no se toca."""
+    out = {}
+    for k, v in (msg.items() if msg else []):
+        k = k.lower()
+        sep = {"set-cookie": "\n", "allow": ", "}.get(k)
+        out[k] = f"{out[k]}{sep}{v}" if sep and k in out else v
+    return out
+
+
+def _host_ips(name):
+    """IPs a las que resuelve `name` (set vacío si no resuelve)."""
+    try:
+        return {a[4][0] for a in socket.getaddrinfo(name, None)} if name else set()
+    except (OSError, UnicodeError, ValueError):
+        return set()
+
+
+def _redirect_allowed(url, newurl, host=None):
+    """¿Se puede seguir el redirect sin salir del objetivo? Sí si va al mismo nombre, al Host: forzado
+    o a un nombre que resuelve a la(s) misma(s) IP(s) (el típico IP → caja.htb). Otro puerto o esquema
+    valen. Lo demás es un tercero: sondearle /.env o /.git estaría fuera de alcance."""
+    import urllib.parse
+    try:
+        orig = urllib.parse.urlsplit(url).hostname
+        dest = urllib.parse.urlsplit(urllib.parse.urljoin(url, newurl)).hostname
+        forced = urllib.parse.urlsplit(f"//{host}").hostname if host else None
+    except ValueError:
+        return False
+    if dest and dest in (orig, forced):
+        return True
+    ips = _host_ips(dest)
+    return bool(ips) and ips <= _host_ips(orig)
+
+
 def _http_get(url, timeout=8, method="GET", host=None, follow=True, max_bytes=65536, extra_headers=None):
     """GET/OPTIONS sin autenticar. Devuelve (status, {headers en minúscula}, cuerpo[max_bytes]).
-    (None, {}, '') ante error de red/URL. Ignora el certificado TLS (labs).
+    (None, {}, '') ante error de red/URL o respuesta que no es HTTP. Ignora el certificado TLS (labs).
     `max_bytes`: cuántos bytes del cuerpo leer (def. 64 KiB — un robots.txt o un
     security.txt largos no se truncan a mitad y pierden rutas; antes eran 4 KiB).
     `host`: fuerza la cabecera Host (para comprobar vhosts por IP sin tocar /etc/hosts).
     `follow`: si False, NO sigue redirects → devuelve el 30x con su cabecera Location
     (urllib los sigue por defecto; sin esto no se puede ver que un 80 solo reenvía a su 443).
+    Aun con True, un redirect fuera del objetivo no se sigue (ver _redirect_allowed).
     `extra_headers`: cabeceras adicionales (p.ej. Origin para probar CORS) — solo LECTURA,
-    nunca envía cuerpo ni cambia estado del objetivo."""
+    nunca envía cuerpo ni cambia estado del objetivo.
+    Plazo, cuerpos cortados y compresión: ver _http_body."""
+    import http.client
     import ssl
     import urllib.error
     import urllib.request
@@ -11340,27 +11504,26 @@ def _http_get(url, timeout=8, method="GET", host=None, follow=True, max_bytes=65
         headers["Host"] = host
     if extra_headers:
         headers.update(extra_headers)
-    req = urllib.request.Request(url, method=method, headers=headers)
-    _log(f"{method} {url}")
-    handlers = [urllib.request.HTTPSHandler(context=ctx)]
-    if not follow:
-        class _NoFollow(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *a, **k):
-                return None                        # no seguir: el 30x sube como HTTPError y lo devolvemos tal cual
-        handlers.append(_NoFollow)
-    opener = urllib.request.build_opener(*handlers)
+
+    class _SameTarget(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+            if follow and _redirect_allowed(url, newurl, host):
+                return super().redirect_request(req, fp, code, msg, hdrs, newurl)
+            return None                                    # el 30x sube como HTTPError y se devuelve tal cual
+
     try:
+        req = urllib.request.Request(url, method=method, headers=headers)
+        _log(f"{method} {url}")
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _SameTarget)
         with opener.open(req, timeout=timeout) as r:
-            hdrs = {k.lower(): v for k, v in r.headers.items()}
-            return getattr(r, "status", r.getcode()), hdrs, r.read(max_bytes).decode("latin-1", "replace")
+            hdrs = _http_headers(r.headers)
+            status = getattr(r, "status", None) or r.getcode()
+            return status, hdrs, _http_body(r, hdrs, max_bytes, timeout).decode("latin-1", "replace")
     except urllib.error.HTTPError as e:
-        hdrs = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
-        try:                                       # el cuerpo de un 4xx/5xx también cuenta (GraphQL, firma de vhost…)
-            body = e.read(max_bytes).decode("latin-1", "replace")
-        except (OSError, ValueError):
-            body = ""
-        return e.code, hdrs, body
-    except (urllib.error.URLError, OSError, ValueError):
+        hdrs = _http_headers(e.headers)
+        # el cuerpo de un 4xx/5xx también cuenta (GraphQL, firma de vhost…)
+        return e.code, hdrs, _http_body(e, hdrs, max_bytes, timeout).decode("latin-1", "replace")
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return None, {}, ""
 
 
@@ -11462,96 +11625,9 @@ def _control_path(path):
     return f"{lead}{dot}pz{os.urandom(4).hex()}{ext}{sep}{rest}"
 
 
-def fp_web_fast(ip, p, services, host, deep, hostname=None):
-    """Mini-recon RÁPIDA de un servicio web: fingerprint de tecnología (whatweb) + lo
-    que ya sacó nmap (cabeceras, título, métodos) + comprobaciones de solo lectura
-    (OPTIONS, ficheros sensibles, .well-known). Si es IIS, nombres cortos 8.3 y
-    WebDAV. Todo lectura y todo RÁPIDO (segundos) — los escáneres opt-in que de
-    verdad tardan (nikto/nuclei/wpscan/joomscan/katana) van en fp_web_slow(), que
-    corre aparte y DESPUÉS del informe HTML preliminar (ver footprint_web_slow()).
-
-    `hostname`, si se conoce, se usa en vez de `ip` para construir la URL: detrás de
-    un WAF/CDN con SNI (Cloudflare, p. ej.) pegarle a la IP desnuda sin el Host
-    correcto devuelve un 403/bloqueo genérico para TODO (whatweb, wafw00f, los
-    chequeos .git/.env, nikto, wpscan, katana... todos comparten esta `url`) y el
-    footprint entero sale "limpio" por error, no porque no haya nada.
-
-    Devuelve (res, whatweb_out): whatweb_out se le pasa luego a fp_web_slow() para
-    detectar CMS sin tener que relanzar whatweb."""
-    scheme = web_scheme(p)
+def _fp_web_probes(res, p, url, target, status_root, hdrs_root, _body_root):
+    """Las sondas HTTP de solo lectura de fp_web_fast (aparte para no lanzarlas si el puerto no responde)."""
     port = p["port"]
-    target = hostname or ip
-    url = f"{scheme}://{target}:{port}/"
-    # El título lleva el host REAL (vhost o IP): antes era "Web http://:{port}" sin host → en el
-    # informe salía "## Web http://:50000" (confuso, y peor con varios puertos web).
-    res = _fp("web", f"Web {scheme}://{target}:{port}", [port])
-    whatweb_out = ""
-    if have("whatweb"):
-        rc, whatweb_out = run_capture(["whatweb", "-a", "3", url], timeout=90)
-        _step(res, f"whatweb -a 3 {url}", rc == 0, whatweb_out,
-              note="fingerprint de tecnologías: CMS, framework, lenguaje y versiones del servidor web")
-    else:
-        res["missing"].append("whatweb")
-    for lbl, txt in _nse_for([p], {}, ("http-",)):
-        _step(res, f"nmap {lbl}", True, txt,
-              note="cabeceras, título, robots.txt, métodos y favicon que ya recogió nmap")
-
-    # wafw00f ANTES de fuzzear (Fase 6/7 vienen después en run_one): si hay WAF,
-    # el fuzzing que sigue puede ir filtrado/bloqueado — mejor saberlo ya.
-    if have("wafw00f"):
-        rc, out = run_capture(["wafw00f", url], timeout=40)
-        _step(res, f"wafw00f {url}", rc == 0, out,
-              note="detecta si hay un WAF delante — el fuzzing de las Fases 5/6 puede ir más lento/bloqueado si lo hay")
-        waf = _wafw00f_waf(out)
-        if waf:
-            res["findings"].append(("info", f"Web {port}: WAF detectado — {waf}"))
-            res["next"].append("Si vas a fuzzear, usa --stealth (menos hilos + delay + UA de navegador) para no gastar el WAF")
-    else:
-        res["missing"].append("wafw00f")
-
-    # Automatizado (SOLO LECTURA): métodos realmente permitidos + ficheros sensibles.
-    status, hdrs, _body = _http_get(url, method="OPTIONS")
-    allow = hdrs.get("allow", "")
-    _dav = hdrs.get("dav")
-    # El paso se registra SIEMPRE (antes solo si había 'Allow'): un OPTIONS que expira sobre el túnel
-    # (status None) o un servidor que no emite 'Allow' (muchos 200/405 sin él) se confundía con
-    # 'comprobado, métodos seguros' — el operador no sabía si WebDAV/PUT se llegó a comprobar (#9).
-    _opt_body = (f"Allow: {allow}" if allow else (f"HTTP {status} (sin cabecera Allow)" if status else "(sin respuesta / timeout)"))
-    if _dav:
-        _opt_body += f"\nDAV: {_dav}"
-    _step(res, f"OPTIONS {url}", bool(status and status < 500), _opt_body,
-          note="métodos HTTP que el servidor permite DE VERDAD (confirma PUT/DELETE/WebDAV, no solo lo anunciado)")
-    dang = _dangerous_methods(allow)
-    # WebDAV se marca por la cabecera 'DAV:' AUNQUE 'Allow' venga vacío (antes todo esto estaba
-    # dentro de 'if allow:' y un servidor WebDAV sin Allow se saltaba por completo) (#9).
-    if _dav:
-        # Comando de explotación VINCULADO al hallazgo (_attach_cmd): sin esto quick_wins caía a los
-        # primeros next-steps del pool ('--nuclei/--crawl'), no al paso que lo explota (#6).
-        _wdav = f"Web {port}: WebDAV activo (cabecera DAV: {_dav}) → posible subida de webshell"
-        res["findings"].append(("alta", _wdav))
-        _attach_cmd(res, _wdav, [f"davtest -url {url}   # qué extensiones permite subir WebDAV (→ webshell)"])
-    if "PUT" in dang:
-        _wput = f"Web {port}: método PUT permitido (OPTIONS) → posible subida de ficheros"
-        res["findings"].append(("alta", _wput))
-        _attach_cmd(res, _wput, [f"curl -s -X PUT '{url}shell.txt' --data 'palantir-put-test' && curl -s '{url}shell.txt'   # confirma subida por PUT (ajusta la extensión al stack para webshell)"])
-    elif dang:
-        res["findings"].append(("info", f"Web {port}: métodos potencialmente peligrosos: {', '.join(dang)}"))
-
-    # Cabeceras de seguridad (solo lectura, 1 GET a la raíz): nmap/whatweb no lo convierten en
-    # hallazgo por su cuenta y es de lo más común en un pentest real. GET aparte del OPTIONS de
-    # arriba porque algunos servidores solo aplican estas cabeceras vía middleware en GET/HEAD,
-    # no en OPTIONS.
-    status_root, hdrs_root, _body_root = _http_get(url)
-    if status_root:
-        missing_hdrs = _missing_security_headers(scheme, hdrs_root)
-        _step(res, f"GET {url} (cabeceras de seguridad)", bool(missing_hdrs),
-              ("Ausentes: " + ", ".join(lbl for lbl, _sev, _why in missing_hdrs)) if missing_hdrs
-              else "Presentes todas las cabeceras de seguridad comprobadas",
-              note="HSTS / X-Content-Type-Options / X-Frame-Options (o CSP frame-ancestors) / "
-                   "Content-Security-Policy — ausentes es un hallazgo pasivo que nmap/whatweb no reportan solos")
-        for label, sev, why_txt in missing_hdrs:
-            res["findings"].append((sev, f"Web {port}: falta la cabecera {label} — {why_txt}"))
-
     # Si la RAÍZ responde 401/403, el filtro de ACL es la primera barrera: antes el verb/path-tampering
     # solo salía bajo --crawl, así que en la pasada rápida un 403 en la raíz no daba ni una pista de
     # bypass. Ahora se emite aquí también (sin OPTIONS: allow_header vacío; las pistas de verbo/path/
@@ -11640,7 +11716,11 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
     # el MISMO panel/producto. _http_get decodifica latin-1 (1:1 con los bytes), así que
     # .encode('latin-1') recupera los bytes crudos exactos para el murmur3.
     _fst, _fh4, _fbody = _http_get(f"{url}favicon.ico", max_bytes=1_000_000)
-    if _fst == 200 and _fbody:
+    # Un soft-404 o una SPA sirven HTML como favicon.ico, y un cuerpo cortado da otro hash: ambos
+    # mandarían a buscar en Shodan un valor inventado.
+    _fhtml = (_fh4.get("content-type", "").lower().startswith("text/html")
+              or _fbody.lstrip("\xef\xbb\xbf \t\r\n").lower().startswith(("<!doctype html", "<html")))
+    if _fst == 200 and _fbody and not _fhtml and not _fh4.get(":truncated"):
         try:
             _fhash = _favicon_hash(_fbody.encode("latin-1"))
             _ftx = f"Web {port}: favicon hash (Shodan http.favicon.hash) = {_fhash}"
@@ -11693,6 +11773,119 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
         _attach_cmd(res, _vs_f, [
             f"badsecrets -u '{url}'   # ¿el __VIEWSTATE usa un machineKey conocido/débil? (badsecrets, port py3 de Blacklist3r — read-only)",
             f"# con machineKey (de badsecrets o del web.config por LFI): ysoserial.exe -p ViewState -g TextFormattingRunProperties -c 'cmd' --generator={_vsg} --validationkey=<K> --validationalg=<ALG> --path=/<pagina.aspx>   → RCE (paso MANUAL)"])
+
+
+def fp_web_fast(ip, p, services, host, deep, hostname=None):
+    """Mini-recon RÁPIDA de un servicio web: fingerprint de tecnología (whatweb) + lo
+    que ya sacó nmap (cabeceras, título, métodos) + comprobaciones de solo lectura
+    (OPTIONS, ficheros sensibles, .well-known). Si es IIS, nombres cortos 8.3 y
+    WebDAV. Todo lectura y todo RÁPIDO (segundos) — los escáneres opt-in que de
+    verdad tardan (nikto/nuclei/wpscan/joomscan/katana) van en fp_web_slow(), que
+    corre aparte y DESPUÉS del informe HTML preliminar (ver footprint_web_slow()).
+
+    `hostname`, si se conoce, se usa en vez de `ip` para construir la URL: detrás de
+    un WAF/CDN con SNI (Cloudflare, p. ej.) pegarle a la IP desnuda sin el Host
+    correcto devuelve un 403/bloqueo genérico para TODO (whatweb, wafw00f, los
+    chequeos .git/.env, nikto, wpscan, katana... todos comparten esta `url`) y el
+    footprint entero sale "limpio" por error, no porque no haya nada.
+
+    Devuelve (res, whatweb_out): whatweb_out se le pasa luego a fp_web_slow() para
+    detectar CMS sin tener que relanzar whatweb."""
+    scheme = web_scheme(p)
+    port = p["port"]
+    target = hostname or ip
+    url = f"{scheme}://{target}:{port}/"
+    # El título lleva el host REAL (vhost o IP): antes era "Web http://:{port}" sin host → en el
+    # informe salía "## Web http://:50000" (confuso, y peor con varios puertos web).
+    res = _fp("web", f"Web {scheme}://{target}:{port}", [port])
+    whatweb_out = ""
+    if have("whatweb"):
+        rc, whatweb_out = run_capture(["whatweb", "-a", "3", url], timeout=90)
+        _step(res, f"whatweb -a 3 {url}", rc == 0, whatweb_out,
+              note="fingerprint de tecnologías: CMS, framework, lenguaje y versiones del servidor web")
+    else:
+        res["missing"].append("whatweb")
+    for lbl, txt in _nse_for([p], {}, ("http-",)):
+        _step(res, f"nmap {lbl}", True, txt,
+              note="cabeceras, título, robots.txt, métodos y favicon que ya recogió nmap")
+
+    # wafw00f ANTES de fuzzear (Fase 6/7 vienen después en run_one): si hay WAF,
+    # el fuzzing que sigue puede ir filtrado/bloqueado — mejor saberlo ya.
+    if have("wafw00f"):
+        rc, out = run_capture(["wafw00f", url], timeout=40)
+        _step(res, f"wafw00f {url}", rc == 0, out,
+              note="detecta si hay un WAF delante — el fuzzing de las Fases 5/6 puede ir más lento/bloqueado si lo hay")
+        waf = _wafw00f_waf(out)
+        if waf:
+            res["findings"].append(("info", f"Web {port}: WAF detectado — {waf}"))
+            res["next"].append("Si vas a fuzzear, usa --stealth (menos hilos + delay + UA de navegador) para no gastar el WAF")
+    else:
+        res["missing"].append("wafw00f")
+
+    # Automatizado (SOLO LECTURA): métodos realmente permitidos + ficheros sensibles.
+    status, hdrs, _body = _http_get(url, method="OPTIONS")
+    allow = hdrs.get("allow", "")
+    _dav = hdrs.get("dav")
+    # El paso se registra SIEMPRE (antes solo si había 'Allow'): un OPTIONS que expira sobre el túnel
+    # (status None) o un servidor que no emite 'Allow' (muchos 200/405 sin él) se confundía con
+    # 'comprobado, métodos seguros' — el operador no sabía si WebDAV/PUT se llegó a comprobar (#9).
+    _opt_body = (f"Allow: {allow}" if allow else (f"HTTP {status} (sin cabecera Allow)" if status else "(sin respuesta / timeout)"))
+    if _dav:
+        _opt_body += f"\nDAV: {_dav}"
+    _step(res, f"OPTIONS {url}", bool(status and status < 500), _opt_body,
+          note="métodos HTTP que el servidor permite DE VERDAD (confirma PUT/DELETE/WebDAV, no solo lo anunciado)")
+    dang = _dangerous_methods(allow)
+    # WebDAV se marca por la cabecera 'DAV:' AUNQUE 'Allow' venga vacío (antes todo esto estaba
+    # dentro de 'if allow:' y un servidor WebDAV sin Allow se saltaba por completo) (#9).
+    if _dav:
+        # Comando de explotación VINCULADO al hallazgo (_attach_cmd): sin esto quick_wins caía a los
+        # primeros next-steps del pool ('--nuclei/--crawl'), no al paso que lo explota (#6).
+        _wdav = f"Web {port}: WebDAV activo (cabecera DAV: {_dav}) → posible subida de webshell"
+        res["findings"].append(("alta", _wdav))
+        _attach_cmd(res, _wdav, [f"davtest -url {url}   # qué extensiones permite subir WebDAV (→ webshell)"])
+    if "PUT" in dang:
+        _wput = f"Web {port}: método PUT permitido (OPTIONS) → posible subida de ficheros"
+        res["findings"].append(("alta", _wput))
+        _attach_cmd(res, _wput, [f"curl -s -X PUT '{url}shell.txt' --data 'palantir-put-test' && curl -s '{url}shell.txt'   # confirma subida por PUT (ajusta la extensión al stack para webshell)"])
+    elif dang:
+        res["findings"].append(("info", f"Web {port}: métodos potencialmente peligrosos: {', '.join(dang)}"))
+
+    # Cabeceras de seguridad (solo lectura, 1 GET a la raíz): nmap/whatweb no lo convierten en
+    # hallazgo por su cuenta y es de lo más común en un pentest real. GET aparte del OPTIONS de
+    # arriba porque algunos servidores solo aplican estas cabeceras vía middleware en GET/HEAD,
+    # no en OPTIONS.
+    status_root, hdrs_root, _body_root = _http_get(url)
+    # Sin respuesta o redirigido fuera: una sección web vacía se leía como «nada expuesto» cuando
+    # no se había comprobado nada. Son dos casos distintos y el aviso debe decir cuál.
+    _dead = status is None and status_root is None
+    _away = None
+    if status_root in (301, 302, 303, 307, 308):
+        _loc = hdrs_root.get("location", "")
+        if _loc and not _redirect_allowed(url, _loc):
+            import urllib.parse
+            _away = urllib.parse.urlsplit(urllib.parse.urljoin(url, _loc)).hostname or _loc
+    if _dead:
+        res["findings"].append(("media", f"Web {port}: no respondió; ficheros sensibles, cabeceras, etc. NO comprobados"))
+    elif _away:
+        _away = sanitize(_away)
+        if _host_ips(_away):
+            res["findings"].append(("info", f"Web {port}: la raíz redirige a {_away} (otro host): no se ha "
+                                            "seguido, ese sitio NO está comprobado"))
+        else:
+            res["findings"].append(("media", f"Web {port}: la raíz redirige a {_away}, que no resuelve: añade "
+                                             f"{_away} a /etc/hosts y repite; la aplicación NO está comprobada"))
+    elif status_root:
+        missing_hdrs = _missing_security_headers(scheme, hdrs_root)
+        _step(res, f"GET {url} (cabeceras de seguridad)", bool(missing_hdrs),
+              ("Ausentes: " + ", ".join(lbl for lbl, _sev, _why in missing_hdrs)) if missing_hdrs
+              else "Presentes todas las cabeceras de seguridad comprobadas",
+              note="HSTS / X-Content-Type-Options / X-Frame-Options (o CSP frame-ancestors) / "
+                   "Content-Security-Policy — ausentes es un hallazgo pasivo que nmap/whatweb no reportan solos")
+        for label, sev, why_txt in missing_hdrs:
+            res["findings"].append((sev, f"Web {port}: falta la cabecera {label} — {why_txt}"))
+
+    if not _dead:
+        _fp_web_probes(res, p, url, target, status_root, hdrs_root, _body_root)
 
     # Los escáneres LENTOS y opt-in (nikto/nuclei/wpscan/joomscan/katana) NO corren
     # aquí — van en fp_web_slow(), llamada aparte DESPUÉS del informe preliminar (ver
@@ -13772,6 +13965,7 @@ def _is_tomcat(p):
 def _http_get_auth(url, u, p, timeout=8):
     """GET con cabecera Basic auth. Devuelve (status, primeros 4 KiB del cuerpo).
     (status, '') ante error de red/URL. Ignora el certificado TLS (labs)."""
+    import http.client
     import ssl
     import urllib.error
     import urllib.request
@@ -13783,10 +13977,10 @@ def _http_get_auth(url, u, p, timeout=8):
     _log(f"GET {url}  (Authorization: Basic {u}:{p})")
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-            return getattr(r, "status", r.getcode()), r.read(4096).decode("latin-1", "replace")
+            return getattr(r, "status", r.getcode()), _http_body(r, {}, 4096, timeout).decode("latin-1", "replace")
     except urllib.error.HTTPError as e:
         return e.code, ""
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return None, ""
 
 

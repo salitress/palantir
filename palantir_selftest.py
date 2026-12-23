@@ -249,6 +249,185 @@ def _selftest_nucleo():
 
 def _selftest_web():
     """Regresiones de peticiones HTTP propias, ffuf, vhosts y análisis de JavaScript."""
+    import contextlib
+    import gzip
+    import io
+    import socketserver
+    import tempfile
+
+    # --crawl: el regex de parámetros en .js era cúbico (8 KB de data-URI colgaban la fase) y los de
+    # email/comentarios, cuadráticos.
+    _t0 = time.monotonic()
+    for _blob in ("a" * 65536, "http://" + "a" * 65536, ".php" * 16384):
+        assert _extract_js_params(_blob) == []
+    for _blob in ("a" * 65536, "<!--" * 16384, "<!--{" + ":" * 65536 + "-->"):
+        assert _extract_emails_comments(_blob)[0] == []
+    assert time.monotonic() - _t0 < 1.5
+    assert _extract_js_params(r'u="https:\/\/x.htb\/a.php?id=1";v="api/v.asp?q="') == [("/a.php", "id"), ("api/v.asp", "q")]
+    assert _extract_js_params('n="http://x.htb/index.php?referer="') == [("/index.php", "referer")]
+    assert _extract_emails_comments("<!--a--> x@y.htb <!--\nb--> <!-- sin cerrar") == (["x@y.htb"], ["a", "b"])
+
+    # _http_get contra un servidor raro de verdad (127.0.0.1)
+    _hits = []
+    _stop = threading.Event()
+
+    def _resp(body=b"", status=b"200 OK", extra=b""):
+        return b"HTTP/1.1 " + status + b"\r\n" + extra + b"Content-Length: %d\r\n\r\n" % len(body) + body
+    _cut = b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n9\r\nde"
+    _routes = {
+        "/cut200": b"HTTP/1.1 200 OK\r\n" + _cut,
+        "/cut404": b"HTTP/1.1 404 Not Found\r\n" + _cut,
+        "/junk": b"SSH-2.0-OpenSSH_9.6\r\n",
+        "/many": _resp(extra=b"".join(b"X-%d: 1\r\n" % i for i in range(150))),
+        "/gz": _resp(gzip.compress(b"ref: refs/heads/main\n"), extra=b"Content-Encoding: gzip\r\n"),
+        "/fakegz": _resp(b"texto plano", extra=b"Content-Encoding: gzip\r\n"),
+        "/cookies": _resp(extra=b"Set-Cookie: auth=JWT\r\nSet-Cookie: lang=es\r\n"),
+        "/same": _resp(status=b"302 Found", extra=b"Location: /cookies\r\n"),
+    }
+
+    class _Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            path = self.rfile.readline().split()[1].decode()
+            while self.rfile.readline().strip():
+                pass
+            _hits.append(path)
+            with contextlib.suppress(OSError):
+                if path == "/drip":
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                    _end = time.monotonic() + 3                 # tope: el código viejo no debe colgar el test
+                    while time.monotonic() < _end and not _stop.wait(0.02):
+                        self.wfile.write(b"x")
+                elif path == "/away":
+                    port = self.server.server_address[1]
+                    self.wfile.write(_resp(status=b"302 Found",
+                                           extra=b"Location: http://127.0.0.2:%d/x\r\n" % port))
+                else:
+                    self.wfile.write(_routes[path])
+
+    class _Server(socketserver.ThreadingTCPServer):
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):
+            pass
+    _srv = _Server(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    _proxies = {k: os.environ.pop(k) for k in list(os.environ) if k.lower().endswith("_proxy")}
+    _real_dl = globals().get("_HTTP_DEADLINE_MIN")
+    globals()["_HTTP_DEADLINE_MIN"] = 0.3
+    try:
+        _u = f"http://127.0.0.1:{_srv.server_address[1]}"
+        for _path, _code in (("/cut200", 200), ("/cut404", 404)):
+            _st, _hd, _body = _http_get(_u + _path)
+            assert (_st, _body) == (_code, "abcde"), (_path, _st, _body)
+        assert _http_get(_u + "/junk") == (None, {}, "")
+        assert _http_get(_u + "/many") == (None, {}, "")
+        assert _http_get(_u + "/a b")[0] is None                       # InvalidURL
+        assert _http_get_auth(_u + "/junk", "a", "b") == (None, "")
+        assert _http_get(_u + "/gz")[2] == "ref: refs/heads/main\n"
+        assert _http_get(_u + "/fakegz")[2] == "texto plano"
+        assert _http_get(_u + "/cookies")[1]["set-cookie"] == "auth=JWT\nlang=es"
+        assert _http_get(_u + "/same")[1]["set-cookie"].startswith("auth=")   # mismo host: se sigue
+        _st, _hd, _ = _http_get(_u + "/away")                          # otro host: se devuelve el 30x
+        assert _st == 302 and _hd["location"].startswith("http://127.0.0.2:"), (_st, _hd)
+        _t0 = time.monotonic()
+        _st, _hd, _body = _http_get(_u + "/drip", timeout=0.15)        # SSE/goteo: plazo total
+        assert time.monotonic() - _t0 < 1.5 and _st == 200 and _body.startswith("x") and _hd.get(":truncated")
+    finally:
+        _stop.set()
+        _srv.shutdown()
+        _srv.server_close()
+        globals()["_HTTP_DEADLINE_MIN"] = _real_dl
+        os.environ.update(_proxies)
+
+    _names = ("_http_get", "have", "run_capture", "_nse_for", "_host_ips", "run_ffuf", "_vhost_sig")
+    _saved = {n: globals()[n] for n in _names}
+    _web = {"port": 80, "name": "http", "tunnel": "", "product": "", "version": "", "extrainfo": "", "scripts": {}}
+    _calls = []
+
+    def _fake_web(root, other=(404, {}, "")):
+        def _f(url, *a, **k):
+            _calls.append(url)
+            return root if url.endswith("/") else other
+        return _f
+    try:
+        globals()["have"] = lambda *_a: False
+        globals()["run_capture"] = lambda *a, **k: (1, "")
+        globals()["_nse_for"] = lambda *a, **k: []
+        globals()["_host_ips"] = lambda name: set()
+
+        def _findings(fake):
+            globals()["_http_get"] = fake
+            _calls.clear()
+            return fp_web_fast("10.0.0.1", _web, [], {}, False)[0]["findings"]
+        _fd = _findings(_fake_web((None, {}, ""), (None, {}, "")))
+        assert [s for s, t in _fd if "NO comprobados" in t] == ["media"] and len(_calls) == 2, (_fd, _calls)
+        _fd = _findings(_fake_web((302, {"location": "http://caja.invalid/"}, "")))
+        assert any("caja.invalid" in t and "/etc/hosts" in t for _s, t in _fd), _fd
+        assert not any("falta la cabecera" in t or "no respondió" in t for _s, t in _fd), _fd
+        # soft-404 / SPA: HTML servido como favicon.ico no da hash
+        _fd = _findings(_fake_web((200, {}, ""), (200, {}, "<!DOCTYPE html><p>Page not found")))
+        assert not any("favicon" in t for _s, t in _fd), _fd
+
+        def _boom(*a, **k):
+            raise RuntimeError("x")
+        globals()["_http_get"] = _boom
+        assert primary_web_ports("10.0.0.1", [_web]) == ([_web], {}, [])
+
+        # vhost: el comodín que refleja el Host da la misma firma sea cual sea el nombre
+        globals()["_http_get"] = lambda url, host=None, **k: (
+            (200, {}, "real") if host == "dev.x.htb" else (403, {}, f"Forbidden. Server at {host.upper()} Port 80"))
+        _sa, _sb = _vhost_sig("10.0.0.1", _web, "a.x.htb"), _vhost_sig("10.0.0.1", _web, "bbbbbbbb.x.htb")
+        assert _sa == _sb != _vhost_sig("10.0.0.1", _web, "dev.x.htb"), (_sa, _sb)
+        assert _vhost_sig("10.0.0.1", _web, "a.x.htb", raw=True)[1] != _sa[1]     # '-fs' usa el tamaño real
+
+        # ffuf rc=0 con el objetivo caído o en 429 no es una lista completa
+        def _ffuf_ok(url, wl, outfile, scheme, extra, **kw):
+            _calls.append(wl)
+            kw["info"].update(rc=0, elapsed=1.0, maxtime=600)
+            return []
+        globals()["run_ffuf"] = _ffuf_ok
+        with tempfile.TemporaryDirectory() as _td, contextlib.redirect_stdout(io.StringIO()):
+            _out = Path(_td) / "ffuf_80_root_a.json"
+            for _code, _needle, _runs in ((200, "", 2), (429, "429", 2), (None, "dejó de responder", 1)):
+                globals()["_http_get"] = lambda *a, _c=_code, **k: (_c, {}, "")
+                _calls.clear()
+                _pl = []
+                fuzz_dirs("10.0.0.1", _web, ["/x/a.txt", "/x/b.txt"], None, Path(_td), partial=_pl)
+                assert len(_calls) == _runs and _ffuf_done_path(_out).exists() == (_code == 200), (_code, _calls)
+                assert (len(_pl) == 2 and _needle in _pl[0]) if _needle else not _pl, (_code, _pl)
+                assert not any("cortada" in x or "presupuesto" in x for x in _pl)
+            _vp = []
+            assert fuzz_vhost("10.0.0.1", _web, "x.htb", "/x/a.txt", Path(_td), problems=_vp) == []
+            assert _vp and "dejó de responder" in _vp[0], _vp
+            # red de seguridad: la mayoría del diccionario como «vhost» = comodín no reconocido
+            _wl = Path(_td) / "w.txt"
+            _wl.write_text("".join(f"h{i}\n" for i in range(30)))
+            globals()["run_ffuf"] = lambda *a, **k: [{"host": f"h{i}.x.htb", "status": 200} for i in range(30)]
+            globals()["_vhost_sig"] = lambda ip, p, host, **k: (200, 1, host)
+            _vp = []
+            assert fuzz_vhost("10.0.0.1", _web, "x.htb", str(_wl), Path(_td), problems=_vp) == []
+            assert _vp and "comodín" in _vp[0], _vp
+    finally:
+        globals().update(_saved)
+
+    # sqlmap/dalfox: URLs y nombres de campo del objetivo nunca se evalúan al pegar el comando
+    _u1 = "http://10.0.0.1/s?q=$(touch${IFS}PWNED)"
+    _u2 = "http://10.0.0.1/s?q=1';touch${IFS}PWNED;'"
+    _f1, _csrf = "user$(touch${IFS}PWNED)", "csrf`touch PWNED`"
+    _data = f"{_f1}=1&pass=1&{_csrf}=1"
+    _forms = [{"action": _u1, "parameters": [_f1, "pass", _csrf]}]
+    _cmds = []
+    for _urls in ([_u1], [_u2], []):
+        _cmds += _sqli_recos(_urls, _forms, [_u1], base_url=_u2)
+        _cmds += _dalfox_recos(_urls, _forms, base_url=_u2)
+    assert any(shlex.quote(_data) in c for c in _cmds)
+    for _c in _cmds:
+        _code = _c.split("   #")[0]
+        for _h in (_u1, _u2, _data, _csrf):
+            _code = _code.replace(shlex.quote(_h), "").replace(shlex.quote(_h)[1:], "")
+        assert "PWNED" not in _code, _c
+        shlex.split(_c, comments=True)
+    assert not any("\n" in c for c in _sqli_recos(["http://x/?a\n=1"], [{"action": "http://x/", "parameters": ["b\nid"]}]))
 
 
 def _selftest_servicios():
@@ -733,10 +912,11 @@ def _selftest_impl():
                 _x.unlink()
         _pl = []
         globals()["run_ffuf"] = _fake_ffuf(_rc, _el, 600)
+        _real_hg_mk, globals()["_http_get"] = _http_get, lambda *a, **k: (200, {}, "")   # GET de control: vivo
         try:
             fuzz_dirs("10.0.0.1", _fp_port, [str(_fd_wl)], None, _fd_dir, partial=_pl)
         finally:
-            globals()["run_ffuf"] = _real_run_ffuf
+            globals()["run_ffuf"], globals()["_http_get"] = _real_run_ffuf, _real_hg_mk
         assert _ffuf_state(_fp_out) == _want, (_rc, _el, _ffuf_state(_fp_out))
         assert bool(_pl) == (_want == "partial"), _pl
     # (3b) L1: ffuf sale rc=0 tras un Ctrl-C (el hilo no ve la excepción) pero _FUZZ_STOP ya está
@@ -7885,17 +8065,17 @@ def _selftest_impl():
     _sq = _sqli_recos(_ksq["params"], _ksq["form_details"], _ksq["forms"], base_url="http://x.com/")
     # 0) auto-descubrimiento SIEMPRE primero (lo pidió el operador): la 1ª reco deja que sqlmap
     #    recorra el sitio (--crawl --forms), no solo lo que katana ya parseó
-    assert _sq[0].startswith('sqlmap -u "http://x.com/"') and "--crawl=2 --forms" in _sq[0], _sq[0]
+    assert _sq[0].startswith('sqlmap -u http://x.com/ ') and "--crawl=2 --forms" in _sq[0], _sq[0]
     assert "DESCUBRIMIENTO" in _sq[0] and "--data" not in _sq[0], _sq[0]
     # sin base_url pero con un GET param → deriva la raíz del sitio del propio param para el crawl
     _sqdisc = _sqli_recos(["http://y.com/p.php?id=1"], [], [])
-    assert _sqdisc[0].startswith('sqlmap -u "http://y.com/"') and "--crawl=2 --forms" in _sqdisc[0], _sqdisc[0]
+    assert _sqdisc[0].startswith('sqlmap -u http://y.com/ ') and "--crawl=2 --forms" in _sqdisc[0], _sqdisc[0]
     # GET: una línea 'sqlmap -u "<url>"' por cada URL con parámetros (sin --data), con --batch
-    _get = [r for r in _sq if r.startswith('sqlmap -u "http://x.com/product.php?id=5"') and "--data" not in r]
+    _get = [r for r in _sq if r.startswith("sqlmap -u 'http://x.com/product.php?id=5' ") and "--data" not in r]
     assert _get and "--batch" in _get[0] and "--random-agent" in _get[0]
     # POST: --data con los campos REALES, token anti-CSRF marcado y login detectado (--risk=3)
     _post = [r for r in _sq if "--data" in r and "username=1&password=1&csrf_token=1" in r][0]
-    assert '--csrf-token="csrf_token"' in _post and "--risk=3" in _post
+    assert "--csrf-token=csrf_token " in _post and "--risk=3" in _post
     # escalada de enumeración una sola vez (banner/current-db + cadena --dbs→--tables→--dump) + --passwords/--schema
     assert sum(1 for r in _sq if "--current-db" in r) == 1
     assert any("--current-db" in r and "--dump" in r and "--tables" in r for r in _sq)
@@ -7937,34 +8117,34 @@ def _selftest_impl():
     # formularios SIN campos (katana no los dio) → recomienda que sqlmap recorra el sitio (--crawl --forms)
     _sqf = _sqli_recos([], [{"method": "POST", "action": "http://x.com/a", "parameters": []}],
                        ["http://x.com/a"], base_url="http://x.com/")
-    assert any("--crawl=2 --forms" in r for r in _sqf) and not any('--data "' in r for r in _sqf)
+    assert any("--crawl=2 --forms" in r for r in _sqf) and not any(" --data " in r.split("#")[0] for r in _sqf)
     # form MULTIPART (enctype) → la línea POST aconseja capturar con -r; token con infijo → --csrf-token + --csrf-url
     _sqm = _sqli_recos([], [{"method": "POST", "action": "http://x.com/up", "enctype": "multipart/form-data",
                              "parameters": ["file", "__RequestVerificationToken"]}], ["http://x.com/up"])
     _pm = [r for r in _sqm if "--data" in r][0]
-    assert "multipart" in _pm and '--csrf-token="__RequestVerificationToken"' in _pm and "--csrf-url=" in _pm
+    assert "multipart" in _pm and "--csrf-token=__RequestVerificationToken " in _pm and "--csrf-url=" in _pm
     # Case #8 (anti-CSRF DISFRAZADO): sqlmap solo autodetecta el token si el nombre lleva csrf/xsrf/token;
     # un nombre leetspeak como 't0ken' lo evade → falso negativo. palantir lo reconoce igual y marca --csrf-token.
     _sqt = _sqli_recos([], [{"method": "POST", "action": "http://x.com/case8.php",
                              "parameters": ["id", "t0ken"]}], ["http://x.com/case8.php"])
     _pt = [r for r in _sqt if "--data" in r][0]
-    assert '--csrf-token="t0ken"' in _pt and "single-thread" in _pt   # token disfrazado detectado + gotcha --threads
+    assert "--csrf-token=t0ken " in _pt and "single-thread" in _pt   # token disfrazado detectado + gotcha --threads
     # campo extra NO reconocible como token (ni leetspeak) → avisa de token anti-CSRF disfrazado a resolver a mano
     _sqd = _sqli_recos([], [{"method": "POST", "action": "http://x.com/f", "parameters": ["id", "zz"]}],
                        ["http://x.com/f"])
     _pd = [r for r in _sqd if "--data" in r][0]
-    assert "DISFRAZADO" in _pd and "--csrf-token=<campo>" in _pd and '--csrf-token="' not in _pd
+    assert "DISFRAZADO" in _pd and "--csrf-token=<campo>" in _pd and "--csrf-token=zz" not in _pd
     # Case #9 (valor único anti-automatización): mismo síntoma que #8 pero el valor extra NO es un token, solo
     # debe cambiar en cada petición → --randomize (compatible con --threads, a diferencia de --csrf-token).
     # GET con id + uid (caso real case9.php?id=1&uid=...):
     _sq9 = _sqli_recos(["http://x.com/case9.php?id=1&uid=732902495"], [], [])
-    _g9 = [r for r in _sq9 if r.startswith('sqlmap -u "http://x.com/case9.php')][0]
+    _g9 = [r for r in _sq9 if r.startswith("sqlmap -u 'http://x.com/case9.php")][0]
     assert "--randomize=uid" in _g9 and "--threads" in _g9      # valor único detectado en la query GET
     # POST con un campo de valor único → tip --randomize y SIN --csrf-token (no es un token)
     _sqp9 = _sqli_recos([], [{"method": "POST", "action": "http://x.com/c9", "parameters": ["id", "uid"]}],
                         ["http://x.com/c9"])
     _p9 = [r for r in _sqp9 if "--data" in r][0]
-    assert "--randomize=uid" in _p9 and '--csrf-token="' not in _p9
+    assert "--randomize=uid" in _p9 and "--csrf-token=uid" not in _p9
     # el token disfrazado (#8) sigue yendo por --csrf-token, NO por --randomize (familias distintas)
     assert "--randomize=" not in _pt
     # N7 Dalfox (recomienda, no ejecuta): sintaxis v3 `dalfox scan`, barrido katana|dalfox + puntos concretos.
