@@ -12530,6 +12530,31 @@ def _selftest_impl():
                  "    sys.exit(main())\nKeyError: 'tunnel'\n[*] sigue vivo")
     assert _strip_nxc_noise("nxc smb x", _plain_tb) == (
         "[traceback de Python de nxc omitido: KeyError: 'tunnel' — completo en commands.log]\n[*] sigue vivo")
+    # WMI/DCOM: 'unpack requires a buffer of N bytes' SUELTO (no dentro de un bloque 'Traceback',
+    # p. ej. cuando nxc solo registra la excepción) también se quita del informe — ruido benigno de
+    # impacket al negociar DCOM contra un DC que no completa (hermano del SMBv1 'de 1 bytes').
+    _wmi_struct = ("WMI         10.129.6.10  135    DC               [*] Windows\n"
+                   "struct.error: unpack requires a buffer of 2 bytes\n"
+                   "WMI         10.129.6.10  135    DC               [-] fallo")
+    _wmi_clean = _strip_nxc_noise("nxc wmi 10.129.6.10 -u '' -p ''", _wmi_struct)
+    assert "unpack requires a buffer" not in _wmi_clean, _wmi_clean
+    assert "[*] Windows" in _wmi_clean and "[-] fallo" in _wmi_clean, _wmi_clean
+    # Para un comando que NO es nxc no se toca nada (mismo contrato que el resto del filtro).
+    assert "unpack requires a buffer of 2 bytes" in _strip_nxc_noise("python3 foo.py", _wmi_struct)
+
+    # _strip_ccache_noise: el aviso benigno de ccache de impacket ('-k' sin KRB5CCNAME → pide su
+    # propio TGT y sigue) se quita de lo que se MUESTRA; hashes, 'No entries found' y errores reales
+    # se quedan. _tool_error_line ya lo ignoraba para clasificar (ver más abajo).
+    _cc = ("[-] CCache file is not found. Skipping...\n"
+           "[*] Getting TGT for user\n"
+           "$krb5tgs$23$*svc$VOLEUR$...hash...\n"
+           "[-] No entries found!")
+    _cc_clean = _strip_ccache_noise(_cc)
+    assert "CCache file is not found" not in _cc_clean, _cc_clean
+    assert "$krb5tgs$23$" in _cc_clean and "No entries found" in _cc_clean, _cc_clean
+    assert _strip_ccache_noise("") == "" and _strip_ccache_noise(None) is None
+    # y _tool_error_line NO toma el aviso de ccache como "el error" (sí el real que venga después).
+    assert "CCache file is not found" not in _tool_error_line(_cc)
     # Un findings.json ANTIGUO (--resume) se limpia también al pintar.
     _old_h = _html_steps_raw([{"cmd": "nxc smb x -u '' -p ''", "ok": False, "note": "",
                               "output": _cont + "ipv6=False, link-local ipv6=False\nSMB  1.1.1.1  445  DC  [-] no"}])
