@@ -1360,7 +1360,245 @@ def _selftest_aud_acl():
 
 def _selftest_aud_kerberos():
     """Regresiones de la auditoría 2.39.2: lote kerberos."""
-    pass
+    import argparse
+    import contextlib
+    import io
+    import tempfile
+
+    nombres = ("run_capture", "_run_capture_retry", "maybe_setup_krb5", "_try_clock_sync", "_kerbrute_bin",
+               "_userenum_wordlist", "_awesome_mix_wordlist", "have", "is_root", "_build_argparser", "hydra_bin",
+               "_nxc_bulk", "SPRAY_PASSWORDS", "RESUME", "NO_USERENUM", "USERENUM_WORDLIST", "_JSMITH_USERLISTS")
+    guardado = {n: globals()[n] for n in nombres}
+    entorno = os.environ.get("KRB5CCNAME")
+    no_dc, cache = set(_NOT_DC_IPS), dict(_KRB5_SETUP_CACHE)
+    temporales = []
+
+    def carpeta():
+        d = tempfile.TemporaryDirectory()
+        temporales.append(d)
+        return Path(d.name)
+
+    def textos(res):
+        return [t for _s, t in res["findings"]]
+
+    dc = [{"port": n, "name": s, "scripts": {}} for n, s in ((88, "kerberos-sec"), (389, "ldap"), (445, "microsoft-ds"))]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            # KRB-1: el KRB5CCNAME de la terminal no llega a las herramientas; un env= propio sí
+            class _Parar(Exception):
+                pass
+
+            def _parar():
+                raise _Parar
+
+            os.environ["KRB5CCNAME"] = "/tmp/ajeno.ccache"
+            globals()["_build_argparser"] = _parar
+            with contextlib.suppress(_Parar):
+                main()
+            assert "KRB5CCNAME" not in os.environ
+            ver = [sys.executable, "-I", "-c", "import os; print(os.environ.get('KRB5CCNAME', 'nada'))"]
+            assert run_capture(ver, timeout=20, quiet=True)[1] == "nada"
+            assert run_capture(ver, timeout=20, quiet=True, env={"KRB5CCNAME": "propio"})[1] == "propio"
+            globals()["_build_argparser"] = guardado["_build_argparser"]
+
+            # RARO-1: -D no se recorta; en un dominio hijo manda el dominio que declara el objetivo
+            hijo = "north.padre.local"
+            assert _pick_ad_domain(["padre.local"], None, hijo) == hijo
+            svc = [{"port": 389, "scripts": {}, "banner": "", "extrainfo": "Domain: padre.local0., Site: Default"},
+                   {"port": 3389, "scripts": {"rdp-ntlm-info": "DNS_Domain_Name: north.padre.local\n"
+                                              "DNS_Computer_Name: nodo.north.padre.local\n"
+                                              "DNS_Tree_Name: padre.local\nNetBIOS_Computer_Name: NODO"}}]
+            doms = discover_domains(svc, {})
+            assert _pick_ad_domain(doms, None, None, declared=_declared_ad_domain(svc, {})) == hijo
+            assert _guess_dc_host(svc, {}, doms, hijo) == "nodo.north.padre.local"
+            assert _guess_dc_host([], {}, ["padre.local", hijo, "nodo." + hijo], hijo) == "nodo." + hijo
+
+            # RARO-21: NetBIOS cortado a 15 caracteres → el nombre completo ya descubierto
+            largo = [{"port": 445, "scripts": {"nbstat": "NetBIOS name: SERVIDORARCHIVO, NetBIOS user: x"}}]
+            assert _guess_dc_host(largo, {}, ["corp.local", "servidorarchivos01.corp.local"],
+                                  "corp.local") == "servidorarchivos01.corp.local"
+
+            # LDAP-5: -k solo en los scripts de impacket que lo declaran
+            tk = "impacket-ticketer -nthash 00 -domain-sid S-1-5-21-1 -domain corp.local Administrator"
+            assert _kerberos_step(tk, ["Administrator"], "dc.corp.local", "corp.local") == tk
+            assert _kerberos_step("impacket-secretsdump corp.local/ana:x@10.0.0.1", ["ana"], None,
+                                  "corp.local").startswith("impacket-secretsdump -k ")
+
+            # SRV-7: la adaptación de WinRM conserva SSL y puerto
+            def krb(cmd):
+                return _kerberos_step(cmd, ["ana"], "dc.corp.local", "corp.local")
+            assert "-i dc.corp.local -S -r CORP.LOCAL" in krb("evil-winrm -i 10.0.0.1 -S -u ana -p x")
+            assert "-P 47001 -r" in krb("evil-winrm -i 10.0.0.1 -P 47001 -u ana -p x")
+            assert "-P 47001 -r" in krb("nxc winrm 10.0.0.1 -u ana -p x --port 47001")
+            assert "-S -r" in krb("nxc winrm 10.0.0.1 -u ana -p x --port 5986")
+
+            # KRB-12 / RARO-10: con desfase se dice que probablemente es correcta, se pone la primera, y el
+            # reintento va al mismo puerto
+            lanzados = []
+
+            def _skew(cmd, **kw):
+                lanzados.append(cmd)
+                return 0, "SMB 10.0.0.1 4450 DC [-] KRB_AP_ERR_SKEW"
+
+            globals()["_run_capture_retry"] = _skew
+            globals()["maybe_setup_krb5"] = lambda *a, **k: True
+            globals()["_try_clock_sync"] = lambda res, ip: False
+            _NOT_DC_IPS.clear()
+            res = _fp("smb", "SMB", [4450])
+            res["next"].append("otro paso")
+            _kerberos_fallback(res, "nxc", "smb", "10.0.0.1", "ana", "x", False, "corp.local", False,
+                               port=4450, dp=445)
+            assert lanzados[0][-2:] == ["--port", "4450"], lanzados[0]
+            assert any("contraseña es correcta" in t for t in textos(res)) and "sudo ntpdate" in res["next"][0]
+            assert not any("ANTES de comprobar" in t for t in textos(res))
+
+            # RARO-11: un servidor miembro no se apunta como KDC ni se lleva el nombre del dominio
+            miembro = [{"port": n, "name": "x", "scripts": {}} for n in (135, 445, 5985)]
+            provided_creds_check("10.0.0.5", miembro, [])
+            escritos = []
+            globals()["maybe_setup_krb5"] = lambda *a, **k: escritos.append(a) or True
+            _KRB5_SETUP_CACHE.clear()
+            salida = _kerberos_fallback(_fp("smb", "SMB", [445]), "nxc", "smb", "10.0.0.5", "ana", "x", False,
+                                        "corp.local", False)
+            assert not escritos and salida[3] is False, escritos
+            manual = _nxc_kerberos_retry_cmd("nxc", "smb", "10.0.0.5", "ana", "x", False, "corp.local")
+            assert "echo '10.0.0.5 " not in manual and "echo 'IP-DEL-DC " in manual
+            _KRB5_SETUP_CACHE[("10.0.0.1", "corp.local", None)] = True   # DC ya preparado en este run
+            assert _kerberos_fallback(_fp("smb", "SMB", [445]), "nxc", "smb", "10.0.0.5", "ana", "x", False,
+                                      "corp.local", False)[3] is True and not escritos
+            globals()["_try_clock_sync"] = guardado["_try_clock_sync"]
+
+            # KRB-3: krbtgt/Guest/equipos fuera; un CLIENT_REVOKED no da por probados a todos
+            base = carpeta()
+            (base / "ad_users.txt").write_text("krbtgt\nGuest\nPC01$\nana\nbea\ncarlos\n", encoding="utf-8")
+            listas = []
+
+            def _kb(salida_kb):
+                def fake(cmd, timeout=None, **kw):
+                    if "passwordspray" in cmd:
+                        listas.append(Path(cmd[-3]).read_text(encoding="utf-8").split())
+                        return 0, salida_kb
+                    return 1, ""
+                return fake
+
+            globals().update(have=lambda n: False, _kerbrute_bin=lambda: "kb", SPRAY_PASSWORDS=["Clave1"],
+                             RESUME=False)
+            globals()["run_capture"] = _kb("[!] ana@corp.local:Clave1 - USER LOCKED OUT and safe mode on! "
+                                           "Aborting...\nDone! Tested 2 logins (0 successes) in 0.1 seconds\n")
+            res, _hits = _spray_phase("10.0.0.1", "corp.local", base, dc)
+            assert listas[-1] == ["ana", "bea", "carlos"], listas
+            assert any("Probados 2 de 3" in t and "«ana»" in t and "deshabilitada" in t for t in textos(res))
+            globals()["RESUME"] = True
+            globals()["run_capture"] = _kb("Done! Tested 1 logins (0 successes) in 0.1 seconds\n")
+            _spray_phase("10.0.0.1", "corp.local", base, dc, done=res["sprayed"])
+            assert listas[-1] == ["carlos"], listas
+
+            # KRB-4: se sincroniza, se pide -v y el desfase no se lee como «0 aciertos»
+            base = carpeta()
+            (base / "ad_users.txt").write_text("ana\nbea\n", encoding="utf-8")
+            ordenes, sincro = [], []
+
+            def _desfase(cmd, timeout=None, **kw):
+                ordenes.append(cmd)
+                return 0, ("[!] bea@corp.local:Clave1 - [Root cause: KDC_Error] KRB Error: (37) KRB_AP_ERR_SKEW "
+                           "Clock skew too great\nDone! Tested 2 logins (0 successes) in 0.1 seconds\n")
+
+            globals().update(RESUME=False, run_capture=_desfase,
+                             _try_clock_sync=lambda res, ip: sincro.append(ip))
+            res, _hits = _spray_phase("10.0.0.1", "corp.local", base, dc)
+            assert sincro == ["10.0.0.1"] and "-v" in ordenes[-1]
+            assert any("PROBABLEMENTE correcta" in t and "bea" in t for t in textos(res)) and res["failed"]
+            assert _spray_journal(base)[-1]["users"] == ["ana"]     # «bea» se repite con --resume
+            # sin desfase ni abortos: queda constancia de lo probado
+            globals()["run_capture"] = _kb("Done! Tested 2 logins (0 successes) in 0.1 seconds\n")
+            res, _hits = _spray_phase("10.0.0.1", "corp.local", base, dc)
+            assert any("2 intento(s)" in t and "0 aciertos" in t for t in textos(res)), textos(res)
+            globals()["_try_clock_sync"] = guardado["_try_clock_sync"]
+
+            # KRB-16: si ntpdate falla se da el desfase medido; el aviso de sincronizado, una vez
+            def _sin_ntp(cmd, timeout=None, **kw):
+                if cmd[0] == "ldapsearch":
+                    return 0, "dn:\ncurrentTime: " + time.strftime("%Y%m%d%H%M%S", time.gmtime(time.time() + 900)) + ".0Z"
+                return 1, "no server suitable"
+
+            globals().update(have=lambda n: True, is_root=lambda: True, run_capture=_sin_ntp)
+            res = _fp("kerberos", "Kerberos", [88])
+            _try_clock_sync(res, "10.0.0.1")
+            assert any(re.match(r"faketime -f '\+(89\d|90\d)s'", n) for n in res["next"]), res["next"]
+            globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, "")
+            uno, dos = _fp("kerberos", "Kerberos", [88]), _fp("spray", "Spray", [])
+            _try_clock_sync(uno, "10.0.0.1")
+            _try_clock_sync(dos, "10.0.0.1")
+            _dedup_clock_finding([uno, dos])
+            assert len(textos(uno) + textos(dos)) == 1
+            # (con --spray) el spray TAMBIÉN sincroniza el reloj: su footprint lleva el aviso, así que
+            # el de-dup tiene que correr DESPUÉS del spray (run_one) para que salga una sola vez.
+            globals().update(_kerbrute_bin=lambda: "kb", SPRAY_PASSWORDS=["Clave1"], RESUME=False,
+                             run_capture=_kb("Done! Tested 2 logins (0 successes) in 0.1 seconds\n"),
+                             _try_clock_sync=lambda res, ip:
+                             res["findings"].append(("info", _CLOCK_SYNCED_MARK + " (ntpdate)")) or True)
+            base = carpeta()
+            (base / "ad_users.txt").write_text("ana\nbea\n", encoding="utf-8")
+            spray_res, _h = _spray_phase("10.0.0.1", "corp.local", base, dc)
+            assert any(t.startswith(_CLOCK_SYNCED_MARK) for t in textos(spray_res)), textos(spray_res)
+            kerb = _fp("kerberos", "Kerberos", [88])
+            kerb["findings"].append(("info", _CLOCK_SYNCED_MARK + " (ntpdate)"))
+            _dedup_clock_finding([kerb, spray_res])
+            assert sum(t.startswith(_CLOCK_SYNCED_MARK) for t in textos(kerb) + textos(spray_res)) == 1
+
+            # KRB-15 / RARO-18: un userenum cortado consta, y no se da por suficiente
+            globals().update(_userenum_wordlist=lambda w: "/x/lista.txt", NO_USERENUM=False,
+                             USERENUM_WORDLIST=None, _JSMITH_USERLISTS=(), _try_clock_sync=lambda res, ip: True)
+            base = carpeta()
+            veces = []
+
+            def _cortado(cmd, timeout=None, **kw):
+                veces.append(cmd)
+                return None, "[+] VALID USERNAME:\t ana@corp.local\n"
+
+            globals()["run_capture"] = _cortado
+            res = fp_kerberos("10.0.0.1", [{"port": 88}], dc, {}, False, domain="corp.local", base=base)
+            assert res["failed"] is True
+            fp_kerberos("10.0.0.1", [{"port": 88}], dc, {}, False, domain="corp.local", base=base)
+            assert len(veces) == 2, "la lista parcial se dio por suficiente"
+            globals()["run_capture"] = lambda cmd, timeout=None, **kw: (
+                0, "[!] NETWORK ERROR - Can't talk to KDC. Aborting...\n")
+            res = fp_kerberos("10.0.0.1", [{"port": 88}], dc, {}, False, domain="corp.local", base=carpeta())
+            assert res["failed"] is True and any("NO completada" in t for t in textos(res)), textos(res)
+
+            # KRB-9: con usuarios y sin credenciales, AS-REP consta como no comprobado
+            base = carpeta()
+            (base / "ad_users.txt").write_text("ana\n", encoding="utf-8")
+            res = fp_kerberos("10.0.0.1", [{"port": 88}], dc, {}, False, domain="corp.local", base=base)
+            assert any("AS-REP" in g and "NO comprobado" in g for g in res.get("gaps", [])), res.get("gaps")
+
+            # RARO-25: con NTLM desactivado no se usa hydra por SMB
+            por_nxc = []
+            globals().update(run_capture=lambda cmd, timeout=None, **kw: (0, "SMB 10.0.0.1 445 DC [*] (NTLM:False)"),
+                             hydra_bin=lambda: "hydra", _nxc_bulk=lambda *a, **k: por_nxc.append(a) or [])
+            _hydra_bulk(_fp("creds-smb", "SMB", [445]), "smb", "10.0.0.1", 445, 445, ["ana"], ["x"], False, "nxc", False)
+            assert por_nxc
+
+            # RETRO-16: sin --resume lo del run anterior se aparta, salvo lo que se pasa en la orden
+            base = carpeta()
+            (base / "loot").mkdir()
+            for nombre in ("ad_users.txt", "kerb.txt", "loot/nota.txt", "spray_history.json"):
+                (base / nombre).write_text("viejo\n", encoding="utf-8")
+            _archive_previous_loot(base, argparse.Namespace(user_list=str(base / "ad_users.txt")))
+            assert (base / "ad_users.txt").exists() and (base / "spray_history.json").exists()
+            assert not (base / "kerb.txt").exists() and not (base / "loot").exists()
+            assert len(list((base / "anterior").glob("*/loot/nota.txt"))) == 1
+    finally:
+        globals().update(guardado)
+        os.environ.pop("KRB5CCNAME", None)
+        if entorno is not None:
+            os.environ["KRB5CCNAME"] = entorno
+        _NOT_DC_IPS.clear()
+        _NOT_DC_IPS.update(no_dc)
+        _KRB5_SETUP_CACHE.clear()
+        _KRB5_SETUP_CACHE.update(cache)
+        for d in temporales:
+            d.cleanup()
 
     # fin del lote kerberos
 
@@ -2207,7 +2445,7 @@ def _selftest_impl():
     assert _pick_ad_domain(["dc01.inlanefreight.htb", "inlanefreight.htb"], "oscp.exam", "oscp.exam") == "oscp.exam"
     # --vhost (vhost web sin relación con AD) NO pisa el dominio AD descubierto
     assert _pick_ad_domain(["corp.local"], "dev.tienda.com") == "corp.local"
-    assert _pick_ad_domain([], None, "DC01.Medtech.Com.") == "medtech.com"          # normaliza
+    assert _pick_ad_domain([], None, "North.Medtech.Com.") == "north.medtech.com"   # normaliza, -D no se recorta
     assert WORDLIST_ALWAYS not in pick_wordlists(None, "quick", add_always=False)
     if Path(WORDLIST_ALWAYS).is_file():
         assert WORDLIST_ALWAYS in pick_wordlists(None, "quick")        # por defecto sí se añade
@@ -6975,7 +7213,7 @@ def _selftest_impl():
     _wkrb = _cred_use_cmd("winrm", "10.129.232.130", "svc_winrm", "AFireInsidedeOzarctica980219afi",
                           use_krb=True, domain="voleur.htb", dc_host="dc.voleur.htb")
     assert "impacket-getTGT voleur.htb/svc_winrm:AFireInsidedeOzarctica980219afi" in _wkrb, _wkrb
-    assert "export KRB5CCNAME=svc_winrm.ccache" in _wkrb, _wkrb
+    assert "KRB5CCNAME=svc_winrm.ccache evil-winrm " in _wkrb and "export " not in _wkrb, _wkrb   # no queda en la terminal
     assert "evil-winrm -i dc.voleur.htb -r VOLEUR.HTB" in _wkrb, _wkrb
     assert "-K " not in _wkrb and "-u svc_winrm" not in _wkrb, _wkrb   # flags inválidos/redundantes eliminados
     assert _wkrb.startswith("impacket-getTGT"), _wkrb   # ya NO es 'nxc winrm … -k' (comando roto, ver arriba)
