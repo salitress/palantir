@@ -1332,7 +1332,7 @@ def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, 
     if not udp:
         gaps.append("No se hizo barrido UDP (SNMP/IPMI/TFTP…): servicios UDP sin cubrir. "
                     + (f"Motivo: {udp_why}." if udp_why else "Quita --no-udp o corre como root."))
-    if not has_creds:
+    if not has_creds and not any(_CREDS_CUT in str(g) for g in extra or []):
         if creds_given:
             gaps.append("Se aportaron credenciales pero NINGUNA quedó confirmada: el camino AUTENTICADO "
                         "sigue SIN comprobar (revisa usuario/contraseña/dominio).")
@@ -1367,7 +1367,8 @@ def _creds_confirmed(footprints, protos=None):
             continue
         if f.get("_valid_cred") or f.get("_valid_cred_hash"):
             return True
-        if f.get("phase") == "creds_provided" and any(s in ("alta", "critica") for s, _t in f.get("findings", [])):
+        if f.get("phase") == "creds_provided" and any(s in ("alta", "critica") and _CRED_NO_ACCESS not in t
+                                                      for s, t in f.get("findings", [])):
             return True
     return False
 
@@ -1807,7 +1808,7 @@ def _cred_use_cmd(np, ip, user, secret, is_hash=False, port=None, use_krb=False,
             dom = domain or "DOMINIO"
             target = dc_host or ip
             tgt_cmd = (f"impacket-getTGT {dom}/{uq} -hashes :{hv}" if is_hash
-                       else f"impacket-getTGT {dom}/{uq}:{_url_sec(secret)}")
+                       else f"impacket-getTGT {dom}/{uq}:{_url_sec(secret)}") + f" -dc-ip {ip}"
             return (f"{tgt_cmd}   # si falla con KRB_AP_ERR_SKEW (reloj desincronizado): sudo ntpdate {ip}\n"
                     f"export KRB5CCNAME={shlex.quote(u + '.ccache')}\n"
                     f"evil-winrm -i {target}{_ew_extra} -r {dom.upper()}   # shell por WinRM vía Kerberos: evil-winrm "
@@ -8345,9 +8346,14 @@ def fp_ssh(ip, ports, services, host, deep):
     # sugerencias iban fijas a :22 y el operador tenía que corregirlas a mano (#43).
     _sp = ports[0]["port"] if ports else 22
     _nxc_pp = f" --port {_sp}" if _sp != 22 else ""
+    if ports and all(_ssh_pubkey_only(p) for p in ports):
+        _ssh_pubkey_note(res, ports)
+    else:
+        res["next"] += [
+            f"nxc ssh {ip}{_nxc_pp} -u users.txt -p pass.txt --continue-on-success   # validar credenciales (manual)",
+            f"hydra -L users.txt -P /usr/share/wordlists/rockyou.txt ssh://{ip}:{_sp}   # fuerza bruta (manual; ojo a bloqueos)",
+        ]
     res["next"] += [
-        f"nxc ssh {ip}{_nxc_pp} -u users.txt -p pass.txt --continue-on-success   # validar credenciales (manual)",
-        f"hydra -L users.txt -P /usr/share/wordlists/rockyou.txt ssh://{ip}:{_sp}   # fuerza bruta (manual; ojo a bloqueos)",
         f"ssh{(' -p ' + str(_sp)) if _sp != 22 else ''} {ip} -oPreferredAuthentications=none   # ver métodos ofertados / banner de usuario",
     ]
     return res
@@ -15492,6 +15498,10 @@ def cc_ftp(ip, ports, deep, domain=None, pool=None):
 
 def cc_ssh(ip, ports, deep, domain=None, pool=None):
     res = _cc_res("ssh", "SSH", [p["port"] for p in ports])
+    pubkey = [p for p in ports if _ssh_pubkey_only(p)]
+    if pubkey:
+        _ssh_pubkey_note(res, pubkey)
+        ports = [p for p in ports if not _ssh_pubkey_only(p)]
     nxc = nxc_bin()
     if nxc:
         for p in ports:
@@ -15789,7 +15799,7 @@ def _db_enum_postgres(res, ip, port, user, password):
     return dbs, tables
 
 
-def _db_enum_mssql(res, ip, port, user, password, is_hash):
+def _db_enum_mssql(res, ip, port, user, password, is_hash, sql_auth=False):
     if not have("impacket-mssqlclient"):
         res["missing"].append("impacket-mssqlclient (impacket)")
         return [], {}
@@ -15806,7 +15816,7 @@ def _db_enum_mssql(res, ip, port, user, password, is_hash):
     # Windows-auth para cuentas de dominio/locales (lo normal en la pila Windows); SQL-auth (sin
     # flag) para logins SQL tipo 'sa'. Se prueba el modo más probable; si da fallo de login CLARO
     # se prueba el otro — nunca se reintenta tras un cuelgue (SQL-auth a cuenta Windows cuelga).
-    order = [False, True] if user.lower() == "sa" else [True, False]
+    order = [False, True] if sql_auth or user.lower() == "sa" else [True, False]
     out, wauth_used = "", order[0]
     for w in order:
         out = _q("SELECT name FROM sys.databases", w)
@@ -15938,7 +15948,7 @@ def _db_cred_test(np, ip, port, u, p):
     return None, None, None
 
 
-def _db_enum(res, proto, ip, port, user, password, base, is_hash=False):
+def _db_enum(res, proto, ip, port, user, password, base, is_hash=False, sql_auth=False):
     """Fase 5c/5d: con una credencial VÁLIDA de BD, lista las bases de datos y las tablas de las NO
     de sistema (solo lectura). proto ∈ {mssql, mysql, postgres}. Añade hallazgos + un paso por
     consulta y vuelca el detalle a db_<proto>.txt (si hay carpeta). No escribe nada en el objetivo."""
@@ -15948,7 +15958,8 @@ def _db_enum(res, proto, ip, port, user, password, base, is_hash=False):
         elif proto == "postgres":
             dbs, tables = _db_enum_postgres(res, ip, port, user, password)
         elif proto == "mssql":
-            dbs, tables = _db_enum_mssql(res, ip, port, user, password, is_hash)
+            dbs, tables = _db_enum_mssql(res, ip, port, user, password, is_hash,
+                                         **({"sql_auth": True} if sql_auth else {}))
         else:
             return
     except Exception as e:                         # una enum que peta NO tumba el resto de la fase
@@ -16239,7 +16250,21 @@ def cc_telnet(ip, ports, deep, domain=None, pool=None):
 _CC_DISPATCH.update({"mongodb": cc_mongodb, "telnet": cc_telnet})
 
 
-def creds_check(ip, services, host, deep, pool=None):
+def _creds_failed(out, proto, ports, exc, base):
+    """Como _footprint_failed: la sección queda marcada y --resume repite la fase."""
+    if base is None:
+        warn(f"creds {proto} falló: {exc}")
+    else:
+        _phase_fail(f"credenciales por defecto {proto}", exc, base, record=False)
+    res = _cc_res(proto, f"{proto.upper()} — prueba FALLIDA", [p["port"] for p in ports])
+    res["failed"] = True
+    res["findings"].append(("media",
+        f"{proto.upper()}: la prueba de credenciales por defecto FALLÓ ({type(exc).__name__}: "
+        f"{sanitize(str(exc))[:200]}): NO se comprobó; repite con --resume."))
+    out.append(res)
+
+
+def creds_check(ip, services, host, deep, pool=None, base=None):
     """Fase 5c: por cada servicio reconocido lanza su probador de credenciales por
     defecto. Devuelve una lista de dicts con la MISMA forma que el footprinting, así
     que se renderizan y exportan igual (pantalla + HTML + JSON) sin tocar nada más.
@@ -16272,13 +16297,13 @@ def creds_check(ip, services, host, deep, pool=None):
         try:
             out.append(fn(ip, ports, deep, domain=workgroup, pool=pool))
         except Exception as e:                     # un protocolo que peta no tumba el resto
-            warn(f"creds {proto} falló: {e}")
+            _creds_failed(out, proto, ports, e, base)
     for p in services:                             # Tomcat: solo sobre webs que lo parezcan
         if is_web(p) and _is_tomcat(p):
             try:
                 out.append(cc_tomcat(ip, p, deep))
             except Exception as e:
-                warn(f"creds tomcat {p['port']} falló: {e}")
+                _creds_failed(out, "tomcat", [p], e, base)
     return out
 
 
@@ -16319,12 +16344,15 @@ def _read_cred_list(path, label):
     '#' comenta la línea ENTERA (igual que --creds-file) — no se recorta un '#' a mitad de
     línea, para no romper una contraseña que de verdad lleve ese carácter."""
     try:
-        out = []
-        for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        out, spaced = [], 0
+        for line in _decode_dump_bytes(Path(path).read_bytes()).splitlines():   # BOM y UTF-16, como --targets
             s = line.strip()
             if not s or s.startswith("#"):
                 continue
+            spaced += s != line
             out.append(s)
+        if spaced and label == "--pass-list":
+            warn(f"{label}: {spaced} línea(s) con espacios en los extremos: se recortan (nxc también lo hace)")
         return out
     except OSError as e:
         warn(f"no pude leer {label} {path}: {e}")
@@ -16648,6 +16676,31 @@ def confirm_creds_spray(args, targets=None):
         args.pass_list = None
 
 
+# LM:NT o línea de secretsdump ('rid:lm:nt:::'): es un hash, no una contraseña
+_HASH_LINE_RE = re.compile(r"(?:\d+:)?[0-9a-fA-F]{32}:([0-9a-fA-F]{32})(?::::)?")
+
+
+class _Cred(tuple):
+    """(usuario, secreto) aportados, más lo deducido al leerlos: `raw` (usuario tal cual), `domain`
+    (el de DOMINIO\\usuario o usuario@dominio) e `is_hash`."""
+    raw: str = ""
+    domain: "str | None" = None
+    is_hash: bool = False
+
+
+def _make_cred(user, secret, is_hash=False):
+    name, dom = user, None
+    if "\\" in user:
+        dom, _, name = user.partition("\\")
+    elif user.count("@") == 1:
+        name, _, dom = user.partition("@")
+    if not (name and dom):
+        name, dom = user, None
+    c = _Cred((name, secret))
+    c.raw, c.domain, c.is_hash = user, dom, is_hash
+    return c
+
+
 def parse_provided_creds(args, windows=False):
     """Lista de (usuario, contraseña) para la Fase 5d, de tres fuentes combinadas:
     - --user/--pass: un par suelto.
@@ -16659,22 +16712,31 @@ def parse_provided_creds(args, windows=False):
     creds, _users, _passwords = _user_pass_combos(args, windows=windows)
     if args.creds_file:
         try:
-            for line in Path(args.creds_file).read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in _decode_dump_bytes(Path(args.creds_file).read_bytes()).splitlines():
                 s = line.strip()
                 if not s or s.startswith("#"):
                     continue
+                if s != line.lstrip():
+                    warn("--creds-file: una línea acaba en espacio y se recorta (nxc también lo hace)")
                 u, _, p = s.partition(":")
                 # _unquote_cred: una línea 'admin:'T0mc@tAdm1n'' (valor pegado de un .yml/writeup
                 # entre comillas) pierde las comillas envolventes; si no, nxc recibiría la contraseña
                 # CON las comillas y el login fallaría (operador, creds de HTB Authority).
                 _cp = _unquote_cred(p)
+                _nt = _HASH_LINE_RE.fullmatch(_cp)
+                if _nt:
+                    _cp = _nt.group(1)
+                elif re.fullmatch(r"[0-9a-fA-F]{32}", _cp):
+                    warn(f"--creds-file: la contraseña de «{u.strip()}» parece un hash NT y se prueba como "
+                         "CONTRASEÑA; si es un hash, escríbela como LM:NT (o usa -H)")
                 _register_secret(_cp)   # --creds-file es una lista acotada de pares explícitos → seguro registrarla
-                creds.append((_unquote_cred(u.strip()), _cp))
+                creds.append(_make_cred(_unquote_cred(u.strip()), _cp, is_hash=bool(_nt)))
         except OSError as e:
             warn(f"no pude leer --creds-file {args.creds_file}: {e}")
     seen, out = set(), []
     for c in creds:
-        key = (c[0].lower(), c[1]) if windows else c   # Windows: usuario case-insensitive (Fiona==fiona)
+        c = c if isinstance(c, _Cred) else _make_cred(*c)
+        key = (c.raw.lower() if windows else c.raw, c[1])   # Windows: usuario case-insensitive (Fiona==fiona)
         if key not in seen:
             seen.add(key)
             out.append(c)
@@ -19865,7 +19927,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # firmado vulnerable) — se avisa de la vía real sin inventar un comando que no
         # existe.
         for grp in ("Domain Admins", "Enterprise Admins", "Backup Operators",
-                    "Server Operators", "Print Operators", "DnsAdmins"):
+                    "Server Operators", "Print Operators", "DnsAdmins", "Remote Management Users"):
             rc, out = _run_capture_retry([nxc, "ldap", ip] + A() + ["--groups", grp], timeout=90, quiet=True)
             members = _parse_nxc_group_members(out)
             _step(res, f'{nxc} ldap {ip} {shown_auth} --groups {shlex.quote(grp)}', bool(members), mask(out),
@@ -21591,7 +21653,8 @@ def _creds_enum(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, d
     fichero). AMBOS salen en claro por defecto en lo que queda guardado (informe/commands.log),
     enmascarables con --hide-secrets — un hash NTLM es tan reutilizable como la contraseña en
     claro (pass-the-hash no necesita crackeo).
-    Se llama UNA vez por protocolo (la 1ª credencial válida basta para enumerar el dominio).
+    Se llama una vez por protocolo y CUENTA válida (ver _after_valid_login): lo común del dominio se
+    deduplica con `seen`.
     `domain`: dominio AD ya resuelto (discover_domains, calculado pronto — ver run_one) o
     None si todavía no se conoce; sin él, certipy no puede formar '-u user@dominio' y el
     paso se deja como sugerencia manual con el placeholder "DOMINIO" (igual que Kerberos,
@@ -21792,6 +21855,18 @@ def _nxc_bulk(res, np, ip, port, dp, bulk_users, bulk_passwords, no_bf, nxc, is_
         if pw:
             safe_out = _mask_out(safe_out, pw)
     hits = _parse_nxc_bulk_successes(out or "")
+    for hit in hits:
+        # nxc pega etiquetas tras la contraseña (SSH: SO y «Shell access!»; FTP: «- Anonymous Login!»):
+        # vale la de la lista que la encabeza
+        got = hit["password"] or ""
+        if got not in bulk_passwords:
+            heads = [p.strip() for p in bulk_passwords if p.strip() and got.startswith(p.strip() + " ")]
+            if heads:
+                hit["password"] = max(heads, key=len)
+    for m in _CRED_STATE_RX.finditer(out or ""):
+        _cred_state_finding(res, nxc, np, ip, m.group(1), m.group(2), is_hash, m.group(3))
+    if _wmi_crashed(np, out):
+        _wmi_unchecked(res, {})
     _step(res, shown, bool(hits), safe_out,
           note=f"spray en bloque por {np.upper()} ({n} combinaciones, 1 proceso nxc)"
                + (" — CORTADO por timeout: INCOMPLETO" if rc is None else ""))
@@ -22110,7 +22185,7 @@ def _brutespray_bulk(res, proto, ip, port, scheme, pairs, bulk):
     return hits_all
 
 
-def brutespray_extra_creds_check(ip, services, creds, bulk=None, base=None):
+def brutespray_extra_creds_check(ip, services, creds, bulk=None, base=None, found=()):
     """Credenciales aportadas (--user/--pass/--creds-file y/o --user-list/--pass-list) contra
     telnet/pop3/imap/redis/snmp/smtp — los protocolos que provided_creds_check (Fase 5d) no
     toca en absoluto (ver _BRUTESPRAY_EXTRA_PROTOS). Función APARTE, no modifica
@@ -22122,15 +22197,20 @@ def brutespray_extra_creds_check(ip, services, creds, bulk=None, base=None):
     'mysql'/'psql') — antes esto desaparecía en silencio, dejando sin ningún indicio de que
     estos protocolos se podrían haber probado. Devuelve una lista de footprint-dicts (uno
     por protocolo con señal), para que run_one los añada a 'footprints' igual que hace con
-    lo que devuelve provided_creds_check."""
-    if not (creds or bulk):
+    lo que devuelve provided_creds_check. `found`: pares DESCUBIERTOS por el camino (pool); nunca van
+    a SNMP, donde viajarían en claro como community."""
+    if not (creds or bulk or found):
         return []
     buckets = {}
     for p in services:
+        if p.get("proto") == "udp" and not _confirmed_open(p):   # open|filtered: no recibe nombres ni contraseñas
+            continue
         c = classify(p)
         key = "imap_pop3" if c in ("imap", "pop3") else c
         if key in _BRUTESPRAY_EXTRA_PROTOS:
             buckets.setdefault(key, []).append(p)
+    if not (creds or bulk):
+        buckets.pop("snmp", None)
     if not buckets:
         return []
     if not brutespray_bin():
@@ -22147,6 +22227,7 @@ def brutespray_extra_creds_check(ip, services, creds, bulk=None, base=None):
         res = _fp("reuse-" + proto, f"Credenciales aportadas — {proto.upper()} (brutespray)",
                   sorted({p["port"] for p in ports}))
         results.append(res)
+        pairs = list(creds or []) + ([] if proto == "snmp" else list(found))
         for p in ports:
             port = p["port"]
             if proto == "imap_pop3":
@@ -22193,7 +22274,7 @@ def brutespray_extra_creds_check(ip, services, creds, bulk=None, base=None):
                 # TODOS los valores recibidos (de --user/--user-list Y --pass/--pass-list)
                 # como candidatos de CONTRASEÑA — ninguno como usuario real.
                 candidates = set()
-                for u, pw in (creds or []):
+                for u, pw in pairs:
                     candidates.add(u); candidates.add(pw)
                 if bulk:
                     bu, bp, _nb = bulk
@@ -22202,7 +22283,7 @@ def brutespray_extra_creds_check(ip, services, creds, bulk=None, base=None):
                 hits = _brutespray_bulk(res, proto, ip, port, scheme, None,
                                         (["_"], sorted(candidates), False)) if candidates else []
             else:
-                hits = _brutespray_bulk(res, proto, ip, port, scheme, creds, bulk)
+                hits = _brutespray_bulk(res, proto, ip, port, scheme, pairs, bulk)
             for h in hits:
                 # Redis (confirmado contra un redis-server real) autentica SOLO con contraseña,
                 # sin usuario — 'user' sale vacío en 'successful_results' aunque la contraseña
@@ -22302,7 +22383,177 @@ def _stash_valid_cred(res, user, secret, is_hash, admin=False):
         res["_valid_cred_admin"] = admin
 
 
+# Cuentas distintas que se enumeran por protocolo: cada una repite minutos de consultas.
+_ENUM_MAX_IDENTITIES = 8
+# Marcadores de _add_once que dependen de QUIÉN pregunta: otra cuenta tiene sus propios derechos.
+_IDENTITY_MARKERS = ("DCSync viable", "objetos eliminados", "dcsync-", "ACL ", "daclread", "gmsa-noread",
+                     "ldapsearch-omitido", "AD (cred ", "LDAP (cred ")
+_NO_HASH_PROTOS = ("ssh", "ftp", "vnc")          # nxc no tiene -H en estos
+_AD_USER_PROTOS = ("smb", "ldap", "winrm", "wmi", "rdp", "mssql")   # aceptan DOMINIO + usuario
+_CRED_NO_ACCESS = "sin acceso todavía"           # credencial buena que aún no abre nada (ver _creds_confirmed)
+_CRED_STATE_RX = re.compile(
+    r"\[-\]\s+(?:[^\s\\]+\\)?([^\s:]+):(.*?)\s+\(?(STATUS_PASSWORD_MUST_CHANGE|STATUS_PASSWORD_EXPIRED|"
+    r"STATUS_NOLOGON_WORKSTATION_TRUST_ACCOUNT|STATUS_ACCOUNT_RESTRICTION)\b")
+_CREDS_CUT = ("La prueba de las credenciales aportadas quedó A MEDIAS (Ctrl-C o error): lo que falta NO se "
+              "comprobó. Repite con --resume.")
+
+
+def _cred_state_finding(res, nxc, np, ip, user, secret, is_hash, code):
+    """Rechazos que NO significan «contraseña mala» (caducada, hay que cambiarla, restricción de cuenta)."""
+    disp = f"{user}:{secret or '∅'}"
+    auth = f"-u {shlex.quote(user)} {'-H' if is_hash else '-p'} {_sec_disp(secret, is_hash)}"
+    if code == "STATUS_ACCOUNT_RESTRICTION":
+        sev = "media"
+        text = (f"{np.upper()}: credencial probablemente correcta, {_CRED_NO_ACCESS}: restricción de cuenta "
+                f"(Protected Users u otra; {code}) — «{disp}»")
+        cmd = f"{nxc} {np} {ip} {auth} -k   # repite por Kerberos"
+    else:
+        why = {"STATUS_PASSWORD_MUST_CHANGE": "hay que cambiar la contraseña antes de entrar",
+               "STATUS_PASSWORD_EXPIRED": "la contraseña ha caducado"}.get(
+                   code, "cuenta de equipo con su contraseña inicial")
+        sev = "alta"
+        text = f"{np.upper()}: credencial CORRECTA, {_CRED_NO_ACCESS}: {why} ({code}) — «{disp}»"
+        cmd = (f"{nxc} smb {ip} {auth} -M change-password -o NEWPASS='<nueva>'   "
+               "# paso MANUAL: CAMBIA la contraseña de la cuenta")
+    if (sev, text) not in res["findings"]:
+        res["findings"].append((sev, text))
+        res["next"].append(cmd)
+        _attach_cmd(res, text, [cmd])
+
+
+def _check_cred_states(res, nxc, np, ip, user, secret, is_hash, out):
+    for m in _CRED_STATE_RX.finditer(out or ""):
+        _cred_state_finding(res, nxc, np, ip, user, secret, is_hash, m.group(3))
+
+
+def _wmi_crashed(np, out):
+    """nxc wmi negocia NTLM antes del login: si revienta ahí no prueba ni rechaza la credencial."""
+    return (np == "wmi" and "Exception while calling proto_flow()" in (out or "")
+            and not re.search(r"\[[+-]\]", out))
+
+
+def _wmi_unchecked(res, res_by_proto):
+    ntlm_off = any("STATUS_NOT_SUPPORTED" in st.get("output", "")
+                   for np in ("smb", "ldap") for st in res_by_proto.get(np, {}).get("steps", []))
+    why = " (el DC no acepta NTLM)" if ntlm_off else ""
+    text = f"WMI: no comprobable con nxc{why}: falla con una excepción antes del login; NO es un rechazo"
+    if ("info", text) not in res["findings"]:
+        res["findings"].append(("info", text))
+        _add_gap(res, text)
+
+
+def _ssh_pubkey_only(p):
+    """¿ssh-auth-methods dice que este puerto no admite contraseña? Sin el dato, False."""
+    txt = (p.get("scripts") or {}).get("ssh-auth-methods", "")
+    methods = set(txt.split("methods:", 1)[1].split()) if "methods:" in txt else set()
+    return "publickey" in methods and not methods & {"password", "keyboard-interactive"}
+
+
+def _ssh_pubkey_note(res, ports):
+    res["pubkey_ports"] = sorted(p["port"] for p in ports)
+    res["findings"].append(("info",
+        f"SSH ({', '.join(map(str, res['pubkey_ports']))}): solo admite clave pública: las contraseñas no sirven "
+        "(no se prueban). Busca id_rsa en shares, backups o DPAPI y entra con 'ssh -i'."))
+
+
+def _guarded(label, base, fn, *args, **kwargs):
+    """Que un fallo enumerando con una cuenta no se lleve por delante las demás."""
+    try:
+        fn(*args, **kwargs)
+    except Exception as e:
+        _phase_fail(label, e, base)
+
+
+def _after_valid_login(res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, dp, base, ad_seen, domain,
+                       enriched, cred_pool, use_krb=False, dc_host=None, sql_auth=False):
+    """Lo que toca tras un login válido, venga del 1 a 1, del spray o de la reutilización: enumerar con
+    ESA cuenta (shares, ACL, LAPS, bases de datos, sudo -l dependen de quién pregunta)."""
+    if np not in ("smb", "ldap", "mssql", "ssh") or (np == "ssh" and is_hash) or (np, u.lower()) in enriched:
+        return
+    done = sum(1 for p, _n in enriched if p == np)
+    if done >= _ENUM_MAX_IDENTITIES:
+        left = res.setdefault("_unenum", [])
+        if u not in left:
+            left.append(u)
+        head = f"{np.upper()}: credenciales válidas SIN enumerar (tope de {_ENUM_MAX_IDENTITIES} cuentas): "
+        res["gaps"] = [g for g in res.get("gaps", []) if not g.startswith(head)]
+        _add_gap(res, head + ", ".join(left) + ". Relanza con -u de cada una.")
+        return
+    enriched.add((np, u.lower()))
+    label = f"enumeración {np.upper()} con «{u}»"
+    if np in ("smb", "ldap"):
+        for marker in [m for m in ad_seen if m.startswith(_IDENTITY_MARKERS)]:
+            ad_seen.discard(marker)
+        _guarded(label, base, _creds_enum, res, nxc, np, ip, u, secret, is_hash, local_auth, is_dc, port, dp, base,
+                 ad_seen, domain, use_krb=use_krb, dc_host=dc_host, pool=cred_pool)
+    elif np == "mssql":
+        _guarded(label, base, _db_enum, res, np, ip, port, u, secret, base, is_hash=is_hash,
+                 **({"sql_auth": True} if sql_auth else {}))
+    else:
+        _guarded(label, base, _ssh_post_enum, res, ip, port, u, secret)
+    if done:   # las sugerencias comunes del dominio no se repiten por cada cuenta
+        res["findings"] = list(dict.fromkeys(res["findings"]))
+        res["next"] = list(dict.fromkeys(res["next"]))
+
+
+def _kerberos_only_hints(ip, res_by_proto, proto_meta, dc_host):
+    """WinRM/WMI no se pueden probar con nxc si el DC no acepta NTLM: enlaza el comando que sí funciona
+    con las cuentas ya confirmadas por Kerberos (las admin primero)."""
+    krb = sorted((c for r in res_by_proto.values() for c in r.get("_krb_ok", [])), key=lambda c: not c[3])
+    creds = list({c[0].lower(): c for c in reversed(krb)}.values())[::-1]
+    for np, mark in (("winrm", "WINRM: nxc no pudo autenticar"), ("wmi", "WMI: no comprobable")):
+        res = res_by_proto.get(np)
+        for text in [t for _s, t in (res or {}).get("findings", []) if t.startswith(mark)]:
+            cmds = []
+            for u, secret, is_hash, admin, domain in creds:
+                if np == "winrm":
+                    cmds.append(_cred_use_cmd(np, ip, u, secret, is_hash=is_hash, port=proto_meta[np][0],
+                                              use_krb=True, domain=domain, dc_host=dc_host))
+                elif admin:
+                    dom = domain or "DOMINIO"
+                    tgt = (f"impacket-getTGT {dom}/{shlex.quote(u)}"
+                           + (f" -hashes :{_sec_disp(secret, True)}" if is_hash else f":{_url_sec(secret)}")
+                           + f" -dc-ip {ip}")
+                    cmds.append(f"{tgt}\nexport KRB5CCNAME={shlex.quote(u + '.ccache')}\n"
+                                f"impacket-wmiexec -k -no-pass -dc-ip {ip} "
+                                f"{dom}/{shlex.quote(u)}@{dc_host or 'NETBIOS-DEL-DC.' + dom}")
+            if cmds:
+                res["next"] += [c for c in cmds if c not in res["next"]]
+                _attach_cmd(res, text, cmds)
+
+
+def _db_try(res, np, ip, port, u, p, base):
+    """UN intento de una credencial contra MySQL/PostgreSQL con su cliente. True si entró."""
+    ok, shown, out = _db_cred_test(np, ip, port, u, p)
+    if ok is None:
+        tool = "mysql" if np == "mysql" else "psql"
+        if tool not in res["missing"]:
+            res["missing"].append(tool)
+        return False
+    _step(res, shown, ok, _mask_out(out, p),
+          note=f"probar la credencial «{_cred_note(u, p)}» por {np.upper()} (1 intento, confirmado con SELECT 1)")
+    if ok:
+        text = f"{np.upper()}: credencial aportada válida — «{u}:{'∅' if p == '' else p}»"
+        res["findings"].append(("alta", text))
+        _attach_cmd(res, text, [_cred_use_cmd(np, ip, u, p, port=port)])
+        _guarded(f"enumeración {np.upper()} con «{u}»", base, _db_enum, res, np, ip, port, u, p, base)
+    return bool(ok)
+
+
 def _nxc_try_cred(nxc, np, ip, user, secret, is_hash, local_auth, port, dp, domain=None):
+    """_nxc_try_once; en MSSQL, si la contraseña no entra como cuenta Windows, se prueba como login SQL
+    (--local-auth), y al revés con «sa»: es la misma credencial en el otro modo de autenticación."""
+    modes = [local_auth]
+    if np == "mssql" and not is_hash and not local_auth:
+        modes = [True, False] if user.lower() == "sa" else [False, True]
+    for la in modes:
+        res = _nxc_try_once(nxc, np, ip, user, secret, is_hash, la, port, dp, domain)
+        if res[0] or res[1] or "[-]" not in res[2]:
+            break
+    return res
+
+
+def _nxc_try_once(nxc, np, ip, user, secret, is_hash, local_auth, port, dp, domain=None):
     """Un ÚNICO intento de una credencial por un protocolo nxc (reutilización entre servicios).
     Contraseña por fichero 0600 (nunca en el argv); hash por -H. Devuelve (ok, pwn3d,
     salida_enmascarada, comando_mostrado).
@@ -22379,18 +22630,26 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                 # registrarlos). Sin este guard, proto_meta[np] lanzaba KeyError y _phase_fail
                 # abortaba TODA la retroalimentación (se perdían reutilizaciones cruzadas que aún no
                 # habían corrido, p. ej. una credencial de SAM/LSA que abriría WinRM/WMI).
-                if np not in proto_meta:
+                if np not in proto_meta or (ch and np in _NO_HASH_PROTOS + ("mysql", "postgres")):
                     continue
                 key = (u, secret, ch, np)
                 if key in tried:
                     continue
                 tried.add(key)
                 port, dp = proto_meta[np]
+                if np in ("mysql", "postgres"):
+                    progressed = _db_try(res_by_proto[np], np, ip, port, u, secret, base) or progressed
+                    continue
                 ok, pwn, safe_out, shown = _nxc_try_cred(nxc, np, ip, u, secret, ch, local_auth, port, dp, domain=domain)
                 res = res_by_proto[np]
                 cred_disp = f"{u}:{secret}" if secret else f"{u}:∅"   # botín descubierto → en claro
                 _step(res, shown, ok or pwn, safe_out,
                       note=f"RETROALIMENTACIÓN: credencial de «{u}» descubierta en otro servicio, reprobada por {np.upper()} (1 intento)")
+                if not (ok or pwn):
+                    _check_cred_states(res, nxc, np, ip, u, secret, ch, safe_out)
+                    if _wmi_crashed(np, safe_out):
+                        _wmi_unchecked(res, res_by_proto)
+                sql_auth = np == "mssql" and not local_auth and " --local-auth" in shown
                 if not (ok or pwn) and _rdp_credssp_indeterminate(np, safe_out):
                     res["findings"].append(("media",
                         f"RDP: nxc (CredSSP/aardwolf) no completó el handshake reprobando «{cred_disp}» por "
@@ -22411,6 +22670,7 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                     if _krb_ok or _krb_pwn:
                         ok, safe_out, use_krb = _krb_ok, _mask_out(_krb_out, secret), True
                         pwn = _krb_pwn
+                        res.setdefault("_krb_ok", []).append((u, secret, ch, pwn, domain))
                     elif _krb_skew:
                         pass   # ya se añadió el hallazgo "no concluyente" (clock skew) dentro de _kerberos_fallback
                     elif _krb_tried:
@@ -22458,25 +22718,29 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                     _attach_cmd(res, _reusepwn_f, [_cred_use_cmd(np, ip, u, secret, is_hash=ch, port=port, use_krb=use_krb,
                                                                   domain=domain, dc_host=dc_host)])
                     if np == "smb":
-                        _dump_sam_lsa(res, nxc, ip, u, secret, port, dp, local_auth=local_auth, is_hash=ch, pool=cred_pool,
-                                      domain=domain)
+                        _guarded(f"volcado SMB con «{u}»", base, _dump_sam_lsa, res, nxc, ip, u, secret, port, dp,
+                                 local_auth=local_auth, is_hash=ch, pool=cred_pool, domain=domain)
                 else:
                     _reusecred_f = f"{np.upper()}: credencial reutilizada VÁLIDA — «{cred_disp}»"
                     res["findings"].append(("alta", _reusecred_f))
                     _attach_cmd(res, _reusecred_f, [_cred_use_cmd(np, ip, u, secret, is_hash=ch, port=port, use_krb=use_krb,
                                                                    domain=domain, dc_host=dc_host)])
-                if np in ("smb", "ldap") and np not in enriched:
-                    enriched.add(np)
-                    _creds_enum(res, nxc, np, ip, u, secret, ch, local_auth, is_dc, port, dp, base, ad_seen, domain,
-                                use_krb=use_krb, dc_host=dc_host, pool=cred_pool)
+                _after_valid_login(res, nxc, np, ip, u, secret, ch, local_auth, is_dc, port, dp, base, ad_seen, domain,
+                                   enriched, cred_pool, use_krb=use_krb, dc_host=dc_host, sql_auth=sql_auth)
         if not progressed:
             break
+    left = list(dict.fromkeys(c["user"] for c in cred_pool[_REUSE_MAX_CREDS:]))
+    if left and res_by_proto:
+        _add_gap(next(iter(res_by_proto.values())),
+                 f"Reutilización: tope de {_REUSE_MAX_CREDS} credenciales; sin probar en otros servicios: "
+                 + ", ".join(left[:30]) + (" …" if len(left) > 30 else ""))
 
 
 def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_hash=False, base=None, domain=None,
-                          known_ad_users=False, dc_host=None, extra_pool=None):
+                          known_ad_users=False, dc_host=None, extra_pool=None, results=None, pool_out=None):
     """Fase 5d: prueba las credenciales aportadas contra cada servicio detectado con nxc
-    (reutilización entre protocolos). Devuelve UN footprint-dict POR PROTOCOLO REAL usado
+    (reutilización entre protocolos). `results`: lista del llamante donde se añade cada footprint al
+    crearlo (así un Ctrl-C o un fallo no pierde lo ya obtenido). `pool_out`: recibe el pool final. Devuelve UN footprint-dict POR PROTOCOLO REAL usado
     (proto="reuse-smb"/"reuse-ldap"/…, no un único bloque "reuse" mezclando todos como antes)
     para que el informe pueda agrupar las 3 fases de un mismo protocolo (footprint anónimo +
     credenciales por defecto + aportadas) bajo un solo desplegable. La contraseña sale en claro
@@ -22575,7 +22839,7 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
     phase("Fase 5d — credenciales aportadas (reutilización entre servicios)",
           "una credencial válida en un servicio suele valer en otros: se prueba cada par aportado contra cada servicio detectado (1 intento por par y protocolo, no es fuerza bruta)")
     is_dc = is_domain_controller(services)
-    enriched = set()   # protocolos (smb/ldap) ya enumerados con credencial válida (1 vez basta)
+    enriched: set = set()   # (protocolo, cuenta) ya enumerados (ver _after_valid_login)
     # markers de _surface_ad_enum ya añadidos — compartido entre SMB y LDAP (que ahora tienen
     # cada uno su propio footprint-dict) para no duplicar el mismo hallazgo de AD (usuarios del
     # dominio, lockout) en los dos. `known_ad_users` lo siembra YA con "usuarios del dominio" si
@@ -22603,11 +22867,17 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
     # que pedía poder compactar). proto="reuse-smb"/"reuse-ldap"/… — el renderer le quita el
     # prefijo "reuse-" (y "creds-") para agrupar las 3 fases de un protocolo bajo un mismo
     # desplegable (ver build_html/build_markdown).
-    results = []
+    results = [] if results is None else results
     for np in sorted(buckets, key=lambda p: _CREDS_PROTO_PRIORITY.index(p) if p in _CREDS_PROTO_PRIORITY else len(_CREDS_PROTO_PRIORITY)):
         ports = buckets[np]
         res = _fp("reuse-" + np, f"Credenciales aportadas — {np.upper()}", sorted({p["port"] for p in ports}))
         results.append(res)
+        if np == "ssh":
+            open_ports = [p for p in ports if not _ssh_pubkey_only(p)]
+            if not open_ports:
+                _ssh_pubkey_note(res, ports)
+                continue
+            ports = open_ports
         # BUG real corregido aquí (operador real: charlie:charlie válida por SMB a mano contra
         # 445 — confirmado con 'nxc smb IP -u charlie -p charlie --shares', shares incluidos —
         # pero la Fase 5d la daba por inválida): 'ports[0]["port"]' tomaba el PRIMERO de la lista
@@ -22629,29 +22899,19 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
         # modo spray (-U/-P) de más abajo es específico de nxc/hydra, no se soporta aquí todavía
         # (si hace falta, pedir luz verde para añadirlo en vez de mezclarlo en el mismo bucle).
         if np in ("mysql", "postgres"):
+            res_by_proto[np] = res
+            proto_meta[np] = (port, dp)
             if is_hash:
                 res["findings"].append(("info", f"{np.upper()}: --hash/-H (pass-the-hash) no aplica a la autenticación de BD — dame --user/--pass o --creds-file."))
-            elif not creds:
-                msg = f"{np.upper()}: dame --user/--pass o --creds-file para probar la credencial aportada (no usa nxc)."
-                if bulk:
-                    msg += " El spray de listas (-U/-P) todavía no está soportado para esta BD."
-                res["findings"].append(("info", msg))
-            else:
-                for u, p in creds:
-                    ok, shown, out = _db_cred_test(np, ip, port, u, p)
-                    if ok is None:
-                        res["missing"].append("mysql" if np == "mysql" else "psql")
-                        continue
-                    masked = _cred_note(u, p)
-                    masked_real = f"{u}:{'∅' if p == '' else p}"
-                    safe_out = _mask_out(out, p)
-                    _step(res, shown, ok, safe_out,
-                          note=f"probar la credencial aportada «{masked}» por {np.upper()} (1 intento, confirmado con SELECT 1)")
-                    if ok:
-                        _dbcred_f = f"{np.upper()}: credencial aportada válida — «{masked_real}»"
-                        res["findings"].append(("alta", _dbcred_f))
-                        _attach_cmd(res, _dbcred_f, [_cred_use_cmd(np, ip, u, p, port=port)])
-                        _db_enum(res, np, ip, port, u, p, base)
+                continue
+            for cred in creds:
+                u, p = getattr(cred, "raw", cred[0]), cred[1]
+                if getattr(cred, "is_hash", False) or (u, p, False, np) in tried:
+                    continue
+                tried.add((u, p, False, np))
+                tried.add((cred[0], p, False, np))
+                if _db_try(res, np, ip, port, u, p, base):
+                    _pool_add(cred_pool, u, p, False)
             continue
         res_by_proto[np] = res
         proto_meta[np] = (port, dp)
@@ -22663,7 +22923,9 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
             # de nxc por SSH); nxc para el resto, para pass-the-hash (hydra no lo hace) o si
             # hydra no está instalado. La enumeración CON la credencial ganadora
             # (--shares/--sam/--users/roasting, más abajo) sigue siendo de nxc.
-            if np in _HYDRA_SPRAY_PROTOS and not is_hash and hydra_bin():
+            if is_hash and np in _NO_HASH_PROTOS:
+                hits = []
+            elif np in _HYDRA_SPRAY_PROTOS and not is_hash and hydra_bin():
                 hits = _hydra_bulk(res, np, ip, port, dp, bulk_users, bulk_passwords, no_bf, nxc, local_auth)
             else:
                 hits = _nxc_bulk(res, np, ip, port, dp, bulk_users, bulk_passwords, no_bf, nxc, is_hash, local_auth,
@@ -22689,8 +22951,9 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                         _attach_cmd(res, _spraypwn_f, [_cred_use_cmd(np, ip, hit["user"], hit["password"], is_hash=is_hash, port=port)])
                     if np == "smb":
                         if hit["user"] and hit["password"]:
-                            _dump_sam_lsa(res, nxc, ip, hit["user"], hit["password"], port, dp, local_auth=local_auth, is_hash=is_hash, pool=cred_pool,
-                                          domain=domain)
+                            _guarded(f"volcado SMB con «{hit['user']}»", base, _dump_sam_lsa, res, nxc, ip,
+                                     hit["user"], hit["password"], port, dp, local_auth=local_auth, is_hash=is_hash,
+                                     pool=cred_pool, domain=domain)
                         else:
                             res["findings"].append(("info",
                                 "SMB: Pwn3d! en el spray pero no se pudo extraer la credencial exacta de la línea "
@@ -22706,76 +22969,91 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                 # esto solo pasaba con --user/--pass o --creds-file: el caso más común de
                 # conseguir una credencial de dominio (un spray que pega) se quedaba sin la
                 # enumeración nueva. 1 vez por protocolo (enriched compartido con el bucle de abajo).
-                if np in ("smb", "ldap") and np not in enriched and hit["user"] and hit["password"]:
-                    enriched.add(np)
-                    _creds_enum(res, nxc, np, ip, hit["user"], hit["password"], is_hash, local_auth, is_dc, port, dp, base, ad_seen, domain,
-                                pool=cred_pool)
-                elif np == "mssql" and np not in enriched and hit["user"] and hit["password"]:
-                    # mysql/postgres no llegan aquí (mysql/postgres hacen 'continue' antes de este
-                    # bucle de bulk — no son protocolos de nxc, ver _db_cred_test más arriba).
-                    enriched.add(np)   # BD: lista bases/tablas no de sistema + impersonación/linked/sysadmin
-                    _db_enum(res, np, ip, port, hit["user"], hit["password"], base, is_hash=is_hash)
-                elif np == "ssh" and not is_hash and np not in enriched and hit["user"] and hit["password"]:
-                    enriched.add(np)   # Linux: sudo -l/SUID/SGID/capabilities/cron — ver _ssh_post_enum
-                    _ssh_post_enum(res, ip, port, hit["user"], hit["password"])
-        for u, p in creds:
+                if hit["user"] and hit["password"]:
+                    _after_valid_login(res, nxc, np, ip, hit["user"], hit["password"], is_hash, local_auth, is_dc, port,
+                                       dp, base, ad_seen, domain, enriched, cred_pool, dc_host=dc_host)
+        for cred in creds:
+            # DOMINIO\\usuario y usuario@dominio solo se separan donde hay dominio (en SSH/FTP van tal cual)
+            ad_proto = np in _AD_USER_PROTOS
+            u, p = (cred[0] if ad_proto else getattr(cred, "raw", cred[0])), cred[1]
+            h = is_hash or getattr(cred, "is_hash", False)
+            own_dom = getattr(cred, "domain", None) if ad_proto else None
+            cred_dom = own_dom or domain
+            enum_dom = own_dom if own_dom and "." in own_dom.strip(".") else domain
+            if (u, p, h, np) in tried:
+                continue
+            if h and np in _NO_HASH_PROTOS:
+                _nohash = (f"{np.upper()}: con un hash NT no se puede autenticar (nxc {np} no admite -H): "
+                           "NO probado")
+                if ("info", _nohash) not in res["findings"]:
+                    res["findings"].append(("info", _nohash))
+                continue
             sec_file = None
-            if p and not is_hash:
+            if p and not h:
                 sec_file = tempfile.NamedTemporaryFile("w", delete=False, suffix=".pw")
                 sec_file.write(p + "\n")
                 sec_file.close()
                 os.chmod(sec_file.name, 0o600)
-            auth = ["-H", p] if is_hash else ["-p", sec_file.name if sec_file else ""]
-            cmd = [nxc, np, ip, "-u", u] + auth
-            if local_auth and np in _NXC_LOCAL_AUTH_PROTOS:
-                cmd.append("--local-auth")
-            # BUG real (operator-reported, confirmado en vivo contra 3 objetivos reales — mismo
-            # fix que ya lleva _cc_nxc/Fase 5c): sin '-d' explícito, nxc cae a usar el propio
-            # HOSTNAME del objetivo como domain NTLM cuando no hay AD, y una credencial LOCAL
-            # válida se rechaza con STATUS_LOGON_FAILURE por ese domain equivocado. 'domain' aquí
-            # ya es "el mejor dominio conocido" (AD si se resolvió, si no el WORKGROUP NetBIOS —
-            # ver la llamada en run_one), así que basta con pasarlo tal cual.
-            if domain and np in _PWN_IS_ADMIN:
-                cmd += ["-d", domain]
-            if port and dp and port != dp:
-                cmd += ["--port", str(port)]
+            auth = ["-H", p] if h else ["-p", sec_file.name if sec_file else ""]
+            # MSSQL: cuenta Windows y login SQL (--local-auth) son dos modos; «sa» empieza por el SQL
+            modes = [local_auth]
+            if np == "mssql" and not h and not local_auth:
+                modes = [True, False] if u.lower() == "sa" else [False, True]
             try:
-                rc, out = run_capture(cmd, timeout=40)
-                # BUG real (confirmado con un run real contra un lab HTB compartido/lento):
-                # rc=None con SALIDA PARCIAL significa que el timeout cortó 'nxc' a mitad —
-                # casi nunca llega a imprimir el '[+]' de éxito aunque la credencial SÍ sea
-                # válida (el MISMO 'nxc ldap' contra el MISMO objetivo pasó de colgar sin
-                # responder a tardar 3s, minutos después: el host va lento/cargado, no
-                # caído). Sin este reintento, _nxc_ok(out) da un falso "no funciona" y
-                # _creds_enum (--users/--groups/MAQ/trusts/DCSync…) se salta ENTERA para
-                # ese protocolo — en silencio, solo con el aviso genérico de timeout, sin
-                # decir que por eso no salió nada más. Un reintento con el triple de
-                # margen antes de darla por fallida de verdad.
-                if rc is None and out:
-                    warn(f"{np.upper()}: la credencial aportada se cortó por timeout — reintento con más margen "
-                         "(120s) antes de darla por no válida.")
-                    rc2, out2 = run_capture(cmd, timeout=120, quiet=True)
-                    if rc2 is not None or out2:
-                        rc, out = rc2, out2
-                # Otro fallo transitorio distinto del timeout: salida COMPLETAMENTE vacía (ni éxito
-                # ni STATUS_LOGON_FAILURE — un fallo de auth real SÍ trae texto). Confirmado en vivo:
-                # 'nxc smb IP -u AB920 -p weasal' salió vacío aquí y se marcó como no válida, pero
-                # a mano segundos después autenticó (Pwn3d!). Sin reintento, _nxc_ok("")=False da un
-                # falso negativo silencioso y _creds_enum (--users/--shares/roasting…) se salta ENTERA.
-                elif not (out or "").strip():
-                    # Mismo margen (120s) que el reintento de arriba por timeout-con-salida-parcial,
-                    # no los 40s originales: un pivot/objetivo cargado puede necesitar bastante más
-                    # que eso para ni siquiera devolver el banner — con solo 40s de margen total
-                    # (40+40), una credencial VÁLIDA de verdad podía acabar descartada como "no
-                    # responde" antes de que la Fase 5d llegara a intentar --users/--shares con ella
-                    # (bug real: --resume con una credencial nueva que SÍ autenticaba a mano, pero
-                    # a la que palantir nunca le vio ni el login por este timeout tan corto).
-                    warn(f"{np.upper()}: la credencial aportada «{u}» salió sin NINGUNA respuesta — reintento "
-                         "con más margen (120s; posible fallo transitorio de la conexión, no necesariamente "
-                         "credencial inválida).")
-                    rc2, out2 = run_capture(cmd, timeout=120, quiet=True)
-                    if (out2 or "").strip():
-                        rc, out = rc2, out2
+                for n_mode, la in enumerate(modes):
+                    cmd = [nxc, np, ip, "-u", u] + auth
+                    # El texto del informe sale de los mismos argumentos que se ejecutan
+                    shown = f"{nxc} {np} {ip} -u {shlex.quote(u)} {'-H' if h else '-p'} {_sec_disp(p)}"
+                    extra = []
+                    # Sin '-d', nxc usa el HOSTNAME como dominio NTLM y rechaza una credencial local válida
+                    if la and np in _NXC_LOCAL_AUTH_PROTOS:
+                        extra.append("--local-auth")
+                    elif cred_dom and (np in _PWN_IS_ADMIN or (own_dom and np == "rdp")):
+                        extra += ["-d", cred_dom]
+                    if port and dp and port != dp:
+                        extra += ["--port", str(port)]
+                    cmd += extra
+                    shown += "".join(f" {shlex.quote(a)}" for a in extra)
+                    rc, out = run_capture(cmd, timeout=40)
+                    # BUG real (confirmado con un run real contra un lab HTB compartido/lento):
+                    # rc=None con SALIDA PARCIAL significa que el timeout cortó 'nxc' a mitad —
+                    # casi nunca llega a imprimir el '[+]' de éxito aunque la credencial SÍ sea
+                    # válida (el MISMO 'nxc ldap' contra el MISMO objetivo pasó de colgar sin
+                    # responder a tardar 3s, minutos después: el host va lento/cargado, no
+                    # caído). Sin este reintento, _nxc_ok(out) da un falso "no funciona" y
+                    # _creds_enum (--users/--groups/MAQ/trusts/DCSync…) se salta ENTERA para
+                    # ese protocolo — en silencio, solo con el aviso genérico de timeout, sin
+                    # decir que por eso no salió nada más. Un reintento con el triple de
+                    # margen antes de darla por fallida de verdad.
+                    if rc is None and out:
+                        warn(f"{np.upper()}: la credencial aportada se cortó por timeout — reintento con más margen "
+                             "(120s) antes de darla por no válida.")
+                        rc2, out2 = run_capture(cmd, timeout=120, quiet=True)
+                        if rc2 is not None or out2:
+                            rc, out = rc2, out2
+                    # Otro fallo transitorio distinto del timeout: salida COMPLETAMENTE vacía (ni éxito
+                    # ni STATUS_LOGON_FAILURE — un fallo de auth real SÍ trae texto). Confirmado en vivo:
+                    # 'nxc smb IP -u AB920 -p weasal' salió vacío aquí y se marcó como no válida, pero
+                    # a mano segundos después autenticó (Pwn3d!). Sin reintento, _nxc_ok("")=False da un
+                    # falso negativo silencioso y _creds_enum (--users/--shares/roasting…) se salta ENTERA.
+                    elif not (out or "").strip():
+                        # Mismo margen (120s) que el reintento de arriba por timeout-con-salida-parcial,
+                        # no los 40s originales: un pivot/objetivo cargado puede necesitar bastante más
+                        # que eso para ni siquiera devolver el banner — con solo 40s de margen total
+                        # (40+40), una credencial VÁLIDA de verdad podía acabar descartada como "no
+                        # responde" antes de que la Fase 5d llegara a intentar --users/--shares con ella
+                        # (bug real: --resume con una credencial nueva que SÍ autenticaba a mano, pero
+                        # a la que palantir nunca le vio ni el login por este timeout tan corto).
+                        warn(f"{np.upper()}: la credencial aportada «{u}» salió sin NINGUNA respuesta — reintento "
+                             "con más margen (120s; posible fallo transitorio de la conexión, no necesariamente "
+                             "credencial inválida).")
+                        rc2, out2 = run_capture(cmd, timeout=120, quiet=True)
+                        if (out2 or "").strip():
+                            rc, out = rc2, out2
+                    if _nxc_login_ok(out) or "[-]" not in out or n_mode == len(modes) - 1:
+                        break
+                    _step(res, shown, False, _mask_out(out, p),
+                          note=f"probar «{_cred_note(u, p)}» por MSSQL en el primer modo de autenticación")
             finally:
                 if sec_file:
                     try:
@@ -22789,19 +23067,6 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
             # el hash igual que una cred por la contraseña). Pedido en vivo ("se esconde el
             # hash"). El cmd/salida crudos de abajo sí respetan SHOW_SECRETS/--hide-secrets.
             masked = f"{u}:{'∅' if p == '' else p}"
-            # El COMANDO guardado respeta SHOW_SECRETS/--hide-secrets para el secreto (contraseña
-            # O hash) — antes SIEMPRE lo enmascaraba con '***' incondicionalmente, y antes de eso
-            # la rama no-hash metía la contraseña EN CLARO en el cmd via shlex.quote(p) sin pasar
-            # por ningún flag, así que un intento FALLIDO (sin hallazgo que lo muestre) dejaba la
-            # contraseña en el cmd de findings.json/report de forma no controlable — confirmado en
-            # un findings.json real (#52). El HALLAZGO sí muestra la cred (masked) siempre, que es
-            # el sentido de esta fase; esto solo gobierna el cmd/salida crudos.
-            shown_sec = ("-H " + _sec_disp(p)) if is_hash else ("-p " + _sec_disp(p))
-            shown = f"{nxc} {np} {ip} -u {shlex.quote(u)} {shown_sec}"
-            if local_auth and np in _NXC_LOCAL_AUTH_PROTOS:
-                shown += " --local-auth"
-            if port and dp and port != dp:
-                shown += f" --port {port}"
             # La salida cruda respeta SHOW_SECRETS/--hide-secrets para hash Y contraseña (antes
             # solo para hash): la línea de éxito de nxc trae 'DOMINIO\\user:password' en claro,
             # que por defecto se deja (es tu propio input) pero puede acabar en un report que
@@ -22812,11 +23077,22 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
             # note llevaba 'CT059:charlie1' sin pasar por ningún flag, incluso en intentos
             # fallidos (sin hallazgo), igual que el cmd/salida (#52).
             masked_step = _cred_note(u, p)
-            ok = _nxc_ok(out)
+            ok = _nxc_login_ok(out)
             _step(res, shown, ok, safe_out,
-                  note=f"probar la credencial aportada «{masked_step}» por {np.upper()} ({'pass-the-hash' if is_hash else 'reutilización'}, 1 intento)")
+                  note=f"probar la credencial aportada «{masked_step}» por {np.upper()} ({'pass-the-hash' if h else 'reutilización'}, 1 intento)")
+            if not ok:
+                _check_cred_states(res, nxc, np, ip, u, p, h, out)
+                if _nxc_ok(out):
+                    res["findings"].append(("info",
+                        f"{np.upper()}: «{masked}»: el servidor desvía a Guest, esto NO valida la contraseña"))
+                if _wmi_crashed(np, out):
+                    _wmi_unchecked(res, res_by_proto)
+                if p != p.strip() and not h:
+                    res["findings"].append(("info",
+                        f"{np.upper()}: la contraseña de «{u}» empieza o acaba en espacio y nxc la recorta: "
+                        "el rechazo NO es fiable, pruébala a mano"))
             if not ok and _rdp_credssp_indeterminate(np, out):
-                xf_auth = f"/pth:{_sec_disp(p, True)}" if is_hash else f"/p:{_sec_disp(p)}"
+                xf_auth = f"/pth:{_sec_disp(p, True)}" if h else f"/p:{_sec_disp(p)}"
                 res["findings"].append(("media",
                     f"RDP: nxc (CredSSP/aardwolf) no completó el handshake con «{masked}» — "
                     "'CredSSP - Server verification failed' / 'SSL_NOT_ALLOWED_BY_SERVER' ocurren ANTES "
@@ -22829,15 +23105,16 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                     "(aardwolf) puede dar un falso negativo CredSSP/TLS contra RDP legacy (/sec:rdp fuerza "
                     "seguridad RDP clásica, sin NLA/CredSSP; FreeRDP sí lo maneja bien)")
             use_krb = False
-            if not ok and not local_auth and _ntlm_restricted_indeterminate(np, out):
+            if not ok and not la and _ntlm_restricted_indeterminate(np, out):
                 # Arregla y reintenta SOLO (krb5.conf + '-k'), sin que el operador tenga que
                 # relanzar nada — pedido en vivo ("que palantir haga todo solo"). Si NO se pudo
                 # arreglar (sin dominio, krb5.conf ya tenía contenido y sin backup posible, sin
                 # sudo cacheado, el reintento con '-k' también falla…) cae al next-step manual de
                 # siempre (_nxc_kerberos_retry_cmd).
-                _krb_ok, _krb_pwn, _krb_out, _krb_tried, _krb_skew = _kerberos_fallback(res, nxc, np, ip, u, p, is_hash, domain, local_auth, dc_host=dc_host)
+                _krb_ok, _krb_pwn, _krb_out, _krb_tried, _krb_skew = _kerberos_fallback(res, nxc, np, ip, u, p, h, enum_dom, la, dc_host=dc_host)
                 if _krb_ok or _krb_pwn:
                     ok, out, use_krb = _krb_ok, _krb_out, True
+                    res.setdefault("_krb_ok", []).append((u, p, h, _krb_pwn, enum_dom))
                 elif _krb_skew:
                     pass   # ya se añadió el hallazgo "no concluyente" (clock skew) dentro de _kerberos_fallback
                 elif _krb_tried:
@@ -22856,7 +23133,7 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                         "NO la des por inválida: suele indicar NTLM restringido/deshabilitado en el DC ('Network "
                         "security: Restrict NTLM'), que solo acepta Kerberos (nxc negocia NTLM por defecto salvo "
                         "que se pida '-k')."))
-                    res["next"].append(_nxc_kerberos_retry_cmd(nxc, np, ip, u, p, is_hash, domain))
+                    res["next"].append(_nxc_kerberos_retry_cmd(nxc, np, ip, u, p, h, enum_dom))
             if not ok and _winrm_ntlm_only_indeterminate(np, out):
                 # Limitación del propio nxc (no del DC, ver _winrm_ntlm_only_indeterminate): su
                 # módulo WinRM no sabe hablar Kerberos, así que esto falla SIEMPRE con nxc si el DC
@@ -22871,11 +23148,12 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                     "protocolo (LDAP/SMB) vía Kerberos.")
                 if not any(t == _winrm_ntlm_only_f for _s, t in res["findings"]):
                     res["findings"].append(("media", _winrm_ntlm_only_f))
-            pwn = bool(re.search(r"\(Pwn3d!\)", out))
-            tried.add((u, p, is_hash, np))
+            pwn = bool(re.search(r"\(Pwn3d!\)", out)) and "(Guest)" not in out
+            tried.add((u, p, h, np))
+            tried.add((cred[0], p, h, np))
             if ok or pwn:   # credencial válida → al pool de retroalimentación
-                _pool_add(cred_pool, u, p, is_hash)
-                _stash_valid_cred(res, u, p, is_hash, admin=pwn)
+                _pool_add(cred_pool, cred[0], p, h)
+                _stash_valid_cred(res, u, p, h, admin=pwn)
             if pwn:
                 _psev, _pcl = _pwn_clause(np)
                 _provpwn_f = f"{np.upper()}: credencial aportada «{masked}» {_pcl}"
@@ -22886,28 +23164,21 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                 # visto en vivo (tombwatcher): Pwn3d! por WINRM con «john:1234» pero el evil-winrm del
                 # quick win salía con «henry» (la credencial aportada inicial, rellenada en el
                 # footprint anónimo por _fill_cred_placeholder). Igual que la rama `elif ok`.
-                _attach_cmd(res, _provpwn_f, [_cred_use_cmd(np, ip, u, p, is_hash=is_hash, port=port, use_krb=use_krb,
-                                                             domain=domain, dc_host=dc_host)])
+                _attach_cmd(res, _provpwn_f, [_cred_use_cmd(np, ip, u, p, is_hash=h, port=port, use_krb=use_krb,
+                                                             domain=enum_dom, dc_host=dc_host)])
                 if np == "smb":
-                    _dump_sam_lsa(res, nxc, ip, u, p, port, dp, local_auth=local_auth, is_hash=is_hash, pool=cred_pool,
-                                  domain=domain)
+                    _guarded(f"volcado SMB con «{u}»", base, _dump_sam_lsa, res, nxc, ip, u, p, port, dp,
+                             local_auth=local_auth, is_hash=h, pool=cred_pool, domain=cred_dom)
             elif ok:
                 _provcred_f = f"{np.upper()}: credencial aportada válida — «{masked}»"
                 res["findings"].append(("alta", _provcred_f))
-                _attach_cmd(res, _provcred_f, [_cred_use_cmd(np, ip, u, p, is_hash=is_hash, port=port, use_krb=use_krb,
-                                                              domain=domain, dc_host=dc_host)])
-            # Credencial VÁLIDA → enumeración de SOLO LECTURA CON ella (shares/usuarios/grupos/
-            # roasting), que es justo lo que el operador espera de -u/-p/-H. 1 vez por protocolo.
-            if (ok or pwn) and np in ("smb", "ldap") and np not in enriched:
-                enriched.add(np)
-                _creds_enum(res, nxc, np, ip, u, p, is_hash, local_auth, is_dc, port, dp, base, ad_seen, domain,
-                            use_krb=use_krb, dc_host=dc_host, pool=cred_pool)
-            elif (ok or pwn) and np == "mssql" and np not in enriched:   # mysql/postgres: ver _db_cred_test arriba
-                enriched.add(np)   # BD: lista bases/tablas no de sistema (+ impersonación/linked/sysadmin en MSSQL)
-                _db_enum(res, np, ip, port, u, p, base, is_hash=is_hash)
-            elif (ok or pwn) and np == "ssh" and not is_hash and np not in enriched:
-                enriched.add(np)   # Linux: sudo -l/SUID/SGID/capabilities/cron — ver _ssh_post_enum
-                _ssh_post_enum(res, ip, port, u, p)
+                _attach_cmd(res, _provcred_f, [_cred_use_cmd(np, ip, u, p, is_hash=h, port=port, use_krb=use_krb,
+                                                              domain=enum_dom, dc_host=dc_host)])
+            # Credencial VÁLIDA → enumeración de SOLO LECTURA CON ella, con CADA cuenta distinta
+            if ok or pwn:
+                _after_valid_login(res, nxc, np, ip, u, p, h, local_auth, is_dc, port, dp, base, ad_seen, enum_dom,
+                                   enriched, cred_pool, use_krb=use_krb, dc_host=dc_host,
+                                   sql_auth=np == "mssql" and la and not local_auth)
     # RETROALIMENTACIÓN: reprueba todo lo descubierto (logins válidos + creds/hashes volcados) contra
     # el resto de servicios y enumera lo que abra — puede destapar más credenciales en cadena. Si
     # esto revienta a medias (p. ej. una credencial con un carácter que nxc no esperaba) NO debe
@@ -22919,6 +23190,16 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                      nxc, local_auth, is_dc, base, ad_seen, domain, dc_host=dc_host)
     except Exception as e:
         _phase_fail("credenciales aportadas (retroalimentación)", e, base)
+    _kerberos_only_hints(ip, res_by_proto, proto_meta, dc_host)
+    for np in ("mysql", "postgres"):
+        res = res_by_proto.get(np)
+        if res is not None and not (res["steps"] or res["missing"] or res["findings"]):
+            msg = f"{np.upper()}: dame --user/--pass o --creds-file para probar la credencial aportada (no usa nxc)."
+            if bulk:
+                msg += " El spray de listas (-U/-P) todavía no está soportado para esta BD."
+            res["findings"].append(("info", msg))
+    if pool_out is not None:
+        pool_out.extend(cred_pool)
     # #31: servicios crackeables footprinteados SIN camino automatizado (p. ej. oracle) — se avisa
     # explícitamente (antes la credencial aportada simplemente no se probaba contra ellos, en silencio).
     _nopath = sorted({classify(p) for p in services if classify(p) in _CRACKABLE_NO_AUTO_PATH})
@@ -27659,8 +27940,14 @@ def _suggest_brutespray(footprints, ip):
     puerto, así que la firma de -sV de Samba no puede confundirlo. Tampoco depende de que el
     .gnmap de la Fase 2 exista en disco (--resume, --port, o sin Fase 2 completa: igual)."""
     pairs = []   # [(servicio_brutespray, puerto)], uno por puerto real del footprint
+    pubkey = {pt for f in footprints for pt in f.get("pubkey_ports", [])}
+    # Si nxc winrm ya falló porque el DC no acepta NTLM, brutespray winrm:// tampoco sirve
+    no_ntlm = any(str(t).startswith("WINRM: nxc no pudo autenticar") for f in footprints
+                  for _s, t in f.get("findings", []))
     for f in footprints:
         proto = f.get("proto")
+        if proto == "winrm" and no_ntlm:
+            continue
         if proto == "imap_pop3":
             # Discrimina imap/pop3 por los puertos REALES del footprint, no asume ambos: un host
             # solo-IMAP (143) contaba imap Y pop3 → inflaba el conteo y listaba un pop3 inexistente (#59).
@@ -27669,7 +27956,8 @@ def _suggest_brutespray(footprints, ip):
         else:
             for svc in _BRUTESPRAY_SVC.get(proto, []):
                 for pt in f.get("ports", []):
-                    pairs.append((svc, pt))
+                    if not (svc == "ssh" and pt in pubkey):
+                        pairs.append((svc, pt))
     svcs = {svc for svc, _pt in pairs}
     if len(svcs) < 2:
         return None
@@ -28094,6 +28382,15 @@ def _old_version_note(prev, reuse_ok):
             "Para rehacerlo todo, usa otra carpeta con -o.")
 
 
+def _fold_creds(fresh, prev_by_proto):
+    """Footprints de credenciales aportadas: lo de ESTE run fusionado con lo anterior de cada protocolo,
+    más lo anterior que no se ha vuelto a probar."""
+    by_proto = {f["proto"]: dict(f, phase="creds_provided") for f in fresh}
+    out = [_merge_creds_provided_footprint(prev_by_proto[k], f) if k in prev_by_proto else f
+           for k, f in by_proto.items()]
+    return out + [f for k, f in prev_by_proto.items() if k not in by_proto]
+
+
 _INTERRUPTED_NOTE = ("El run se INTERRUMPIÓ (Ctrl-C o error) antes de terminar: informe PARCIAL, lo que "
                      "falta NO se comprobó. Repite con --resume.")
 
@@ -28408,6 +28705,10 @@ def run_one(ip, name, args, folder=None):
     pcreds_given = bool(pcreds)   # antes de que el camino 'bulk' vacíe la lista
     footprints, whatweb_cache = [], {}
     footprint_ok = searchsploit_ok = creds_default_ok = cve_ok = False
+    # Fase 5d: fuera del try para que un Ctrl-C o un fallo a medias no pierda lo ya obtenido
+    fresh_creds_provided: list = []
+    prev_creds_provided: dict = {}
+    creds_default_partial = creds_5d_running = False
     footprint_partial = False   # algún protocolo falló → «footprint:parcial» (--resume lo reintenta)
     vulns = cves = None
     domains: list = []
@@ -28423,6 +28724,8 @@ def run_one(ip, name, args, folder=None):
         anterior (--resume) lo de las fases que aún no se han rehecho."""
         _combine_relay_opportunity(footprints, ip)     # su metadata '_...' no sobrevive al JSON
         fps = scans.view(footprints)
+        if fresh_creds_provided:
+            fps = list(fps) + _fold_creds(fresh_creds_provided, prev_creds_provided)
         done = ["banner"] if banners_done else []
         # con kerbrute diferido pendiente, el footprint no está completo: --resume lo rehace
         if footprint_ok and not any(f.get("_pending_kerbrute") for f in fps):
@@ -28430,7 +28733,8 @@ def run_one(ip, name, args, folder=None):
         elif footprint_ok or footprint_partial:
             done.append("footprint:parcial")
         done += [n for n, ok in (("searchsploit", searchsploit_ok), ("cve", cve_ok),
-                                 ("creds_default", creds_default_ok)) if ok]
+                                 ("creds_default", creds_default_ok),
+                                 ("creds_default:parcial", creds_default_partial)) if ok]
         v, c = vulns, cves
         if resume_reuse_ok:
             present = {(f.get("phase"), f.get("proto")) for f in fps}
@@ -28477,7 +28781,8 @@ def run_one(ip, name, args, folder=None):
                                  udp_ok=bool(udp_done and not udp_problem),
                                  udp_why="el barrido UDP no terminó" if udp_problem else "", ffuf_ran=bool(port_live),
                                  creds_given=bool(pcreds_given), port_args=port_args,
-                                 gaps=scan_gaps + [("media", _INTERRUPTED_NOTE)])
+                                 gaps=scan_gaps + [("media", _INTERRUPTED_NOTE)]
+                                 + ([("media", _CREDS_CUT)] if creds_5d_running else []))
         if not args.no_html:
             write_reports(base, ip, services, host, fps + ([cov] if cov else []), v,
                           domains or discover_domains(services, host), web_hits, vhosts, extra_dom,
@@ -28650,15 +28955,24 @@ def run_one(ip, name, args, folder=None):
     _default_cred_pool = []
     if _reuse_prev_phase(prev_phases, "creds_default", args.no_creds):
         footprints += [_norm_fp(f) for f in prev.get("footprints", []) if f.get("phase") == "creds_default"]
-        creds_default_ok = True
+        creds_default_ok = "creds_default" in prev_phases
+        creds_default_partial = not creds_default_ok
+        # Cortado antes de acabar la 5d: lo que la 5c confirmó aún no se ha probado en el resto
+        for f in footprints:
+            if f.get("phase") == "creds_default" and not f.get("pool_reused") and not args.no_creds:
+                for c in f.get("pool", []):
+                    _pool_add(_default_cred_pool, c.get("user"), c.get("secret", ""), bool(c.get("is_hash")))
     elif not args.no_creds:
         try:
             with scans.live():
-                cc = creds_check(ip, services, host, args.aggressive, pool=_default_cred_pool)
+                cc = creds_check(ip, services, host, args.aggressive, pool=_default_cred_pool, base=base)
             for f in cc:
                 f["phase"] = "creds_default"
+            if cc and _default_cred_pool:
+                cc[0]["pool"] = [dict(c) for c in _default_cred_pool]   # para --resume
             footprints += cc
-            creds_default_ok = True
+            creds_default_partial = any(f.get("failed") for f in cc)
+            creds_default_ok = not creds_default_partial
         except Exception as e:
             _phase_fail("credenciales por defecto", e, base)
     _checkpoint()
@@ -28680,7 +28994,6 @@ def run_one(ip, name, args, folder=None):
     # Una cuenta aportada que no está en esa lista demuestra que no era completa: se vuelve a pedir
     if _known_ad_users and not args.local_auth and _unlisted_cred_user(base, pcreds):
         _known_ad_users = False
-    fresh_creds_provided = []
     # _win/pcreds YA se calcularon arriba (antes de la Fase 5: footprint_services los necesita
     # para fp_kerberos/has_creds) — no se recalculan aquí.
     if pcreds or _default_cred_pool:
@@ -28698,8 +29011,10 @@ def run_one(ip, name, args, folder=None):
             if len(combos) > _CREDS_SPRAY_WARN:
                 bulk = (bulk_users, bulk_passwords, args.no_bruteforce)
                 combo_set = set(combos)   # -U/-P ya va en bulk: quítalos de pcreds, no probarlos 2 veces
-                pcreds = [c for c in pcreds if c not in combo_set]
+                pcreds = [c for c in pcreds if (getattr(c, "raw", c[0]), c[1]) not in combo_set]
         if pcreds or bulk or _default_cred_pool:
+            found_pool: list = []
+            creds_5d_running = True
             try:
                 # Fase 5d necesita el dominio YA (para 'certipy find -u user@dominio', AD CS)
                 # aunque el cálculo "oficial" de dominios (con crt.sh/--vhost-names) vaya más
@@ -28710,6 +29025,11 @@ def run_one(ip, name, args, folder=None):
                 _early_domains = discover_domains(services, host)
                 if name and name not in _early_domains:
                     _early_domains = sorted(set(_early_domains) | {name})
+                # Un equipo miembro sin LDAP/RDP solo enseña su dominio en la salida de nxc del footprint
+                _early_nxc_name, _early_nxc_dom = _nxc_identity_from_footprints(footprints)
+                if _early_nxc_dom:
+                    _early_domains = sorted(set(_early_domains) | {_early_nxc_dom}
+                                            | ({f"{_early_nxc_name.lower()}.{_early_nxc_dom}"} if _early_nxc_name else set()))
                 _early_ad_domain = _pick_ad_domain(_early_domains, extra_dom, getattr(args, "domain", None))
                 # FQDN del objetivo ('netbios.dominio'), para que el looteo real de smbclient (ver
                 # _loot_share/provided_creds_check) y 'certipy find -k' construyan el SPN correcto
@@ -28726,36 +29046,42 @@ def run_one(ip, name, args, folder=None):
                                                     is_hash=bool(args.hash), base=base,
                                                     domain=_early_ad_domain or netbios_workgroup(services, host),
                                                     known_ad_users=_known_ad_users, dc_host=_dc_host_guess,
-                                                    extra_pool=_default_cred_pool)
-                for f in newcreds:
-                    f["phase"] = "creds_provided"
-                fresh_creds_provided += newcreds
+                                                    extra_pool=_default_cred_pool,
+                                                    results=fresh_creds_provided, pool_out=found_pool)
+                if newcreds is not fresh_creds_provided:
+                    fresh_creds_provided += newcreds
+                for f in footprints:
+                    if f.get("pool"):
+                        f["pool_reused"] = True
             except Exception as e:
                 _phase_fail("credenciales aportadas", e, base)
+                scan_gaps.append(("media", _CREDS_CUT))
             # telnet/pop3/imap/redis/snmp/smtp: provided_creds_check (arriba) no los toca — ni
             # nxc tiene módulo para ellos ni son mysql/postgres (_db_cred_test). Con brutespray
             # instalado, es una vía APARTE (ver brutespray_extra_creds_check) que no modifica ni
             # depende de lo de arriba. is_hash=True se salta: ninguno de estos protocolos hace
             # pass-the-hash — pasarle un hash NTLM como si fuera contraseña sería un error.
-            if not args.hash:
+            # También lo descubierto por el camino (pool). Los hashes no valen aquí.
+            bs_pairs = [] if args.hash else [(getattr(c, "raw", c[0]), c[1]) for c in pcreds
+                                             if not getattr(c, "is_hash", False)]
+            known = {(u.lower(), p) for u, p in bs_pairs} | {(c[0].lower(), c[1]) for c in pcreds}
+            bs_found = [(c["user"], c["secret"]) for c in found_pool
+                        if not c["is_hash"] and (c["user"].lower(), c["secret"]) not in known]
+            if bs_pairs or bs_found or (bulk and not args.hash):
                 try:
                     with scans.live():
-                        bs_creds = brutespray_extra_creds_check(ip, services, pcreds, bulk=bulk, base=base)
-                    for f in bs_creds:
-                        f["phase"] = "creds_provided"
+                        bs_creds = brutespray_extra_creds_check(ip, services, bs_pairs, bulk=None if args.hash else bulk,
+                                                                base=base, found=bs_found)
                     fresh_creds_provided += bs_creds
                 except Exception as e:
                     _phase_fail("credenciales aportadas (brutespray)", e, base)
+                    scan_gaps.append(("media", _CREDS_CUT))
+            creds_5d_running = False
     # Fusión final: lo fresco de ESTE run (si lo hay) con lo viejo del MISMO protocolo; lo viejo
     # que este run no retesteó en absoluto (proto ausente en fresh_creds_provided) sobrevive
     # igual — así ni "--resume sin -u/-p" ni "--resume con una credencial distinta" lo borran.
-    fresh_by_proto = {f["proto"]: f for f in fresh_creds_provided}
-    for proto, f in fresh_by_proto.items():
-        old = prev_creds_provided.get(proto)
-        footprints.append(_merge_creds_provided_footprint(old, f) if old else f)
-    for proto, old in prev_creds_provided.items():
-        if proto not in fresh_by_proto:
-            footprints.append(old)
+    footprints += _fold_creds(fresh_creds_provided, prev_creds_provided)
+    fresh_creds_provided.clear()   # ya en footprints: _partial_state no debe añadirlo otra vez
     _drop_partial_user_lists(footprints)
     _settle_roast(footprints)
     if not args.local_auth and is_domain_controller(services):
@@ -28816,6 +29142,8 @@ def run_one(ip, name, args, folder=None):
         phases_done.append("cve")
     if creds_default_ok:
         phases_done.append("creds_default")
+    elif creds_default_partial:
+        phases_done.append("creds_default:parcial")
 
     hl = highlight(services, host)
     if hl:

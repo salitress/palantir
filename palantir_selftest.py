@@ -1168,7 +1168,328 @@ def _selftest_aud_servicios():
 
 def _selftest_aud_creds():
     """Regresiones de la auditoría 2.39.2: lote creds."""
-    pass
+    import contextlib as _ctx
+    import io as _io
+    import tempfile
+    from types import SimpleNamespace
+    _g = globals()
+    _names = ("nxc_bin", "run_capture", "_run_capture_retry", "_creds_enum", "_dump_sam_lsa", "_db_enum",
+              "_ssh_post_enum", "_db_cred_test", "hydra_bin", "brutespray_bin", "_brutespray_bulk", "_cc_nxc",
+              "_kerberos_fallback", "_CC_DISPATCH", "_ENUM_MAX_IDENTITIES")
+    _real = {k: _g[k] for k in _names}
+    _old_failed = list(getattr(_TLS, "failed_phases", []))
+
+    def _nxc(valid=(), extra=None):
+        """Falso nxc: entra «usuario:secreto» de `valid`; `extra(cmd, user, secret)` puede dar otra salida."""
+        calls = []
+
+        def run(cmd, *a, **k):
+            calls.append(list(cmd))
+            u = cmd[cmd.index("-u") + 1] if "-u" in cmd else ""
+            flag = "-p" if "-p" in cmd else "-H"
+            p = cmd[cmd.index(flag) + 1] if flag in cmd else ""
+            if flag == "-p" and os.path.isfile(p):
+                p = Path(p).read_text().rstrip("\n")
+            out = extra(cmd, u, p) if extra else None
+            if out is None:
+                out = f"X 10.0.0.1 445 H [+] d\\{u}:{p}" if f"{u}:{p}" in valid else f"X [-] d\\{u}:{p} STATUS_LOGON_FAILURE"
+            return 0, out
+
+        _g["nxc_bin"], _g["run_capture"], _g["_run_capture_retry"] = (lambda: "nxc"), run, run
+        return calls
+
+    def _svc(port, name, **kw):
+        return dict({"port": port, "proto": "tcp", "name": name, "scripts": {}, "product": "", "version": "",
+                     "banner": "", "extrainfo": "", "state": "open", "tunnel": ""}, **kw)
+
+    def _by(res):
+        return {f["proto"]: f for f in res}
+
+    def _txt(f):
+        return "\n".join(t for _s, t in f["findings"])
+
+    enum: list = []
+
+    def _fake_enum(res, nxc, np, ip, u, secret, *a, **k):
+        seen = a[6]
+        enum.append((np, u))
+        _add_once(res, "critica", f"ACL de {u}", "ACL Domain Admins", seen)
+
+    def _reset():
+        for k in _names:
+            _g[k] = _real[k]
+        _g["_creds_enum"], _g["hydra_bin"] = _fake_enum, lambda: None
+        _g["_dump_sam_lsa"] = lambda *a, **k: None
+        _g["_db_enum"] = _g["_ssh_post_enum"] = lambda *a, **k: None
+        enum.clear()
+
+    _smb, _ldap = _svc(445, "microsoft-ds"), _svc(389, "ldap")
+    try:
+        with _ctx.redirect_stdout(_io.StringIO()), _ctx.redirect_stderr(_io.StringIO()):
+            # SMB-7: cada cuenta válida se enumera, y su derecho no lo tapa el marcador de la anterior
+            _reset()
+            _nxc(valid={"low:a", "adm:b", "ter:c"})
+            r = _by(provided_creds_check("10.0.0.1", [_smb, _ldap], [("low", "a"), ("adm", "b")]))
+            assert sorted(enum) == [("ldap", "adm"), ("ldap", "low"), ("smb", "adm"), ("smb", "low")], enum
+            assert "ACL de adm" in _txt(r["reuse-ldap"])
+            _reset()
+            _nxc(valid={"low:a", "adm:b", "ter:c"})
+            _g["_ENUM_MAX_IDENTITIES"] = 2
+            r = _by(provided_creds_check("10.0.0.1", [_smb], [("low", "a"), ("adm", "b"), ("ter", "c")]))
+            assert enum == [("smb", "low"), ("smb", "adm")], enum
+            assert any("SIN enumerar" in g and "ter" in g for g in r["reuse-smb"]["gaps"]), r["reuse-smb"]
+
+            # RETRO-1: un fallo o un Ctrl-C a media enumeración no pierden lo ya obtenido
+            for exc in (ValueError, KeyboardInterrupt):
+                _reset()
+                _nxc(valid={"low:a", "adm:b"})
+
+                def _boom(res, nxc, np, ip, u, *a, _e=exc, **k):
+                    raise _e("x")
+
+                _g["_creds_enum"] = _boom
+                live: list = []
+                with _ctx.suppress(KeyboardInterrupt), tempfile.TemporaryDirectory() as d:
+                    provided_creds_check("10.0.0.1", [_smb], [("low", "a"), ("adm", "b")], results=live, base=Path(d))
+                assert live and "«low:a»" in _txt(live[0]), live
+                if exc is ValueError:
+                    assert "«adm:b»" in _txt(live[0])   # el fallo con una cuenta no tumba la siguiente
+            prev = {"reuse-smb": {"proto": "reuse-smb", "phase": "creds_provided", "steps": [], "next": [],
+                                  "findings": [("alta", "SMB: viejo — «v:1»")]}}
+            folded = _fold_creds(live, prev)
+            assert len(folded) == 1 and "«v:1»" in _txt(folded[0]) and "«low:a»" in _txt(folded[0]), folded
+            led = _coverage_ledger([_smb], False, True, True, True, True, True, True, creds_given=True,
+                                   extra=[("media", _CREDS_CUT)])
+            assert "NINGUNA" not in _txt(led) and "A MEDIAS" in _txt(led), led
+
+            # RARO-2: (Guest) no valida la contraseña
+            _reset()
+            _nxc(extra=lambda c, u, p: f"SMB [+] W\\{u}:{p} (Guest)")
+            r = _by(provided_creds_check("10.0.0.1", [_smb], [("maria", "x")]))
+            assert not enum and not any(s == "alta" for s, _t in r["reuse-smb"]["findings"]), r
+            assert "desvía a Guest" in _txt(r["reuse-smb"])
+
+            # NXC-3: caducada / hay que cambiarla no es «contraseña mala», y no cuenta como acceso
+            _reset()
+            _nxc(extra=lambda c, u, p: f"SMB [-] d\\{u}:{p} STATUS_PASSWORD_MUST_CHANGE")
+            r = _by(provided_creds_check("10.0.0.1", [_smb], [("bob", "W1")]))
+            assert "credencial CORRECTA" in _txt(r["reuse-smb"])
+            assert any("change-password -o NEWPASS=" in n for n in r["reuse-smb"]["next"])
+            assert not _creds_confirmed([dict(r["reuse-smb"], phase="creds_provided")])
+            bulk_res = _fp("reuse-smb", "x", [445])
+            _nxc_bulk(bulk_res, "smb", "10.0.0.1", 445, 445, ["bob"], ["W1"], False, "nxc", False, False)
+            assert "credencial CORRECTA" in _txt(bulk_res)
+
+            # SRV-2: login SQL (--local-auth, sin -d); «sa» empieza por él
+            _reset()
+
+            def _sql(c, u, p):
+                return f"MSSQL [+] {u}:{p}" if "--local-auth" in c else f"MSSQL [-] d\\{u}:{p} (Login failed)"
+
+            calls = _nxc(extra=_sql)
+            got: list = []
+            _g["_db_enum"] = lambda *a, **k: got.append(k.get("sql_auth"))
+            r = _by(provided_creds_check("10.0.0.1", [_svc(1433, "ms-sql-s")], [("web", "s3")], domain="d.local"))
+            assert "credencial aportada" in _txt(r["reuse-mssql"]) and got == [True], (r, got)
+            assert len(calls) == 2 and "--local-auth" in calls[1] and "-d" not in calls[1], calls
+            calls.clear()
+            assert _nxc_try_cred("nxc", "mssql", "10.0.0.1", "sa", "s3", False, False, 1433, 1433)[0]
+            assert len(calls) == 1 and "--local-auth" in calls[0], calls
+            calls.clear()
+            assert _nxc_try_cred("nxc", "mssql", "10.0.0.1", "web", "s3", False, False, 1433, 1433)[0]
+            assert len(calls) == 2, calls
+
+            # SRV-6: el aviso de WinRM enlaza evil-winrm por Kerberos con la cuenta confirmada
+            _reset()
+            _nxc(extra=lambda c, u, p: ("WINRM [-] nxc / winrm only support NTLM currently" if c[1] == "winrm"
+                                        else f"SMB [-] d\\{u}:{p} STATUS_NOT_SUPPORTED"))
+            _g["_kerberos_fallback"] = lambda res, nxc, np, *a, **k: (True, True, "[+] ok (Pwn3d!)", True, False)
+            r = _by(provided_creds_check("10.0.0.1", [_smb, _svc(5985, "wsman")], [("adm", "b")],
+                                         domain="d.local", dc_host="dc.d.local"))
+            w = r["reuse-winrm"]
+            assert any("evil-winrm -i dc.d.local" in n and "getTGT" in n and "-dc-ip 10.0.0.1" in n
+                       for n in w["next"]), w
+            bs = _suggest_brutespray([dict(w, proto="winrm"), _fp("smb", "x", [445]), _fp("ftp", "x", [21])], "h")
+            assert bs and "winrm" not in " ".join(bs["next"]) + _txt(bs), bs
+
+            # SRV-8: nxc wmi revienta antes del login: no comprobado, no rechazado
+            _reset()
+            _nxc(extra=lambda c, u, p: "ERROR Exception while calling proto_flow() on target: unpack")
+            r = _by(provided_creds_check("10.0.0.1", [_svc(135, "msrpc")], [("adm", "b")]))
+            assert "WMI: no comprobable" in _txt(r["reuse-wmi"]) and r["reuse-wmi"]["gaps"], r
+            assert "NTLM" not in _txt(r["reuse-wmi"])
+
+            # SRV-17: solo clave pública → no se prueban contraseñas; y nada de -H contra ssh/ftp/vnc
+            _reset()
+            calls = _nxc()
+            pk = _svc(22, "ssh", scripts={"ssh-auth-methods": "\n  Supported authentication methods: \n    publickey"})
+            r = _by(provided_creds_check("10.0.0.1", [pk], [("u", "p")]))
+            assert not calls and "solo admite clave pública" in _txt(r["reuse-ssh"]), calls
+            f = fp_ssh("10.0.0.1", [pk], [pk], {}, False)
+            assert not any(n.startswith(("nxc ssh", "hydra")) for n in f["next"]), f["next"]
+            r = _by(provided_creds_check("10.0.0.1", [_svc(21, "ftp"), _svc(22, "ssh"), _svc(5900, "vnc")],
+                                         [("u", "a" * 32)], is_hash=True))
+            assert not calls and "no admite -H" in _txt(r["reuse-ftp"]), calls
+
+            # RETRO-10: lo que abre la reutilización por SSH o MSSQL también se enumera
+            _reset()
+            _nxc(valid={"r:p"})
+            seen: list = []
+            _g["_db_enum"] = lambda *a, **k: seen.append("db")
+            _g["_ssh_post_enum"] = lambda *a, **k: seen.append("ssh")
+            provided_creds_check("10.0.0.1", [_svc(22, "ssh"), _svc(1433, "ms-sql-s")], [],
+                                 extra_pool=[{"user": "r", "secret": "p", "is_hash": False}])
+            assert sorted(seen) == ["db", "ssh"], seen
+
+            # RETRO-21: el pool llega a MySQL (1 intento) y el sobrante del tope queda escrito
+            _reset()
+            _nxc()
+            tries: list = []
+            _g["_db_cred_test"] = lambda np, ip, port, u, p: tries.append((u, p)) or (False, "mysql", "denied")
+            pool = [{"user": f"u{i}", "secret": "p", "is_hash": False} for i in range(_REUSE_MAX_CREDS + 1)]
+            out_pool: list = []
+            r = _by(provided_creds_check("10.0.0.1", [_svc(3306, "mysql")], [("u0", "p")], extra_pool=pool,
+                                         pool_out=out_pool))
+            assert len(tries) == len(set(tries)) == _REUSE_MAX_CREDS and "dame --user" not in _txt(r["reuse-mysql"])
+            assert any(f"u{_REUSE_MAX_CREDS}" in g for g in r["reuse-mysql"]["gaps"]) and len(out_pool) == len(pool)
+
+            # RETRO-22: brutespray no toca un SNMP open|filtered
+            _reset()
+            sent: list = []
+            _g["brutespray_bin"] = lambda: "bs"
+            _g["_brutespray_bulk"] = lambda *a, **k: sent.append(a) or []
+            assert brutespray_extra_creds_check("10.0.0.1", [_svc(161, "snmp", proto="udp", state="open|filtered")],
+                                                [("u", "p")]) == [] and not sent
+            brutespray_extra_creds_check("10.0.0.1", [_svc(161, "snmp", proto="udp"), _svc(23, "telnet")], [],
+                                         found=[("lsa", "s")])
+            assert [a[1] for a in sent] == ["telnet"] and sent[0][5] == [("lsa", "s")], sent   # el pool, nunca a SNMP
+
+            # RETRO-24: el comando mostrado es el ejecutado
+            _reset()
+            _nxc(valid={"u:p"})
+            r = _by(provided_creds_check("10.0.0.1", [_svc(5985, "wsman")], [("u", "p")], domain="lab.local"))
+            assert r["reuse-winrm"]["steps"][0]["cmd"].endswith("-d lab.local"), r["reuse-winrm"]["steps"][0]
+
+            # RARO-7: DOMINIO\usuario y usuario@dominio se separan donde hay dominio
+            _reset()
+            with tempfile.TemporaryDirectory() as d:
+                cf = Path(d) / "c"
+                cf.write_text("CORP\\maria:x\nana@corp.local:y\n")
+                creds = parse_provided_creds(SimpleNamespace(user=None, password=None, hash=None, user_list=None,
+                                                             pass_list=None, creds_file=str(cf), no_bruteforce=False))
+                assert creds == [("maria", "x"), ("ana", "y")], creds
+                calls = _nxc(valid={"maria:x", "ana:y"})
+                doms: list = []
+                _g["_creds_enum"] = lambda res, nxc, np, ip, u, *a, **k: doms.append((u, a[8]))
+                provided_creds_check("10.0.0.1", [_smb], creds)
+                assert [c[c.index("-u") + 1] for c in calls] == ["maria", "ana"], calls
+                assert calls[0][calls[0].index("-d") + 1] == "CORP" and doms == [("maria", None), ("ana", "corp.local")], doms
+                calls.clear()
+                provided_creds_check("10.0.0.1", [_svc(21, "ftp")], creds)
+                assert calls[1][calls[1].index("-u") + 1] == "ana@corp.local", calls
+
+                # RARO-22: BOM y UTF-16
+                bom, u16 = Path(d) / "b", Path(d) / "w"
+                bom.write_bytes("maria\n".encode("utf-8-sig"))
+                u16.write_bytes("maria\r\npepe\r\n".encode("utf-16"))
+                assert _read_cred_list(str(bom), "--user-list") == ["maria"]
+                assert _read_cred_list(str(u16), "--user-list") == ["maria", "pepe"]
+
+                # RETRO-26: un hash dentro de --creds-file se usa como hash
+                nt = "0123456789abcdef" * 2
+                cf.write_bytes(f"adm:500:{'a' * 32}:{nt}:::\nsvc:{'b' * 32}:{nt}\npl:clave\n".encode("utf-16"))
+                creds = parse_provided_creds(SimpleNamespace(user=None, password=None, hash=None, user_list=None,
+                                                             pass_list=None, creds_file=str(cf), no_bruteforce=False))
+                assert creds == [("adm", nt), ("svc", nt), ("pl", "clave")], creds
+                calls = _nxc()
+                provided_creds_check("10.0.0.1", [_smb], creds)
+                assert ["-H" in c for c in calls] == [True, True, False], calls
+
+            # NXC-10: la contraseña ganadora sin las etiquetas que nxc pega detrás
+            _reset()
+            _nxc(extra=lambda c, u, p: "SSH [+] root:toor (Pwn3d!)  Linux - Shell access!")
+            hits = _nxc_bulk(_fp("reuse-ssh", "x", [22]), "ssh", "10.0.0.1", 22, 22, ["root"], ["to", "toor"], False,
+                             "nxc", False, False)
+            assert hits[0]["password"] == "toor", hits
+
+            # RETRO-14: un probador que falla deja sección y la fase queda a medias
+            _reset()
+
+            def _cc_boom(*a, **k):
+                raise RuntimeError("x")
+
+            _g["_CC_DISPATCH"] = {"ssh": _cc_boom}
+            out = creds_check("10.0.0.1", [_svc(22, "ssh")], {}, False)
+            assert out and out[0]["failed"] and out[0]["proto"] == "creds-ssh", out
+
+        # RETRO-13 / RETRO-25 / RETRO-1 / RETRO-14 dentro de run_one
+        with _ctx.redirect_stdout(_io.StringIO()), _ctx.redirect_stderr(_io.StringIO()), \
+                tempfile.TemporaryDirectory() as td:
+            def _run(argv, **over):
+                args = _build_argparser().parse_args(["10.0.0.9", "-o", td, "--no-fuzz", "--no-searchsploit"] + argv)
+                args._noninteractive = True
+                fakes = {"fast_ports": lambda *a, **k: [445], "deep_scan": lambda *a, **k: {"ports": [dict(_smb)], "host": {}},
+                         "udp_scan": lambda *a, **k: [], "grab_all_banners": lambda *a, **k: None,
+                         "footprint_services": lambda *a, **k: ([{
+                             "proto": "smb", "title": "SMB", "ports": [445], "findings": [], "next": [], "missing": [],
+                             "steps": [{"cmd": "nxc smb", "ok": True, "note": "",
+                                        "output": "(name:WEB01) (domain:lab.exam)"}]}], {}),
+                         "creds_check": lambda *a, **k: [], "maybe_add_hosts": lambda *a, **k: None,
+                         "_make_hostname_symlinks": lambda *a, **k: None, "chown_dirs": lambda *a, **k: None,
+                         "chown_results": lambda *a, **k: None, "is_root": lambda: False, "RESUME": args.resume}
+                fakes.update(over)
+                saved = {k: _g[k] for k in fakes}
+                old_log, old_fresh = _commands_log(), getattr(_TLS, "nmap_fresh_scan", False)
+                _g.update(fakes)
+                try:
+                    run_one("10.0.0.9", "", args)
+                except KeyboardInterrupt:
+                    _TLS.on_interrupt()
+                finally:
+                    _g.update(saved)
+                    _set_commands_log(old_log)
+                    _TLS.nmap_fresh_scan = old_fresh
+                    _TLS.nmap_problems = {}
+                return json.loads((Path(td) / "10.0.0.9" / "findings.json").read_text())
+
+            _reset()
+            _nxc(valid={"u:p"})
+
+            def _cut(*a, **k):
+                raise KeyboardInterrupt
+
+            _g["_creds_enum"] = _cut
+            data = _run(["-u", "u", "-p", "p"])
+            smb = [f for f in data["footprints"] if f["proto"] == "reuse-smb"]
+            assert smb and "«u:p»" in _txt(smb[0]), data["footprints"]
+            assert "NINGUNA" not in json.dumps(data, ensure_ascii=False)
+
+            def _default(ip, services, host, deep, pool=None, base=None):
+                _pool_add(pool, "admin", "admin", False)
+                return [_fp("creds-ssh", "x", [22])]
+
+            def _cut5d(*a, **k):
+                raise KeyboardInterrupt
+
+            _run(["-o", td], creds_check=_default, provided_creds_check=_cut5d)
+            got5d: dict = {}
+            _run(["--resume"], provided_creds_check=lambda *a, **k: got5d.update(k, domain_=k.get("domain")) or [])
+            assert got5d["extra_pool"] == [{"user": "admin", "secret": "admin", "is_hash": False}], got5d
+            assert got5d["domain_"] == "lab.exam", got5d
+            got5d.clear()
+            _run(["--resume"], provided_creds_check=lambda *a, **k: got5d.update(k) or [])
+            assert not got5d, got5d   # ya reutilizado: no se repiten intentos
+
+            def _failed(ip, services, host, deep, pool=None, base=None):
+                out: list = []
+                _creds_failed(out, "ssh", [{"port": 22}], RuntimeError("x"), None)
+                return out
+
+            data = _run([], creds_check=_failed)
+            assert "creds_default:parcial" in data["phases_done"] and "creds_default" not in data["phases_done"], data
+    finally:
+        _g.update(_real)
+        _TLS.failed_phases = _old_failed
 
     # fin del lote creds
 
@@ -6541,7 +6862,7 @@ def _selftest_impl():
         globals()["nxc_bin"], globals()["run_capture"] = _real_nxc_bin3, _real_run_capture3
     assert ("robin", "pw", False, "smb") in _rz_tried              # se probó por smb (no estaba en tried)
     assert any(s == "alta" and "reutilizada" in t.lower() for s, t in _rz_smb["findings"])
-    assert "smb" in _rz_enriched                                  # y se enumeró smb con la credencial reutilizada
+    assert ("smb", "robin") in _rz_enriched                       # y se enumeró smb con ESA cuenta (no una vez por protocolo)
     assert any("--shares" in " ".join(c) for c in _rz_cmds)       # _creds_enum corrió de verdad
     # _reuse_chain también deja la credencial confirmada en _valid_cred (para _fill_cred_placeholder,
     # más abajo) — "robin:pw" validó por SMB sin Pwn3d!, así que _valid_cred_admin debe ser False.
