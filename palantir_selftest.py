@@ -2243,7 +2243,410 @@ def _selftest_aud_kerberos():
 
 def _selftest_aud_web():
     """Regresiones de la auditoría 2.39.2: lote web."""
-    pass
+    import contextlib
+    import io
+    import tempfile
+
+    def _svc(port=80, name="http", **kw):
+        return dict({"port": port, "proto": "tcp", "state": "open", "name": name, "product": "", "version": "",
+                     "extrainfo": "", "tunnel": "", "scripts": {}, "banner": "", "ip": "10.9.9.9"}, **kw)
+
+    @contextlib.contextmanager
+    def _patched(**fakes):
+        saved = {k: globals()[k] for k in fakes}
+        globals().update(fakes)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                yield
+        finally:
+            globals().update(saved)
+
+    def _run(td, argv=(), over=None, web=None, ip="10.9.9.9"):
+        """run_one sin red ni herramientas; devuelve el findings.json."""
+        args = _build_argparser().parse_args([ip, "-o", td] + list(argv))
+        args._noninteractive = True
+
+        def _fps(*a, **k):
+            fpr = _fp("web", f"Web http://{ip}:80", [80])
+            fpr["findings"].append(("info", "web-original"))
+            fpr.update(web or {})
+            return [fpr], {80: "HTTPServer[PRTG/18.1.37.13946]"}
+        fakes = {"fast_ports": lambda *a, **k: [80], "deep_scan": lambda *a, **k: {"ports": [_svc()], "host": {}},
+                 "udp_scan": lambda *a, **k: [], "grab_all_banners": lambda *a, **k: None,
+                 "primary_web_ports": lambda ip_, webs, hn=(): (webs, {}, []), "footprint_services": _fps,
+                 "footprint_web_slow": lambda *a, **k: None, "_resolves": lambda n: True, "_host_ips": lambda n: set(),
+                 "vuln_search": lambda *a, **k: [], "render_vulns": lambda *a, **k: None,
+                 "creds_check": lambda *a, **k: [], "provided_creds_check": lambda *a, **k: [],
+                 "brutespray_extra_creds_check": lambda *a, **k: [], "fuzz_dirs": lambda *a, **k: [],
+                 "fuzz_vhost": lambda *a, **k: [], "pick_wordlists": lambda *a, **k: ["/tmp/wl.txt"],
+                 "maybe_add_hosts": lambda *a, **k: None, "_make_hostname_symlinks": lambda *a, **k: None,
+                 "chown_dirs": lambda *a, **k: None, "chown_results": lambda *a, **k: None,
+                 "have": lambda n: False, "is_root": lambda: False,
+                 "_http_get": lambda *a, **k: (None, {}, ""), "RESUME": args.resume, "NIKTO": args.nikto,
+                 "NUCLEI": False, "CRAWL": False, "CMS_SCAN": False, "SPRAY_PASSWORDS": None}
+        fakes.update(over or {})
+        real_which, old_log = shutil.which, _commands_log()
+        old_fresh = getattr(_TLS, "nmap_fresh_scan", False)
+        shutil.which = lambda n, *a, **k: f"/usr/bin/{n}"
+        try:
+            with _patched(**fakes):
+                run_one(ip, "", args)
+        finally:
+            shutil.which = real_which
+            _set_commands_log(old_log)
+            _TLS.nmap_fresh_scan, _TLS.nmap_problems = old_fresh, {}
+            _FUZZ_STOP.clear()
+        return json.loads((Path(td) / ip / "findings.json").read_text())
+
+    def _all(data):
+        return [t for f in data["footprints"] for _s, t in f["findings"]]
+
+    # WEB-1: nombre de la tabla de nmap (sin identificar) que habla HTTP
+    xml = ('<nmaprun><host><ports><port protocol="tcp" portid="5000"><state state="open"/>'
+           '<service name="upnp" method="table" conf="3" servicefp="SF-Port5000-TCP:V=7.9%r(GetRequest,B0,&quot;HTTP/1\\&#xa;'
+           'SF:.1\\x20200\\x20OK\\r\\n&quot;);"/></port></ports></host></nmaprun>')
+    with tempfile.TemporaryDirectory() as td:
+        (Path(td) / "a.xml").write_text(xml)
+        p = parse_nmap_xml(str(Path(td) / "a.xml"))["ports"][0]
+    assert is_web(p), p
+    assert is_web(_svc(3000, "ppp", method="table", scripts={"fingerprint-strings": "GetRequest: \n    HTTP/1.1 200 OK"}))
+    assert not is_web(_svc(5000, "upnp", method="table"))
+    assert not is_web(_svc(5000, "upnp", method="probed", product="MiniUPnP"))
+    # http-server-header lo marca 'probed' con el Server de producto y deja el nombre de la tabla y el servicefp
+    assert is_web(_svc(8088, "radan-http", method="probed", product="miapp",
+                       servicefp='SF-Port8088-TCP:V=7.9%r(GetRequest,82,"HTTP/1\\.1\\x20302\\x20Found")'))
+    seen = {}
+    ports = [_svc(5000, "upnp", method="table"), _svc(9100, "jetdirect", method="table"),
+             _svc(21, "ftp", method="probed")]
+    with _patched(grab_banner=lambda ip, port, web=False, **k: seen.__setitem__(port, web) or "",
+                  _check_abort=lambda: None, phase=lambda *a, **k: None):
+        grab_all_banners(ports)
+    assert seen == {5000: True, 9100: False, 21: False}, seen
+
+    # WEB-2: HTTPAPI con 404 pero certificado con nombres propios; el descartado se declara
+    iis = _svc(443, "https", tunnel="ssl", product="Microsoft HTTPAPI httpd", scripts={
+        "http-title": "Not Found",
+        "ssl-cert": "Subject: commonName=app.box.htb\nSubject Alternative Name: DNS:app.box.htb, DNS:watch.box.htb"})
+    assert is_web(iis)
+    bare = _svc(8080, "http", product="Microsoft HTTPAPI httpd", scripts={"http-title": "Not Found"})
+    led = _coverage_ledger([bare], True, True, True, True, True, True, True)
+    assert led and any("8080" in t and "NO analizado" in t for _s, t in led["findings"]), led
+    for quiet_port in (5357, 2869, 10243):          # UPnP/WSD de cualquier Windows: no es un hueco
+        led = _coverage_ledger([dict(bare, port=quiet_port)], True, True, True, True, True, True, True)
+        assert "NO analizado" not in str(led), led
+    with _patched(_vhost_sig=lambda ip, p, host, **k: (200, 9, "", "") if host == "app.box.htb" else (404, 1, "", "")):
+        got = _known_vhosts("10.9.9.9", [iis], ["box.htb"], ["app.box.htb", "nada.box.htb"])
+    assert [h["host"] for h in got] == ["box.htb", "app.box.htb"], got
+    # página dinámica (nonce): dos nombres inventados ya difieren entre sí, así que el cuerpo no confirma nada
+    nonce = iter(range(1000))
+    with _patched(_vhost_sig=lambda ip, p, host, **k: (302 if host == "dev.box.htb" else 200, 9, str(next(nonce)), "")):
+        got = _known_vhosts("10.9.9.9", [iis], [], ["nada.box.htb", "dev.box.htb"])
+    assert [h["host"] for h in got] == ["dev.box.htb"], got
+    # solo cuentan los puertos que miran el Host; el que no contesta no gasta un timeout por nombre
+    asked = []
+
+    def _sig3(ip, p, host, **k):
+        asked.append(p["port"])
+        if p["port"] == 81:
+            return (None, 0, "", "")
+        return (200, 5, "dev", "") if p["port"] == 80 and host == "dev.box.htb" else (404, 1, "", "")
+    three = [_svc(80), _svc(81), _svc(8080)]
+    with _patched(_vhost_sig=_sig3):
+        got = _vhost_ports("10.9.9.9", three, ["dev.box.htb", "x.box.htb"])
+    assert [(p["port"], st) for p, st in got["dev.box.htb"]] == [(80, 200), (81, None)], got
+    assert asked.count(81) == 2, asked
+
+    # WEB-3: el redirect por nombre ya seguido sigue siendo un hueco, y el nombre se analiza como vhost
+    quiet = {"have": lambda n: False, "run_capture": lambda *a, **k: (1, ""), "_nse_for": lambda *a, **k: [],
+             "_host_ips": lambda n: {"10.9.9.9"}, "_fp_web_probes": lambda *a, **k: None}
+    body = '<a href="http://dev.box.htb/login">x</a><script src="//cdn.example.com/a.js"></script>'
+    with _patched(_http_get=lambda *a, **k: (200, {":redirected": "http://box.htb/"}, body), **quiet):
+        res = fp_web_fast("10.9.9.9", _svc(), [], {}, False)[0]
+    assert any("--vhost box.htb" in g for g in res.get("gaps", [])), res.get("gaps")
+    with tempfile.TemporaryDirectory() as td:
+        d = _run(td, over={"primary_web_ports": lambda ip_, webs, hn=(): (webs, {}, ["box.htb"])})
+    assert [h["host"] for _d, hs in d["vhosts"] for h in hs] == ["box.htb"], d["vhosts"]
+    # el nombre al que se llegó siguiendo el redirect vale aunque el TLD no sea de laboratorio
+    with tempfile.TemporaryDirectory() as td:
+        d = _run(td, web={"redirect_host": "medtech.com"})
+    assert [h["host"] for _d, hs in d["vhosts"] for h in hs] == ["medtech.com"], d["vhosts"]
+    # /etc/hosts lleva el nombre a otra IP: se dice, no pasa por «otro host» sin más
+    with _patched(**{**quiet, "_http_get": lambda *a, **k: (302, {"location": "http://box.htb/"}, ""), "_host_ips": lambda n: {"10.10.11.5" if n == "box.htb" else n}}):
+        res = fp_web_fast("10.9.9.9", _svc(), [], {}, False)[0]
+    assert any(s == "media" and "10.10.11.5" in t and "/etc/hosts" in t for s, t in res["findings"]), res["findings"]
+
+    # WEB-8: los nombres que dice la página y los que katana deja fuera de alcance
+    page = '<a href="http://dev.box.htb/login">x</a><script src="//cdn.example.com/a.js"></script>'
+    with _patched(_http_get=lambda *a, **k: (200, {}, page), have=lambda n: False, _nse_for=lambda *a, **k: [],
+                  _fp_web_probes=lambda *a, **k: None):
+        res = fp_web_fast("10.9.9.9", _svc(), [], {}, False)[0]
+    assert res.get("web_hosts") == ["dev.box.htb"], res.get("web_hosts")
+    assert set(_body_hosts('{"u":"http:\\/\\/api.box.htb\\/v1"} info@mail.box.htb, visita Dev.Box.htb')) >= {
+        "api.box.htb", "mail.box.htb", "Dev.Box.htb"}
+    assert _body_hosts("div.box{color:red} window.local=1; a.htbx") == []
+    kat = _parse_katana_jsonl("\n".join(json.dumps({"request": {"endpoint": u}, "response": {"status_code": 200}})
+                                        for u in ("http://box.htb/", "http://api.box.htb/v1", "http://otro.com/")),
+                              base_host="box.htb")
+    assert kat["hosts"] == ["api.box.htb"] and kat["urls"] == ["http://box.htb/"], kat
+    with tempfile.TemporaryDirectory() as td:
+        d = _run(td, web={"web_hosts": ["dev.box.htb"]},
+                 over={"_vhost_sig": lambda ip, p, host, **k: (200, 9, "", "") if host == "dev.box.htb" else (404, 1, "", "")})
+    assert "dev.box.htb" in d["domains"] and [h["host"] for _d, hs in d["vhosts"] for h in hs] == ["dev.box.htb"], d
+    with tempfile.TemporaryDirectory() as td:       # --no-vhost-fuzz: los demás nombres pueden estar fuera de alcance
+        d = _run(td, argv=["--no-vhost-fuzz"], web={"web_hosts": ["dev.box.htb"]},
+                 over={"_vhost_sig": lambda ip, p, host, **k: (200, 9, "", "") if host == "dev.box.htb" else (404, 1, "", "")})
+    assert not d["vhosts"], d["vhosts"]
+    # katana acaba después de la Fase 7: el nombre que saca se confirma y se mira igual
+    in_7b = threading.Event()
+
+    def _slow(scans, ip, webs, fps, *a, stage=None, **k):
+        if not scans.jobs:
+            scans.add("katana", 80, "http://10.9.9.9:80/",
+                      lambda job: job.crawled.update(hosts=["api.box.htb"]) if in_7b.wait(10) else "tarde")
+    with tempfile.TemporaryDirectory() as td:
+        d = _run(td, argv=["--crawl", "--vhost-names", "old.box.htb"], over={
+            "CRAWL": True, "footprint_web_slow": _slow,
+            "fuzz_dirs": lambda *a, host_header=None, **k: (host_header and in_7b.set()) or [],
+            "_vhost_sig": lambda ip, p, host, **k: (200, 9, "", "") if host == "api.box.htb" else (404, 1, "", ""),
+            "fp_vhost_web": lambda ip, webs, vh: {**_fp("vhost-web", "Vhosts", [80]),
+                                                  "findings": [("info", f"mirado {h['host']}") for _d, hs in vh for h in hs]}})
+    assert "mirado api.box.htb" in _all(d) and "mirado old.box.htb" in _all(d), _all(d)
+    assert [t for t in _all(d) if "Sin fuzzing de directorios en api.box.htb" in t], _all(d)
+    # el redirect real queda anotado en las cabeceras
+    import http.server
+
+    class _Redir(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            go = {"/": "/medio", "/medio": "/fin", "/m": "/negado"}.get(self.path)
+            self.send_response(302 if go else 403 if self.path == "/negado" else 200)
+            if go:
+                self.send_header("Location", go)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _Redir)
+    th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    proxies = {k: os.environ.pop(k) for k in list(os.environ) if k.lower().endswith("_proxy")}
+    th.start()
+    try:
+        hdrs = _http_get(f"http://127.0.0.1:{srv.server_address[1]}/")[1]
+        denied = _http_get(f"http://127.0.0.1:{srv.server_address[1]}/m")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        os.environ.update(proxies)
+    assert hdrs.get(":redirected", "").endswith("/fin"), hdrs            # el último salto, no el primero
+    assert denied[0] == 403 and denied[1].get(":redirected", "").endswith("/negado"), denied
+
+    # WEB-4: ffuf pide los 303/308, una lista hecha sin ellos no se reutiliza y _seed_urls los sigue
+    cmds = []
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "f.json"
+        with _patched(_run_ffuf_stream=lambda cmd, *a: cmds.append(cmd) or (0, [])):
+            run_ffuf("http://x/FUZZ", "/w", out, "http", [])
+        assert "308" in cmds[0][cmds[0].index("-mc") + 1].split(","), cmds
+        _ffuf_done_path(out).write_text('{"complete": true}')
+        assert _ffuf_state(out) is None
+        _ffuf_mark(out, False, 1, 600)
+        assert _ffuf_state(out) == "complete"
+    assert _seed_urls("http", "h", 80, [{"path": "api", "status": 308, "length": 1, "redir": "http://h/api/"}]) == [
+        "http://h:80/api/"]
+
+    # WEB-9: la firma es la del 30x sin seguir (lo que ve ffuf) y distingue por Location
+    def _wild(url, host=None, follow=True, **k):
+        if follow:
+            return 200, {}, "x" * 5006
+        return 302, {"location": f"http://{host}/login" if host == "dev.box.htb" else "http://box.htb/"}, "y" * 22
+    with _patched(_http_get=_wild):
+        a, b, c = (_vhost_sig("10.9.9.9", _svc(), h) for h in ("a.box.htb", "bb.box.htb", "dev.box.htb"))
+        assert a == b != c, (a, b, c)
+        assert _vhost_sig("10.9.9.9", _svc(), "a.box.htb", raw=True)[1] == 22
+
+    # WEB-10: campos reales de WordPress/phpMyAdmin/Spring; sin login no hay hydra
+    for params, us, pw in ((["log", "pwd", "wp-submit"], "log", "pwd"),
+                           (["pma_username", "pma_password", "token"], "pma_username", "pma_password"),
+                           (["j_username", "j_password"], "j_username", "j_password")):
+        form = {"method": "POST", "action": "http://x/l", "parameters": params}
+        line = next(r for r in _wordlist_recos("http://x/", ["http://x/l"], form_details=[form]) if r.startswith("hydra "))
+        assert f"{us}=^USER^" in line and f"{pw}=^PASS^" in line, line
+    assert _login_fields(["user", "pass"]) == ("user", "pass") and _login_fields(["user", "pass", "repass"]) is None   # registro
+    only = {"method": "POST", "action": "http://x/db.php", "parameters": ["password", "remember"]}         # phpLiteAdmin
+    line = next(r for r in _wordlist_recos("http://x/", ["http://x/db.php"], form_details=[only]) if r.startswith("hydra "))
+    assert "-l x " in line and "password=^PASS^" in line and "^USER^" not in line, line
+    jsf = {"method": "POST", "action": "http://x/l", "parameters": ["f:username", "f:password"]}
+    assert _hydra_form_string(jsf, "Error: no")["form_string"] == "/l:f\\:username=^USER^&f\\:password=^PASS^:F=Error\\: no"
+    contact = {"method": "POST", "action": "http://x/c", "parameters": ["name", "email", "message"]}
+    assert not any(r.startswith("hydra ") for r in _wordlist_recos("http://x/", ["http://x/c"], form_details=[contact]))
+
+    # WEB-11: /etc/hosts con la IP antigua no es «ya está», y si el nombre va a otra máquina es un hueco
+    class _Hosts:
+        def read_text(self):
+            return "10.10.11.5 box.htb\n"
+    out, real_path = io.StringIO(), Path
+    args = _build_argparser().parse_args(["10.129.6.10"])
+    saved = globals()["Path"]
+    globals()["Path"] = lambda *a: _Hosts() if a == ("/etc/hosts",) else real_path(*a)
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            maybe_add_hosts("10.129.6.10", ["box.htb"], args)
+            maybe_add_hosts("10.129.6.10", ["box.htb"], args)
+    finally:
+        globals()["Path"] = saved
+    assert "10.10.11.5" in out.getvalue() and "ya está" not in out.getvalue(), out.getvalue()
+    assert out.getvalue().count("Si es la IP antigua") == 1, out.getvalue()      # avisa, una vez: puede ser el DC con razón
+    with tempfile.TemporaryDirectory() as td:
+        d = _run(td, argv=["--vhost", "box.htb"], over={"_host_ips": lambda n: {"10.10.11.5"}})
+    assert any("10.10.11.5" in t for t in _all(d)), _all(d)
+
+    # WEB-12: la versión que delata whatweb se cruza sin pedir ningún escáner
+    with tempfile.TemporaryDirectory() as td:
+        d = _run(td)
+    assert any("CVE-2018-9276" in t for t in _all(d)), _all(d)
+
+    # WEB-5: --resume --vhost repite lo web contra el nombre, no reutiliza lo hecho por IP
+    calls = []
+
+    def _fast(ip, p, *a, hostname=None, **k):
+        calls.append(hostname)
+        fpr = _fp("web", f"Web http://{hostname or ip}:80", [80])
+        fpr["findings"].append(("info", f"web-de-{hostname}"))
+        return fpr, ""
+    with tempfile.TemporaryDirectory() as td:
+        _run(td)
+        d = _run(td, argv=["--resume", "--vhost", "box.htb"], over={"fp_web_fast": _fast})
+        assert calls == ["box.htb"] and "web-de-box.htb" in _all(d) and "web-original" not in _all(d), (calls, _all(d))
+        d = _run(td, argv=["--resume", "--vhost", "box.htb"], over={"fp_web_fast": _fast})
+    assert len(calls) == 1, calls
+    assert any("NSE http-*: hecho contra 10.9.9.9, NO contra box.htb" in t for t in _all(d)), _all(d)   # y no se olvida
+    # lo de nikto se hizo contra la IP: se conserva, pero dicho; al relanzar otro escáner sigue dicho
+    ip_fp = {**_fp("web", "Web http://10.9.9.9:80", [80]), "findings": [("media", "Nikto 80: x")],
+             "steps": [{"cmd": "nikto -h http://10.9.9.9:80/", "ok": True, "output": "", "note": ""}]}
+    for was in (ip_fp, None):
+        new = _fp("web", "Web http://box.htb:80", [80])
+        old = was or kept
+        _carry_web_findings([new], [old])
+        _note_other_host(new, old, "box.htb", True)
+        assert new["gaps"] == ["Web 80: scripts NSE http-*, Nikto: hecho contra 10.9.9.9, NO contra box.htb."], new
+        kept = new
+    with _patched(NIKTO=True):
+        new = _fp("web", "Web http://box.htb:80", [80])
+        _note_other_host(new, kept, "box.htb", True)
+    assert new["gaps"] == ["Web 80: scripts NSE http-*: hecho contra 10.9.9.9, NO contra box.htb."], new
+    # un puerto web que el run anterior no reconoció como web no tiene sección: se hace en el --resume, una vez
+    with tempfile.TemporaryDirectory() as td:
+        calls.clear()
+        _run(td, over={"footprint_services": lambda *a, **k: ([], {})})
+        for _ in range(2):
+            d = _run(td, argv=["--resume"], over={"fp_web_fast": _fast})
+    assert calls == [None] and "web-de-None" in _all(d), (calls, _all(d))
+    with tempfile.TemporaryDirectory() as td:
+        _run(td, over={"footprint_services": lambda *a, **k: ([], {})})
+        d = _run(td, argv=["--resume"],
+                 over={"fp_web_fast": lambda *a, **k: ({**_fp("web", "Web http://10.9.9.9:80", [80]), "failed": True}, "")})
+    assert "footprint" not in d["phases_done"], d["phases_done"]
+    # con el nombre, el 80 resulta ser espejo del 443: su «repite con --vhost» ya no vale
+    with tempfile.TemporaryDirectory() as td:
+        two = {"deep_scan": lambda *a, **k: {"ports": [_svc(), _svc(443, "https", tunnel="ssl")], "host": {}},
+               "fast_ports": lambda *a, **k: [80, 443], "fp_web_fast": _fast}
+        old = {**_fp("web", "Web http://10.9.9.9:80", [80]), "gaps": ["Web 80: la raíz por IP redirige a box.htb, que x"]}
+        _run(td, over={**two, "footprint_services": lambda *a, **k: ([old], {})})
+        d = _run(td, argv=["--resume", "--vhost", "box.htb"],
+                 over={**two, "primary_web_ports": lambda ip_, webs, hn=(): (webs[1:], {80: 443}, [])})
+    assert not any("redirige a box.htb" in t for t in _all(d)), _all(d)
+
+    # WEB-13: ficheros sensibles y CMS en cada vhost; las rutas de la Fase 7b son hallazgos
+    def _vget(url, host=None, **k):
+        return (200, {}, "ref: refs/heads/main") if url.endswith("/.git/HEAD") else (404, {}, "")
+    with _patched(_http_get=_vget, have=lambda n: True,
+                  run_capture=lambda *a, **k: (0, "WordPress[6.4.2]")):
+        vw = fp_vhost_web("10.9.9.9", [_svc()], [("box.htb", [{"host": "dev.box.htb"}])])
+    assert any(s == "alta" and ".git/" in t and "dev.box.htb" in t for s, t in vw["findings"]), vw["findings"]
+    assert any("--vhost dev.box.htb --cms-scan" in n for n in vw["next"]), vw["next"]
+    assert any(c[0].startswith("git-dumper http://10.9.9.9:80/.git/") and "-H Host=dev.box.htb" in c[0]
+               for c in vw["_cmd_for"].values()), vw["_cmd_for"]
+    # un puerto que no mira el Host no se repite por cada vhost, y uno que no contesta no queda como limpio
+    with _patched(_http_get=_vget, have=lambda n: False,
+                  _vhost_sig=lambda ip, p, host, **k: (200, 5, "", "") if (p["port"], host) == (80, "dev.box.htb")
+                  else (404, 1, "", "")):
+        vw = fp_vhost_web("10.9.9.9", [_svc(), _svc(8080)], [("box.htb", [{"host": "dev.box.htb"}])])
+    assert len([t for _s, t in vw["findings"] if ".git/" in t]) == 1, vw["findings"]
+    with _patched(_http_get=lambda *a, **k: (None, {}, ""), have=lambda n: False):
+        vw = fp_vhost_web("10.9.9.9", [_svc()], [("box.htb", [{"host": "dev.box.htb"}])])
+    assert any("NO comprobados" in g for g in vw.get("gaps", [])), vw
+    # conocer un nombre más no deja sin fuzzear a los del diccionario (tope de 6)
+    fuzzed = []
+    with tempfile.TemporaryDirectory() as td:
+        _run(td, argv=["--vhost-names", ",".join(f"v{i}.box.htb" for i in range(6))], over={
+            "primary_web_ports": lambda ip_, webs, hn=(): (webs, {}, ["box.htb"]),
+            "fuzz_dirs": lambda *a, host_header=None, **k: fuzzed.append(host_header) or []})
+    assert set(fuzzed) >= {"box.htb", *(f"v{i}.box.htb" for i in range(6))}, fuzzed
+    # la extensión sale de lo que contesta el vhost, no del sitio por defecto
+    exts = []
+    with tempfile.TemporaryDirectory() as td:
+        _run(td, argv=["--vhost-names", "dev.box.htb"], over={
+            "_http_get": lambda url, host=None, **k: (200, {"x-powered-by": "PHP/8.1"} if host else {}, ""),
+            "fuzz_dirs": lambda ip, p, wls, ext, *a, host_header=None, **k: exts.append((host_header, ext)) or []})
+    assert any(h == "dev.box.htb" and ".php" in e for h, e in exts), exts
+    with tempfile.TemporaryDirectory() as td:
+        d = _run(td, argv=["--vhost-names", "dev.box.htb"],
+                 over={"fuzz_dirs": lambda *a, **k: [{"path": "backup", "status": 200, "length": 9}]})
+    assert any(t.startswith("dev.box.htb — ffuf 80:") and "/backup" in t for t in _all(d)), _all(d)
+
+    # WEB-14: sin dominio no hay vhosts probados, y un DNS mudo no es «sin subdominios»
+    with tempfile.TemporaryDirectory() as td:
+        d = _run(td)
+        assert any("Vhosts sin probar" in t for t in _all(d)), _all(d)
+        wl = Path(td) / "s.txt"
+        wl.write_text("dev\n")
+        with _patched(have=lambda n: True, run_capture=lambda *a, **k: (9, "")):
+            r_dns = fp_subdomains_active("10.9.9.9", ["box.htb"], None, str(wl), dns_open=True)
+            r_nodns = fp_subdomains_active("10.9.9.9", ["box.htb"], None, str(wl))
+    assert any("no respondió" in g for g in r_dns.get("gaps", [])) and not r_nodns.get("gaps"), (r_dns, r_nodns)
+
+    # WEB-15: comentarios triviales, robots en un sitio 200-a-todo, fila catch-all, plugins que son cabeceras
+    class _Job:
+        fp, url, port = _fp("web", "", [80]), "http://x:80/", 80
+
+        def stopped(self):
+            return False
+    crawled = {"urls": ["http://x/"], "forms": [], "params": [], "form_details": []}
+    page = "<!-- Header --><!-- /container --><!--[if lt IE 9]><script src='//a/3.7.2/s.js'></script><![endif]-->"
+    with _patched(_http_get=lambda *a, **k: (200, {}, page)):
+        _crawl_analyze(_Job(), crawled, "10.9.9.9", None, False, False)
+    assert not any(s == "alta" for s, _t in _Job.fp["findings"]), _Job.fp["findings"]
+    with _patched(_http_get=lambda *a, **k: (200, {}, "<!-- TODO: quitar /old/admin.php -->")):
+        _crawl_analyze(_Job(), crawled, "10.9.9.9", None, False, False)
+    assert any(s == "alta" and "TODO" in t for s, t in _Job.fp["findings"])
+    assert not _hot_comment("Mostrar todo el menú con el método nuevo") and _hot_comment("todo: borrar")
+    assert _hot_comment("Y2xhdmUgZGUgcHJ1ZWJhIDEyMzQ1Ng==") and _hot_comment("la contraseña es la de siempre")
+    soft = "User-agent: *\nAllow: /\nDisallow: /wp-admin/admin-ajax.php\n"
+    with _patched(_http_get=lambda url, **k: (200, {}, soft if url.endswith("robots.txt") else "portada"),
+                  have=lambda n: False):
+        vw = fp_vhost_web("10.9.9.9", [_svc()], [("box.htb", [{"host": "dev.box.htb"}])])
+    assert not vw["findings"], vw["findings"]
+    rows = [{"path": "admin", "status": 200, "length": 5},
+            {"path": "(+2000 rutas más con 500)", "status": 500, "length": 1, "catchall": 2000}]
+    assert any(t.startswith("ffuf 80: 1 ruta(s)") for _s, t in _ffuf_hit_findings(80, rows))
+    assert _whatweb_products("PasswordField[p], Meta-Author[x], X-XSS-Protection[0], PoweredBy[y], "
+                             "Content-Language[es], Access-Control-Allow-Methods[GET], Jenkins[2.3]") == ["Jenkins"]
+
+    class _NJob:
+        fp, url, port, seeds = _fp("web", "", [80]), "http://x:80/", 80, []
+        scans = _WebScans(Path("/tmp"), serial=True)
+
+        def scan(self, cmd, timeout, report, note):
+            hit = {"template-id": "t", "info": {"name": "n", "severity": "critical"}, "matched-at": "http://x/"}
+            return report(self.fp, 0, json.dumps(hit), ""), ""
+    with _patched(_nuclei_template_args=lambda: []):
+        _fp_web_nuclei(_NJob())
+    assert [s for s, t in _NJob.fp["findings"] if t.startswith("Nuclei 80:")] == ["info", "critica"], _NJob.fp["findings"]
+
+    # WEB-16: confusión de clave con la clave pública del objetivo, no con la de jwt_tool
+    tok = "eyJhbGciOiJSUzI1NiIsImtpZCI6IjEifQ.eyJ1Ijoiam9uIn0.c2lnbmF0dXJh"
+    cmd = _jwt_findings(tok)[0][2]
+    assert "-X k -pk public.pem" in cmd and "-X i (JWKS" in cmd and "-hc kid" in cmd, cmd
 
     # fin del lote web
 

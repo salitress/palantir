@@ -1244,6 +1244,8 @@ def parse_nmap_xml(path):
                 "product": svc.get("product", ""), "version": svc.get("version", ""),
                 "extrainfo": svc.get("extrainfo", ""), "tunnel": svc.get("tunnel", ""),
                 "scripts": scripts, "banner": "",
+                # 'table' = -sV no lo identificó y el nombre sale del número de puerto (ver _table_guess)
+                "method": svc.get("method", ""), "servicefp": svc.get("servicefp", ""),
             })
         for s in host.findall("./hostscript/script"):
             hostscripts[s.get("id")] = (s.get("output") or "").strip()
@@ -1341,6 +1343,13 @@ def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, 
         else:
             gaps.append("No se probó el camino AUTENTICADO (enum de dominio credencializada y "
                         "post-explotación tras un (Pwn3d!)): aporta -u/-p (o -H) para cubrirlo.")
+    mgmt = [str(p["port"]) for p in (services or [])
+            if p.get("proto", "tcp") == "tcp" and p.get("name", "").startswith(("http", "ssl"))
+            and p["port"] not in (2869, 5357, 5985, 5986, 10243, 47001) and not is_web(p)   # UPnP/WSD y WinRM
+            and "httpapi" in (p.get("product", "") + " " + p.get("scripts", {}).get("http-server-header", "")).lower()]
+    if mgmt:
+        gaps.append(f"Puerto(s) {', '.join(mgmt)}: HTTPAPI con 404 genérico, tratado como gestión y NO analizado. "
+                    "Puede haber sitios solo por nombre: si conoces alguno, repite con --vhost <nombre> (sin --resume).")
     gaps += list(extra or [])
     if not gaps:
         return None
@@ -2350,9 +2359,10 @@ def grab_all_banners(ports, source_port=None):
     workers = 4 if TUNNEL else 16
     bto = 8.0 if TUNNEL else 3.0
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        # 'http-proxy' también recibe el HEAD: is_web() decide con ese banner si detrás hay una web.
+        # 'http-proxy' y los nombres de tabla también reciben el HEAD: is_web() decide con ese banner.
         futs = {ex.submit(grab_banner, ip, p["port"], timeout=bto,
-                          web=is_web(p) or p.get("name") == "http-proxy", source_port=source_port): p
+                          web=is_web(p) or p.get("name") == "http-proxy" or _table_guess(p),
+                          source_port=source_port): p
                 for ip, p in ip_ports}
         try:
             for f in concurrent.futures.as_completed(futs):
@@ -2382,6 +2392,28 @@ def reuse_banners_from_prev(services, prev):
 
 
 # ───────────────────────── Detección web / extensiones ─────────────────────────
+def _table_guess(p):
+    """¿Puerto TCP que -sV no identificó (nombre sacado de la tabla de nmap: 5000/'upnp', 3000/'ppp')?
+    Fuera 9100-9107: nmap no los sondea a propósito y un HEAD a una JetDirect imprime una hoja."""
+    return p.get("method") == "table" and p.get("proto", "tcp") == "tcp" and not 9100 <= p["port"] <= 9107
+
+
+def _nmap_saw_http(p):
+    """¿Las respuestas que nmap guardó sin reconocer (servicefp / fingerprint-strings) son HTTP? Solo las guarda si
+    -sV no identificó el servicio, diga lo que diga `method`: el NSE http-server-header lo pone a 'probed' con el
+    Server como producto y deja el nombre de la tabla (8088/'radan-http')."""
+    fp = re.sub(r"\nSF:", "", p.get("servicefp") or "")
+    return bool(re.search(r'"HTTP/1\\?\.[01]', fp)
+                or re.search(r"(?m)^\s*HTTP/1\.[01] \d{3}", p.get("scripts", {}).get("fingerprint-strings", "")))
+
+
+def _cert_names(p):
+    """Nombres de laboratorio del certificado TLS del puerto (CN y SAN; no el emisor)."""
+    cert = p.get("scripts", {}).get("ssl-cert", "")
+    subj = "\n".join(l for l in cert.splitlines() if l.startswith("Subject"))
+    return sorted({d.lower() for d in _DOM_RE.findall(subj)})
+
+
 def is_web(p):
     n = p["name"]
     if p["port"] in (5985, 5986, 47001):   # WinRM/WSMan: hablan HTTP pero no son web fuzzeable
@@ -2399,7 +2431,8 @@ def is_web(p):
         _title = p["scripts"].get("http-title", "").strip().lower()
         _own_app = ("location:" in _hdrs or "access-control-allow" in _hdrs
                     or (_title not in ("", "not found")))
-        if not _own_app:
+        # IIS con sitios solo por nombre: por IP da 404 genérico, pero el certificado los delata
+        if not _own_app and not _cert_names(p):
             return False
     if n.startswith("ncacn") or n == "http-rpc-epmap":
         return False
@@ -2412,6 +2445,8 @@ def is_web(p):
     if p["tunnel"] == "ssl" and (n in ("", "unknown") or "http" in n):
         return True
     if p.get("banner", "").startswith("HTTP/"):   # Nmap lo dejó unknown pero habla HTTP
+        return True
+    if p.get("proto", "tcp") == "tcp" and _nmap_saw_http(p):     # nombre de tabla, pero contestó HTTP a las sondas
         return True
     # Puerto que nmap no identificó pero en un puerto web habitual (dev servers incluidos): trátalo
     # como web para el fuzzing. nmap casi siempre fingerprintea HTTP aunque esté en un puerto raro;
@@ -2678,6 +2713,8 @@ def _ffuf_rc_problem(rc):
 
 
 _FFUF_DOWN = "el objetivo dejó de responder"
+# El de ffuf más 303 y 308: sin el 308 se perdían los directorios de Flask/Werkzeug.
+_FFUF_MC = "200-299,301,302,303,307,308,401,403,405,500"
 
 
 def _ffuf_target_problem(url, host=None, stealth=False):
@@ -2716,7 +2753,7 @@ def _ffuf_mark(outfile, cut, elapsed, maxtime):
     try:
         _ffuf_done_path(outfile).write_text(json.dumps(
             {"complete": not cut, "cut": bool(cut), "elapsed": round(float(elapsed), 1),
-             "maxtime": int(maxtime), "palantir": __version__}))
+             "maxtime": int(maxtime), "mc": _FFUF_MC, "palantir": __version__}))
     except OSError:
         pass
 
@@ -2727,7 +2764,7 @@ def _ffuf_state(outfile):
         d = json.loads(_ffuf_done_path(outfile).read_text())
     except (OSError, ValueError):
         return None
-    if not isinstance(d, dict):
+    if not isinstance(d, dict) or d.get("mc") != _FFUF_MC:     # con otros códigos: otra lista
         return None
     return "complete" if d.get("complete") else ("partial" if d.get("cut") else None)
 
@@ -2748,7 +2785,7 @@ def run_ffuf(url, wordlist, outfile, scheme, extra, stealth=False, proxy=None, f
     if maxtime is not None:
         _mt = max(1, min(_mt, int(maxtime)))
     cmd = ["ffuf", "-u", url, "-w", wordlist, "-o", str(outfile), "-of", "json",
-           "-ic", "-s", "-noninteractive"]
+           "-ic", "-s", "-noninteractive", "-mc", _FFUF_MC]
     cmd += ["-fs", str(fs)] if fs is not None else ["-ac"]
     if stealth:
         cmd += ["-t", str(_thr), "-p", "0.5-1.5", "-maxtime", str(_mt), "-H", f"User-Agent: {_STEALTH_UA}"]
@@ -2805,7 +2842,7 @@ _CATCHALL_HARD = 1000
 def _collapse_catchall_hits(hits, min_count=40, frac=0.9, keep_sample=5):
     """Un servidor mal configurado puede responder el MISMO código (500 el típico, a veces
     200/403) a casi CUALQUIER ruta inexistente: ffuf lo marca como 'hit' porque ese código está
-    en su matcher por defecto (-mc 200,204,301,302,307,401,403,405,500), y con un wordlist grande
+    en su matcher (ver _FFUF_MC), y con un wordlist grande
     quedan decenas de miles de filas de puro ruido — caso real: una caja que devolvía 500 a todo
     dejó 163 897 rutas idénticas → findings.json de 15 MB e informe ilegible (#23). Si un ÚNICO
     status domina (≥frac del total Y ≥min_count en absoluto) es un catch-all del servidor: se
@@ -3030,6 +3067,11 @@ def _ffuf_hit_findings(port, hits, max_list=5, partial=None):
                  if any(("cortada" in x and "ffuf" not in x) or "presupuesto" in x for x in partial) else "")
         out.append(("media", f"ffuf {port}: cobertura PARCIAL del fuzzing — {', '.join(partial)}; "
                              "lo que no salió podría estar en el resto del diccionario" + _hint))
+    # la fila-resumen del catch-all no es una ruta: ni se cuenta ni encabeza la lista
+    rest = [h["path"] for h in hits if h.get("catchall")]
+    hits = [h for h in hits if not h.get("catchall")]
+    if rest:
+        out.append(("info", f"ffuf {port}: {rest[0]}"))
     if not hits:
         return out
     top = sorted(hits, key=lambda h: -(h.get("length") or 0))[:max_list]
@@ -3251,10 +3293,10 @@ def _seed_urls(scheme, target, port, hits, cap=12):
     for h in hits or []:
         path = h.get("path") or ""
         st = h.get("status")
-        if not path or h.get("catchall") or path.startswith("(+") or st not in (200, 204, 301, 302, 307, 401, 403):
+        if not path or h.get("catchall") or path.startswith("(+") or st not in (200, 204, 301, 302, 303, 307, 308, 401, 403):
             continue
         redir = h.get("redir") or ""
-        is_dir = path.endswith("/") or (st in (301, 302, 307) and redir.endswith("/")
+        is_dir = path.endswith("/") or (st in (301, 302, 303, 307, 308) and redir.endswith("/")
                                         and ("/" + path.rstrip("/") + "/") in redir)
         hot = bool(_SENSITIVE_PATH_RX.search(path)) or path.strip("/").split("/")[-1].lower() in _CGI_DIR_NAMES
         if not (is_dir or hot):
@@ -3275,13 +3317,16 @@ def _vhost_sig(ip, p, host, max_bytes=65536, raw=False):
     refleja (el 403 de Apache: 'Server at <Host> Port 80') cambiaba de longitud con cada candidato y
     todos pasaban por vhosts. Solo el FQDN: quitar también la etiqueta ('a') destrozaría el cuerpo.
     `raw`: tamaño tal cual, para '-fs' (ffuf cuenta todos los bytes, por eso ahí se lee ENTERO con
-    `max_bytes` alto — ver fuzz_vhost, #10); un cuerpo cortado cuenta como `max_bytes`."""
-    st, hdrs, body = _http_get(f"{web_scheme(p)}://{ip}:{p['port']}/", host=host, max_bytes=max_bytes)
+    `max_bytes` alto — ver fuzz_vhost, #10); un cuerpo cortado cuenta como `max_bytes`.
+    Sin seguir redirects (ffuf tampoco: '-fs' es el tamaño del 30x). El Location entra en la firma: el
+    cuerpo de un 302 de nginx/IIS es el mismo vaya a donde vaya."""
+    st, hdrs, body = _http_get(f"{web_scheme(p)}://{ip}:{p['port']}/", host=host, max_bytes=max_bytes, follow=False)
     size = max_bytes if hdrs.get(":truncated") else len(body)
     if not raw:
         body = re.sub(re.escape(host), "{HOST}", body, flags=re.I)
         size = max_bytes if size >= max_bytes else len(body)
-    return (st, size, body[:200])
+    loc = re.sub(re.escape(host), "{HOST}", hdrs.get("location", ""), flags=re.I)
+    return (st, size, body[:200], loc)
 
 
 def _drop_catchall(hits, control_sig, sig_of):
@@ -3381,7 +3426,7 @@ def _dig_a_ips(out):
     return [l.strip() for l in (out or "").splitlines() if _IPV4_RX.match(l.strip())]
 
 
-def fuzz_subdomains(domain, wordlist, server=None, max_workers=20):
+def fuzz_subdomains(domain, wordlist, server=None, max_workers=20, problems=None):
     """Fuzzing REAL de subdominios por DNS — a diferencia de fuzz_vhost (que prueba si el
     MISMO IP responde a un Host: concreto, sin que el nombre tenga que existir en DNS), aquí
     se comprueba si <candidato>.<domain> RESUELVE de verdad. Encuentra subdominios que ni
@@ -3416,6 +3461,8 @@ def fuzz_subdomains(domain, wordlist, server=None, max_workers=20):
 
     crc, cips = _resolve(f"{os.urandom(6).hex()}.{domain}")
     if crc != 0:
+        if problems is not None:
+            problems.append("el DNS no respondió")
         return []
     control = (0, cips, None)
 
@@ -3510,7 +3557,7 @@ def primary_web_ports(ip, webs, hostnames=()):
             except Exception as e:
                 _dbg(f"no pude ver si :{p['port']} es un espejo", e)
                 st, hdrs = None, {}
-            locs[p["port"]] = hdrs.get("location", "") if st in (301, 302, 307, 308) else ""
+            locs[p["port"]] = hdrs.get("location", "") if st in (301, 302, 303, 307, 308) else ""
         return locs[p["port"]]
     targets = [ip] + list(hostnames)
     mirrors = _mirror_map(webs, redir, targets)
@@ -3533,17 +3580,46 @@ def fp_vhost_web(ip, webs, vhosts):
     res = _fp("vhost-web", "Fingerprint por vhost", sorted({p["port"] for p in webs}))
     if not names:
         return res
-    if not have("whatweb"):
-        res["missing"].append("whatweb")
-        return res
+    whatweb = have("whatweb")
+    if not whatweb:
+        res["missing"].append("whatweb")      # robots.txt y ficheros sensibles van igual
+    own = _vhost_ports(ip, webs, names)
     for host in names:
-        for p in webs:
+        for p in [p for p, _st in own[host]] or webs:       # si no se distingue en ninguno, todos
             url = f"{web_scheme(p)}://{ip}:{p['port']}/"
-            rc, out = run_capture(["whatweb", "-a", "3", "--header", f"Host: {host}", url], timeout=90)
-            _step(res, f"whatweb --header 'Host: {host}' {url}", rc == 0, out,
-                  note=f"fingerprint del vhost {host} (no el vhost por defecto del servidor)")
-            if rc == 0 and out.strip():
-                res["findings"].append(("info", f"{host} ({p['port']}): {out.strip()[:300]}"))
+            if whatweb:
+                rc, out = run_capture(["whatweb", "-a", "3", "--header", f"Host: {host}", url], timeout=90)
+                _step(res, f"whatweb --header 'Host: {host}' {url}", rc == 0, out,
+                      note=f"fingerprint del vhost {host} (no el vhost por defecto del servidor)")
+                if rc == 0 and out.strip():
+                    res["findings"].append(("info", f"{host} ({p['port']}): {out.strip()[:300]}"))
+                    cms = _detect_cms(out)
+                    _cms_cmd = (f"palantir {ip} --vhost {_shq(host)} --cms-scan --resume   "
+                                f"# {cms} en el vhost {host} (tiene que estar en /etc/hosts) → {_CMS_TOOL.get(cms or '')}")
+                    if cms in _CMS_TOOL and _cms_cmd not in res["next"]:
+                        res["next"].append(_cms_cmd)
+
+            # Los mismos ficheros sensibles que en el sitio por defecto, con su Host.
+            checks = (WEB_SENSITIVE["aspnet"] if _is_iis(p) else []) + WEB_SENSITIVE["any"]
+            down = False
+            for i, (path, label, rx) in enumerate(checks):
+                st, _h, body = _http_get(f"{url}{path}", host=host, follow=False)
+                down = st is None and i == 0
+                if down:
+                    break
+                if not _web_file_hit(st, body, rx):
+                    continue
+                sev = "alta" if any(k in path for k in ("web.config", ".git", ".env", "elmah", "trace", ".svn", ".hg")) else "media"
+                text = f"{host} ({p['port']}): {label} — {url}{path} (Host: {host})"
+                _step(res, f"GET {url}{path}  (Host: {host})", True, body[:400], note=label)
+                res["findings"].append((sev, text))
+                _attach_cmd(res, text, [
+                    f"git-dumper {_shq(url + '.git/')} loot_git_{_shq(host)}_{p['port']} -H {_shq('Host=' + host)}   # descarga el repo .git "
+                    "expuesto → código fuente/credenciales" if path == ".git/HEAD" else
+                    f"curl -sk -H {_shq('Host: ' + host)} {_shq(url + path)}   # lee el fichero expuesto"])
+            if down:
+                _add_gap(res, f"{host}:{p['port']}: no respondió; ficheros sensibles y robots.txt NO comprobados.")
+                continue
 
             # robots.txt CON el Host correcto: delata rutas "ocultas" del vhost sin
             # fuzzing (el robots.txt del vhost por defecto que ya mira fp_web puede
@@ -3554,7 +3630,8 @@ def fp_vhost_web(ip, webs, vhosts):
             if rst == 200 and rbody.strip():
                 _step(res, f"GET {url}robots.txt  (Host: {host})", True, rbody,
                       note=f"robots.txt del vhost {host}, no el del vhost por defecto")
-                for path in _robots_paths(rbody):
+                # sin '/' (es la raíz) y con tope: un robots largo llenaba el informe
+                for path in [x for x in _robots_paths(rbody) if x != "/"][:15]:
                     purl = url.rstrip("/") + path
                     pst, _ph, pbody = _http_get(purl, host=host, follow=False)
                     if pst in (301, 302, 307, 308) and not purl.endswith("/"):
@@ -3569,6 +3646,11 @@ def fp_vhost_web(ip, webs, vhosts):
                           f"HTTP {pst}\n{pbody[:400]}" if pbody else f"HTTP {pst}",
                           note=f"ruta de robots.txt ({host})")
                     if pst and 200 <= pst < 300 and pbody.strip():
+                        # un sitio que contesta 200 a todo: una ruta inventada da la misma página
+                        ctl = _control_path(path) + ("/" if purl.endswith("/") and not path.endswith("/") else "")
+                        cst, _ch, cbody = _http_get(url.rstrip("/") + ctl, host=host, follow=purl.endswith("/"))
+                        if cst == pst and cbody.replace(ctl.strip("/"), "") == pbody.replace(path.strip("/"), ""):
+                            continue
                         res["findings"].append(
                             ("alta", f"{host}{path} (vía robots.txt) responde {pst}: "
                                      f"{sanitize(pbody.strip())[:200]}"))
@@ -8168,7 +8250,7 @@ def fp_subdomains(domains, extra_domain):
     return res
 
 
-def fp_subdomains_active(ip, domains, extra_domain, wordlist, no_vhost_fuzz=False):
+def fp_subdomains_active(ip, domains, extra_domain, wordlist, no_vhost_fuzz=False, dns_open=False):
     """Fuzzing ACTIVO de subdominios por DNS (fuzz_subdomains) — a diferencia de fp_subdomains/
     fp_ctlogs (pasivos, dependen de un servicio externo), aquí se confirma por RESOLUCIÓN DNS
     REAL contra el dominio descubierto, con la MISMA wordlist que usa la Fase 7 para el vhost
@@ -8194,9 +8276,13 @@ def fp_subdomains_active(ip, domains, extra_domain, wordlist, no_vhost_fuzz=Fals
         # directamente al objetivo escaneado (`ip`) en vez de rendirse.
         rc_ns, out_ns = run_capture(["dig", "NS", dom, "+short"], timeout=15)
         server = None if (rc_ns == 0 and out_ns.strip()) else ip
-        hits = fuzz_subdomains(dom, wordlist, server=server)
+        why: list = []
+        hits = fuzz_subdomains(dom, wordlist, server=server, problems=why)
+        # sin 53 en el objetivo ni dominio conocido por el resolutor no hay DNS que preguntar: no es un hueco
+        if why and (dns_open or server is None):
+            _add_gap(res, f"Subdominios de {dom} sin comprobar: {why[0]}.")
         _step(res, f"fuzz DNS {dom} ({Path(wordlist).name}, @{server or 'resolutor del sistema'})",
-              bool(hits), "\n".join(f"{h['host']} -> {','.join(h['ips'])}" for h in hits),
+              bool(hits), "\n".join([f"{h['host']} -> {','.join(h['ips'])}" for h in hits] + why),
               note="subdominios confirmados por resolución DNS real (no solo porque el servidor "
                    "responda igual a cualquier Host, como el vhost fuzzing de la Fase 7)")
         # DomainDnsZones/ForestDnsZones/_msdcs resuelven SIEMPRE en un DC (particiones DNS que AD
@@ -9508,8 +9594,11 @@ _WHATWEB_PRODUCT_IGNORE = {
     "strict-transport-security", "html5", "jquery", "bootstrap", "modernizr",
     "google-analytics", "google-tag-manager", "open-graph-protocol", "viewport",
     "metagenerator", "frame", "object", "redirectlocation", "via-proxy",
-    "content-security-policy-report-only", "httpserver",
+    "content-security-policy-report-only", "httpserver", "passwordfield", "poweredby",
+    "www-authenticate",
 }
+# Nombres de plugin que en realidad son cabeceras o metadatos, no productos.
+_HEADER_PREFIXES = ("x-", "access-control-", "content-", "meta-", "cross-origin-", "referrer-", "permissions-")
 
 # Servidor web / runtime genérico: whatweb SÍ les pone versión (Apache[2.4.41],
 # PHP[8.1.2]…) así que no caen en _WHATWEB_PRODUCT_IGNORE de arriba (esa lista es
@@ -9534,7 +9623,7 @@ def _whatweb_products(whatweb_out, exclude=()):
     for m in re.finditer(r"([A-Za-z][\w.+-]*)\[[^\]]*\]", whatweb_out or ""):
         name = m.group(1)
         key = name.lower()
-        if key in _WHATWEB_PRODUCT_IGNORE or key in exclude or key in seen:
+        if key in _WHATWEB_PRODUCT_IGNORE or key.startswith(_HEADER_PREFIXES) or key in exclude or key in seen:
             continue
         seen.add(key)
         out.append(name)
@@ -9593,6 +9682,18 @@ def _html_comments(body):
             return out
         out.append(body[a + 4:b])
         i = b + 3
+
+
+# Lo que hace que un comentario merezca 'alta': credenciales, notas de desarrollo, rutas o versiones.
+_HOT_COMMENT_RX = re.compile(
+    r"(?i)passw|\bpwd\b|\bpass\b|secret|token|api[_-]?key|credential|contrase|\b(?:user(?:name)?|login)\s*[:=]|(?-i:\bTODO\b)|\btodo\s*:|fixme|"
+    r"\bhack\b|debug|backup|admin|version|\bv?\d+\.\d+(?:\.\d+)?\b|(?<![<\w])/[\w.-]+/|"
+    r"\.(?:php|aspx?|jsp|bak|old|zip|sql|conf|env|txt)\b|[A-Za-z0-9+/]{24,}")      # esto último: base64 o un hash
+
+
+def _hot_comment(c):
+    """Los condicionales de IE traen rutas y versiones de librerías públicas: no cuentan."""
+    return not c.startswith(("[if", "<![")) and bool(_HOT_COMMENT_RX.search(c))
 
 
 def _extract_emails_comments(body):
@@ -9742,6 +9843,7 @@ def _parse_katana_jsonl(out, base_host=None):
     (compat retro / tests existentes) no se filtra nada."""
     import urllib.parse
     urls, forms, params, form_details, seen = [], [], [], [], []
+    others: set = set()      # hosts hermanos: no se atacan, pero tampoco se tiran sin decirlo
     seen_fd = set()
     _base_host = (base_host or "").lower() or None
 
@@ -9752,6 +9854,8 @@ def _parse_katana_jsonl(out, base_host=None):
             h = urllib.parse.urlsplit(u).hostname
         except ValueError:
             return False
+        if h and h.lower() != _base_host:
+            others.add(h)
         return bool(h) and h.lower() == _base_host
 
     def _add_form(method, raw_action, page_url, params_list, enctype=""):
@@ -9816,7 +9920,8 @@ def _parse_katana_jsonl(out, base_host=None):
                 if xparams:
                     _add_form("POST", xu, xu, xparams)
     return {"urls": sorted(set(urls)), "forms": sorted(set(forms)),
-            "params": sorted(set(params)), "form_details": form_details, "seen": sorted(set(seen))}
+            "params": sorted(set(params)), "form_details": form_details, "seen": sorted(set(seen)),
+            "hosts": _sibling_hosts(others, [_base_host])}
 
 
 # ══════════════════════════════════════════════════════════════════════════════════════════
@@ -11047,8 +11152,11 @@ def _jwt_findings(text):
             out.append(("media", f"JWT {alg} HMAC ({preview}) — secreto crackeable offline; si lo rompes, firmas cualquier claim",
                         f"jwt_tool '{tok}' -C -d /usr/share/wordlists/rockyou.txt   # crackea el secreto HMAC (o: hashcat -m 16500)"))
         elif alg:
+            _kid = " Con 'kid': -I -hc kid -hv '<valor>' y refirma (p.ej. -S hs256 -p '<secreto>')." if "kid" in hdr else ""
             out.append(("info", f"JWT {alg} ({preview}) — revisa confusión de algoritmo y 'kid' injection",
-                        f"jwt_tool '{tok}' -X k   # key-confusion {alg}→HS256 con la clave pública; prueba también -X i (kid) / -X s"))
+                        f"jwt_tool '{tok}' -X k -pk public.pem   # key-confusion {alg}→HS256; public.pem sale del "
+                        "jwks.json o del certificado TLS (sin -pk jwt_tool firma con SU clave y no sirve). "
+                        "Otros: -X i (JWKS incrustado), -X s -ju <URL de tu JWKS>." + _kid))
     return out
 
 
@@ -11953,31 +12061,36 @@ def _policy_filter_pipeline(policy):
 
 
 def _best_login_form(form_details, forms_urls):
-    """A#5b: de entre los form_details crawleados por katana, elige el que MÁS pinta tenga de
-    login real: POST + al menos un campo 'password-ish' + un campo 'user-ish'. Cae al primero
-    con form POST si ninguno casa, y a None si no hay. Puro."""
-    pw_rx = re.compile(r"^(pass|passwd|password|pwd|psw|pw)$", re.I)
-    us_rx = re.compile(r"^(user|username|login|email|mail|name|uid|account)$", re.I)
-    best = None
+    """A#5b: el primer formulario crawleado por katana con pinta de login real: POST con un campo de
+    usuario y uno de clave (ver _login_fields); si no, uno que solo pida clave. None si no hay. Puro."""
+    only_pw = None
     for fd in form_details or []:
-        if not isinstance(fd, dict):
-            continue
-        if (fd.get("method") or "").upper() != "POST":
-            continue
-        params = [str(p) for p in (fd.get("parameters") or [])]
-        if not params:
-            continue
-        has_pw = any(pw_rx.match(p) for p in params)
-        has_us = any(us_rx.match(p) for p in params)
-        if has_pw and has_us:
-            return fd
-        if has_pw and best is None:
-            best = fd
-    if best is None and form_details:
-        best = next((fd for fd in form_details
-                     if isinstance(fd, dict) and (fd.get("method") or "").upper() == "POST"
-                     and (fd.get("parameters") or [])), None)
-    return best
+        if isinstance(fd, dict) and (fd.get("method") or "").upper() == "POST":
+            fields = _login_fields([str(p) for p in (fd.get("parameters") or [])])
+            if fields and fields[0]:
+                return fd
+            only_pw = only_pw or (fd if fields else None)
+    return only_pw
+
+
+# Por orden de preferencia: 'login' suele ser también el nombre del botón.
+_USER_FIELDS = ("username", "user", "log", "pma_username", "j_username", "user_login", "user_name", "userid",
+                "usr", "uname", "email", "mail", "login", "uid", "account", "name")
+
+
+def _login_fields(params):
+    """(campo_usuario o None, campo_clave) de un formulario de login, o None si no lo es. Uno que además confirma
+    o cambia la clave es de registro/cambio, no de login. Puro."""
+    if any(re.search(r"confirm|repeat|retype|new_?pass|pass(?:word)?_?2$|password_again|^(?:re|c)_?pass", p, re.I) for p in params):
+        return None
+    skip = re.compile(r"csrf|token|nonce|remember|submit|hint|captcha|redirect", re.I)
+    cand = [p for p in params if not skip.search(p)]
+    pw = next((p for p in cand if re.search(r"^(?:pw|psw)$|pass|pwd", p, re.I)), None)
+    rest = [p for p in cand if p != pw]
+    low = {p.lower(): p for p in reversed(rest)}
+    us = next((low[n] for n in _USER_FIELDS if n in low), None) or next(
+        (p for p in rest if re.search(r"user|login|mail", p, re.I)), None)
+    return (us, pw) if pw else None          # solo clave (phpLiteAdmin): también es un login
 
 
 def _hydra_form_string(form_detail, failure_probe=None):
@@ -12004,12 +12117,11 @@ def _hydra_form_string(form_detail, failure_probe=None):
         port = None
     port = port or (443 if pu.scheme == "https" else 80)
     ssl = pu.scheme == "https"
-    # Elige campo usuario y campo password (reusa mismas regex que _best_login_form)
-    pw_rx = re.compile(r"^(pass|passwd|password|pwd|psw|pw)$", re.I)
-    us_rx = re.compile(r"^(user|username|login|email|mail|name|uid|account)$", re.I)
+    fields = _login_fields(params)      # sin ^PASS^ no hay nada que probar
+    if not fields:
+        return None
+    us_field, pw_field = fields
     csrf_rx = _CSRF_NAME_RX   # definida en el bloque sqli_recos, reusar
-    pw_field = next((p for p in params if pw_rx.match(p)), "password")
-    us_field = next((p for p in params if us_rx.match(p)), "username")
     body_parts = []
     for p in params:
         if p == pw_field:
@@ -12024,10 +12136,10 @@ def _hydra_form_string(form_detail, failure_probe=None):
             body_parts.append(f"{p}=1")
     body = "&".join(body_parts)
     fail = failure_probe or "credenciales inválidas"
-    form_string = f"{path}:{body}:F={fail}"
+    form_string = ":".join(x.replace(":", "\\:") for x in (path, body, f"F={fail}"))   # hydra separa por ':' (JSF: 'form:user')
     return {"host": pu.hostname or "", "port": port, "ssl": ssl,
             "path": path, "body": body, "fail": fail,
-            "form_string": form_string, "fields": params}
+            "form_string": form_string, "fields": params, "user": us_field}
 
 
 def _wordlist_recos(url, forms=None, emails=None, policy=None, form_details=None,
@@ -12085,12 +12197,13 @@ def _wordlist_recos(url, forms=None, emails=None, policy=None, form_details=None
             else:
                 fail_src = " (fallo por defecto: ajusta a mano al mensaje real de la app)"
             recos.append(
-                f"hydra -L users.txt -P cewl.txt {host_arg} -s {h['port']}{ssl_arg} http-post-form "
+                f"hydra {'-L users.txt' if h['user'] else '-l x'} -P cewl.txt {host_arg} -s {h['port']}{ssl_arg} http-post-form "
                 f"{_shq(h['form_string'])}   # campos REALES del form crawleado: {_no_ctrl(', '.join(h['fields'][:6]))}"
                 f"{fail_src}{note_csrf}")
             return recos
-    # Fallback (sin form_details): mismo string que antes, basado en 'forms' (URL de página).
-    if forms:
+    # Fallback (sin form_details): mismo string que antes, basado en 'forms' (URL de página). Con los
+    # campos a la vista y sin login entre ellos no se inventa uno (sería, p. ej., el de contacto).
+    if forms and not form_details:
         import urllib.parse
         pu = urllib.parse.urlsplit(sorted(forms)[0])
         _fpath = pu.path or "/"
@@ -12572,6 +12685,7 @@ def _http_get(url, timeout=8, method="GET", host=None, follow=True, max_bytes=65
     `follow`: si False, NO sigue redirects → devuelve el 30x con su cabecera Location
     (urllib los sigue por defecto; sin esto no se puede ver que un 80 solo reenvía a su 443).
     Aun con True, un redirect fuera del objetivo no se sigue (ver _redirect_allowed).
+    La URL a la que se acabó yendo queda en la cabecera interna ':redirected'.
     `extra_headers`: cabeceras adicionales (p.ej. Origin para probar CORS) — solo LECTURA,
     nunca envía cuerpo ni cambia estado del objetivo.
     Plazo, cuerpos cortados y compresión: ver _http_body."""
@@ -12588,9 +12702,12 @@ def _http_get(url, timeout=8, method="GET", host=None, follow=True, max_bytes=65
     if extra_headers:
         headers.update(extra_headers)
 
+    followed: list = []
+
     class _SameTarget(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, hdrs, newurl):
             if follow and _redirect_allowed(url, newurl, host):
+                followed.append(newurl)
                 return super().redirect_request(req, fp, code, msg, hdrs, newurl)
             return None                                    # el 30x sube como HTTPError y se devuelve tal cual
 
@@ -12600,10 +12717,14 @@ def _http_get(url, timeout=8, method="GET", host=None, follow=True, max_bytes=65
         opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _SameTarget)
         with opener.open(req, timeout=timeout) as r:
             hdrs = _http_headers(r.headers)
+            if followed:                                   # el último: 'IP → https://IP → caja.htb' acaba en caja.htb
+                hdrs[":redirected"] = followed[-1]
             status = getattr(r, "status", None) or r.getcode()
             return status, hdrs, _http_body(r, hdrs, max_bytes, timeout).decode("latin-1", "replace")
     except urllib.error.HTTPError as e:
         hdrs = _http_headers(e.headers)
+        if followed:
+            hdrs[":redirected"] = followed[-1]
         # el cuerpo de un 4xx/5xx también cuenta (GraphQL, firma de vhost…)
         return e.code, hdrs, _http_body(e, hdrs, max_bytes, timeout).decode("latin-1", "replace")
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
@@ -12707,6 +12828,72 @@ def _control_path(path):
     dot = "." if first.startswith(".") else ""
     ext = "" if dot else os.path.splitext(first)[1]
     return f"{lead}{dot}pz{os.urandom(4).hex()}{ext}{sep}{rest}"
+
+
+def _is_ip(name):
+    return bool(re.fullmatch(r"[0-9.]+|\[?[0-9a-f]*:[0-9a-f:.]+\]?", name or "", re.I))
+
+
+def _sibling_hosts(hosts, known):
+    """De `hosts` (vistos en la web), los que son del objetivo y no se conocían: del mismo dominio base que
+    alguno de `known`; sin ningún dominio conocido, los de TLD de laboratorio. Puro."""
+    have_ = {str(k).lower() for k in known if k}
+    bases = {base_domain(k) for k in have_ if not _is_ip(k) and "." in k}
+    out = set()
+    for h in hosts or []:
+        h = (h or "").lower().rstrip(".")
+        if "." not in h or len(h) > 253 or h in have_ or _is_ip(h) or not re.fullmatch(r"[a-z0-9_.-]+", h):
+            continue
+        if (base_domain(h) in bases) if bases else bool(_DOM_RE.fullmatch(h)):
+            out.add(h)
+    return sorted(out)[:20]
+
+
+def _body_hosts(text):
+    """Hosts que nombra una página o sus cabeceras: en URLs ('http://x', '//x', y '\\/\\/x' en JSON), en correos y,
+    sueltos en el texto, solo los de TLD inequívoco ('div.box' o 'this.local' son CSS y JS)."""
+    text = (text or "").replace("\\/", "/")
+    return (re.findall(r"(?<![\w/])(?:https?:)?//([A-Za-z0-9_.-]+)", text)
+            + [m.rsplit("@", 1)[1] for m in _EMAIL_RE.findall(text)]
+            + re.findall(r"(?i)(?<![\w.-])[a-z0-9][a-z0-9.-]*\.(?:htb|thm|vl)(?![\w-])", text))
+
+
+def _vhost_ports(ip, webs, hosts):
+    """{host: [(puerto, estado HTTP)]} donde ese Host es un sitio propio: contesta distinto que un nombre inventado.
+    Un puerto que no mira el Host (un Jenkins en 8080) solo repetiría lo ya visto por IP. Estado None = no se
+    pudo comparar. Dos nombres inventados por dominio: si ya difieren entre sí la página es dinámica, y entonces
+    solo cuentan el estado y el destino del redirect."""
+    out: dict = {h: [] for h in hosts}
+    for p in webs:
+        ctl: dict = {}
+        dead = False
+        for h in out:
+            base = base_domain(h)
+            if base not in ctl and not dead:
+                ctl[base] = [_vhost_sig(ip, p, f"{os.urandom(6).hex()}.{base}") for _ in range(2)]
+                dead = ctl[base][0][0] is None          # no contesta: sin esperar un timeout por nombre
+            sig = (None,) if dead else _vhost_sig(ip, p, h)
+            if None in (sig[0], ctl.get(base, [(None,)])[0][0]):
+                out[h].append((p, None))
+                continue
+            c1, c2 = ctl[base]
+            rough = [(x[0], x[-1].split("?", 1)[0]) for x in (sig, c1, c2) if x[0] is not None]
+            if sig != c1 and (c1 == c2 or rough[0] not in rough[1:]):
+                out[h].append((p, sig[0]))
+    return out
+
+
+def _known_vhosts(ip, webs, declared, seen_in_web, skip=()):
+    """Nombres que ya se conocen, para mirarlos como vhost aunque ningún diccionario los tenga (el apex al que
+    redirige la raíz no sale de FUZZ.apex). `declared` (redirect de la raíz): entran siempre. `seen_in_web`
+    (enlaces, certificado, dominios; 20 como mucho): solo si algún puerto los distingue de un nombre inventado.
+    Devuelve [{host, status, length, known}]."""
+    done = {str(s).lower() for s in skip if s}
+    sure = [h for h in dict.fromkeys(declared) if h not in done]
+    names = sure + [h for h in dict.fromkeys(seen_in_web) if h not in done and h not in sure][:20]
+    own = {h: [st for _p, st in ports if st] for h, ports in _vhost_ports(ip, webs, names).items()}
+    return [{"host": h, "status": own[h][0] if own[h] else "-", "length": "-", "known": True}
+            for h in names if own[h] or h in sure]
 
 
 def _fp_web_probes(res, p, url, target, status_root, hdrs_root, _body_root):
@@ -12953,13 +13140,23 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
         res["findings"].append(("media", f"Web {port}: no respondió; ficheros sensibles, cabeceras, etc. NO comprobados"))
     elif _away:
         _away = sanitize(_away)
-        _add_gap(res, f"Web {port}: la raíz redirige a {_away} (otro host) y ese sitio NO está comprobado.")
-        if _host_ips(_away):
+        # un nombre de laboratorio se mira como vhost aunque no resuelva (ver _redirect_hostnames y _known_vhosts)
+        _lab = bool(_DOM_RE.fullmatch(_away))
+        _seen = ("solo se mira por cabecera Host (ficheros sensibles y rutas), sin cabeceras de seguridad, NSE ni escáneres"
+                 if _lab else "NO está comprobado")
+        _add_gap(res, f"Web {port}: la raíz redirige a {_away} (otro host) y ese sitio {_seen}.")
+        _away_ips = _host_ips(_away)
+        if _away_ips and not _lab:
             res["findings"].append(("info", f"Web {port}: la raíz redirige a {_away} (otro host): no se ha "
                                             "seguido, ese sitio NO está comprobado"))
+        elif _away_ips:       # un nombre de laboratorio que va a otra IP: o es otra máquina, o una línea vieja de /etc/hosts
+            res["findings"].append(("media", f"Web {port}: la raíz redirige a {_away}, que resuelve a "
+                                             f"{', '.join(sorted(_away_ips))} y no a {ip}: ese sitio {_seen}. "
+                                             f"Si es de esta máquina, corrige /etc/hosts y repite con --vhost {_away}"))
         else:
             res["findings"].append(("media", f"Web {port}: la raíz redirige a {_away}, que no resuelve: añade "
-                                             f"{_away} a /etc/hosts y repite sin --resume; la aplicación NO está comprobada"))
+                                             f"{_away} a /etc/hosts y repite con --vhost {_away}; mientras, ese sitio "
+                                             f"{_seen}"))
     elif status_root:
         missing_hdrs = _missing_security_headers(scheme, hdrs_root)
         _step(res, f"GET {url} (cabeceras de seguridad)", bool(missing_hdrs),
@@ -12972,6 +13169,25 @@ def fp_web_fast(ip, p, services, host, deep, hostname=None):
 
     if not _dead:
         _fp_web_probes(res, p, url, target, status_root, hdrs_root, _body_root)
+        # Con el nombre ya en /etc/hosts el redirect se sigue, pero ffuf, CORS, NSE y los escáneres
+        # siguen yendo a la IP: sin esto el segundo run salía limpio sin haber mirado el sitio.
+        _loc = hdrs_root.get(":redirected") or (hdrs_root.get("location", "")
+                                                if status_root in (301, 302, 303, 307, 308) else "")
+        if _loc and not hostname and not _away:
+            import urllib.parse
+            _dest = (urllib.parse.urlsplit(urllib.parse.urljoin(url, _loc)).hostname or "").lower()
+            if _dest and _dest != ip.lower() and not _is_ip(_dest):
+                _dest = sanitize(_dest)
+                res["redirect_host"] = _dest
+                _add_gap(res, f"Web {port}: la raíz por IP redirige a {_dest}, que solo se mira por cabecera Host: "
+                              f"CORS, NSE y escáneres van contra la IP. Repite con --vhost {_dest}.")
+                res["next"].append(f"palantir {ip} --vhost {_shq(_dest)} --resume   # analiza el sitio al que redirige")
+        _named = _sibling_hosts(_body_hosts((_body_root or "") + "\n" + "\n".join(
+            str(v) for k, v in hdrs_root.items() if not k.startswith(":"))), [hostname, ip])
+        if _named:
+            res["web_hosts"] = _named
+        if _new := [h for h in _named if h not in (_away, res.get("redirect_host"))]:      # ese ya se ha dicho
+            res["findings"].append(("info", f"Web {port}: la propia web nombra otros hosts: {', '.join(_new)}"))
 
     # Los escáneres LENTOS y opt-in (nikto/nuclei/wpscan/joomscan/katana) NO corren
     # aquí — van aparte, en 2.º plano (ver footprint_web_slow() en run_one). Si están APAGADOS, al menos dejamos la
@@ -13739,8 +13955,8 @@ def _fp_web_nuclei(job):
     def _report(res, rc, out, why):
         hits, stats = _nuclei_summary(out), _nuclei_stats(out)
         if hits:
-            res["findings"].append((hits[0]["sev"],
-                f"Nuclei {port}: {len(hits)} hallazgo(s) de plantilla (peor: {hits[0]['raw']}) — detalle en los pasos"))
+            res["findings"].append(("info",      # solo el recuento: cada uno va debajo con su severidad
+                f"Nuclei {port}: {len(hits)} hallazgo(s) de plantilla — detalle en los pasos"))
             for h in hits[:25]:
                 res["findings"].append((h["sev"],
                     f"Nuclei {port}: [{h['raw']}] {h['id']}{(' — ' + h['name']) if h['name'] else ''} ({h['at']})"))
@@ -13945,6 +14161,11 @@ def _crawl_analyze(job, crawled, ip, hostname, chrome, did_headless):
     """Segunda vuelta sobre lo crawleado (GETs de solo lectura): correos, comentarios, parámetros y
     candidatos a inyección. Escribe en el footprint privado del escáner."""
     res, url, port = job.fp, job.url, job.port
+    if crawled.get("hosts"):
+        _names = ",".join(crawled["hosts"])
+        _kh = f"Katana {port}: la web nombra otros hosts: {_names.replace(',', ', ')}"
+        res["findings"].append(("info", _kh))
+        _attach_cmd(res, _kh, [f"palantir {ip} --vhost-names {_shq(_names)} --resume   # los analiza como vhost, con fuzzing"])
     # katana no guarda el body (-or -ob: una página pequeña ya pesaba
     # 585KB de JSON sin esto) así que para emails/comentarios HTML hay
     # que re-pedir las URLs descubiertas (acotado a 40) y pasarles regex
@@ -13969,10 +14190,14 @@ def _crawl_analyze(job, crawled, ip, hostname, chrome, did_headless):
     if all_emails:
         res["findings"].append(
             ("media", f"Katana {port}: email(s) crawleados — {', '.join(sorted(all_emails)[:10])}"))
-    if all_comments:
-        res["findings"].append(
-            ("alta", f"Katana {port}: {len(all_comments)} comentario(s) HTML — " +
-                     "; ".join(f"{u}: {sanitize(c)[:150]}" for u, c in all_comments[:5])))
+    hot = [(u, c) for u, c in all_comments if _hot_comment(c)]
+    for sev, label, group in (("alta", "comentario(s) HTML", hot),
+                              ("info", "comentario(s) HTML sin nada llamativo",
+                               [x for x in all_comments if x not in hot])):
+        if group:
+            res["findings"].append(
+                (sev, f"Katana {port}: {len(group)} {label} — " +
+                      "; ".join(f"{u}: {sanitize(c)[:150]}" for u, c in group[:5])))
     # Con el crawl ya hecho, el siguiente paso natural NO es rockyou genérica: es construir
     # una wordlist A MEDIDA con lo que el propio sitio acaba de destapar (CeWL raspa sus
     # palabras; Username Anarchy/CUPP perfilan usuario/contraseña) y cerrar con hydra contra
@@ -15543,7 +15768,7 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
         out.append(_f_ctlogs.result())
         out.append(_f_subs.result())
         out.append(fp_subdomains_active(ip, domains, extra_domain, vhost_wordlist or DNS_WORDLIST,
-                                        no_vhost_fuzz=no_vhost_fuzz))
+                                        no_vhost_fuzz=no_vhost_fuzz, dns_open="dns" in buckets))
         out.append(_f_wb.result())
         out.append(fp_dns_nameservers(domains, extra_domain, dc_ip=ip, dns_open="dns" in buckets))
     # kerberos se procesa EL ÚLTIMO a propósito (no por número de puerto, que lo pondría
@@ -28185,6 +28410,32 @@ def _carry_web_findings(footprints, prev_footprints):
                     _attach_cmd(fpr, text, (old.get("_cmd_for") or {}).get(text) or [])
 
 
+def _note_other_host(fpr, old, host, fuzz_on):
+    """(--resume con otro --vhost) Lo web se ha repetido contra `host`, pero parte sigue siendo de un run hecho contra
+    otro. Se dice qué, y se guarda en el propio footprint ({qué: host}) para que el siguiente --resume no lo olvide."""
+    was = _web_footprint_host(old)
+    if not host or was is None or _web_footprint_host(fpr) != host:
+        return
+    now = {"nikto": NIKTO, "nuclei": NUCLEI, "katana": CRAWL}
+    kept = ["scripts NSE http-*"] + [label for tool, label in _WEB_TOOLS.items() if not now.get(tool, CMS_SCAN)
+                                     and any(_tool_part(fpr, tool)[k] for k in ("findings", "steps"))]
+    if not fuzz_on and any(str(t).startswith("ffuf ") for _s, t in fpr["findings"]):
+        kept.append("ffuf")
+    prev = old.get("other_host") or {}
+    stale = {k: h for k in kept if (h := prev.get(k, was)) != host}
+    if stale:
+        fpr["other_host"] = stale
+        _add_gap(fpr, f"Web {fpr['ports'][0]}: " + "; ".join(
+            f"{', '.join(k for k in stale if stale[k] == h)}: hecho contra {h}" for h in dict.fromkeys(stale.values()))
+            + f", NO contra {host}.")
+
+
+def _web_footprint_host(fp):
+    """Contra qué host se hizo un footprint web ('Web http://HOST:80'), o None."""
+    m = re.match(r"Web https?://(.+):\d+$", str(fp.get("title") or ""))
+    return m.group(1) if m else None
+
+
 def _whatweb_from_footprints(footprints):
     """{puerto: salida de whatweb} de los footprints web recargados con --resume: sin ella el fuzzing
     adivinaba las extensiones a ciegas."""
@@ -29347,8 +29598,8 @@ def _hosts_has(domain, text, ip=None):
     pero con una IP VIEJA (de un engagement/run anterior contra la misma caja, o tras un
     cambio de IP del lab) no cuenta como "está" — antes _maybe_add_krb5_hosts_entry daba la
     entrada por buena igualmente y el krb5.conf del reintento Kerberos apuntaba al KDC
-    equivocado, en silencio. Sin `ip` (comportamiento por defecto, usado por maybe_add_hosts
-    para no reabrir ese flujo aquí) se ignora la IP, igual que antes. Puro → testeable sin red."""
+    equivocado, en silencio. Sin `ip` se ignora la IP (maybe_add_hosts mira la que manda con
+    _hosts_first_ip). Puro → testeable sin red."""
     dl = domain.lower()
     for line in text.splitlines():
         toks = line.split("#", 1)[0].split()   # fuera el comentario; IP + hostnames
@@ -29356,6 +29607,15 @@ def _hosts_has(domain, text, ip=None):
             if ip is None or toks[0] == ip:
                 return True
     return False
+
+
+def _hosts_first_ip(domain, text, v6):
+    """IP de la PRIMERA línea de /etc/hosts (misma familia) que nombra `domain`, que es la que manda."""
+    for line in text.splitlines():
+        toks = line.split("#", 1)[0].split()
+        if len(toks) >= 2 and (":" in toks[0]) == v6 and domain.lower() in (t.lower() for t in toks[1:]):
+            return toks[0]
+    return None
 
 
 def maybe_add_hosts(ip, domains, args):
@@ -29369,8 +29629,18 @@ def maybe_add_hosts(ip, domains, args):
         current = hosts.read_text()
     except OSError:
         return
-    present = [d for d in domains if _hosts_has(d, current)]
-    missing = [d for d in domains if d not in present]
+    known = [d for d in domains if _hosts_has(d, current)]
+    stale = {d: old for d in known if (old := _hosts_first_ip(d, current, ":" in ip)) not in (None, ip)}
+    told = args.__dict__.setdefault("_hosts_stale", set())       # se llama varias veces por objetivo: se avisa una
+    new_stale = {d: old for d, old in stale.items() if (ip, d) not in told}
+    told.update((ip, d) for d in stale)
+    for old in dict.fromkeys(new_stale.values()):
+        # el dominio AD a secas puede apuntar con razón a otro equipo (el DC): se avisa, no se toca
+        warn(f"(/etc/hosts) «{' '.join(d for d in new_stale if new_stale[d] == old)}» apunta a {old}, NO al objetivo {ip}. "
+             f"Si es la IP antigua de esta máquina, cámbiala por {ip} en esa línea (añadir otra detrás no sirve: "
+             "manda la primera).")
+    present = [d for d in known if d not in stale]
+    missing = [d for d in domains if d not in known]
     if not missing:
         if present:   # ya estaban todas: dilo en vez de callar, para que se vea que se comprobó
             info(f"(/etc/hosts) ya está: «{ip} {' '.join(present)}» — no hace falta añadir nada.")
@@ -30715,6 +30985,13 @@ def run_one(ip, name, args, folder=None):
     # siquiera lo hacía: footprinteaba (y, peor, le lanzaba nikto/nuclei/wpscan/katana
     # a) CADA puerto espejo por separado — el mismo sitio, hasta 2-4 veces.
     webs = [p for p in services if is_web(p)]
+    if webs and extra_dom:        # una entrada vieja en /etc/hosts manda todo lo que va por nombre a otra máquina
+        _ips = _host_ips(extra_dom)
+        if _ips and ip not in _ips:
+            _msg = (f"'{extra_dom}' resuelve a {', '.join(sorted(_ips))} y no al objetivo {ip} (¿entrada vieja en "
+                    "/etc/hosts?): lo web hecho por nombre NO es de este objetivo.")
+            warn(_msg)
+            scan_gaps.append(("media", _msg))
     _web_targets = [h for h in (name, getattr(args, "vhost", None)) if h]
     webs_fp, web_mirrors, _redirect_hosts = primary_web_ports(ip, webs, _web_targets) if webs else (webs, {}, [])
     for _mp, _tgt in web_mirrors.items():
@@ -30914,6 +31191,41 @@ def run_one(ip, name, args, folder=None):
         whatweb_cache = _whatweb_from_footprints(footprints)
         footprint_ok = "footprint" in prev_phases
         footprint_partial = not footprint_ok
+        # Mismo escaneo pero otro nombre (--vhost): lo web se hizo contra otro sitio y se repite; el resto se reutiliza.
+        # Sin nombre ahora no: se perdería lo ya mirado por nombre a cambio de lo de la IP.
+        _other = {f["ports"][0]: f for f in footprints if f.get("proto") == "web" and f.get("ports")
+                  and extra_dom and _web_footprint_host(f) not in (None, extra_dom)}
+        # Y un puerto web sin sección (una versión anterior no lo reconocía como web) se hace ahora.
+        _done = {f["ports"][0] for f in footprints if f.get("proto") == "web" and f.get("ports")}
+        for p in [p for p in webs_fp if p["port"] in _other or p["port"] not in _done]:
+            old = _other.get(p["port"])
+            res = None
+            if not _fp_off:
+                try:
+                    res, _ww = fp_web_fast(ip, p, services, host, args.aggressive, hostname=extra_dom)
+                except Exception as e:
+                    _phase_fail("footprinting web", e, base)
+            if old is not None and (res is None or res.get("failed")):
+                scan_gaps.append(("media", f"Web {p['port']}: lo que se muestra se hizo contra {_web_footprint_host(old)}, "
+                                           f"NO contra {extra_dom}."))
+            if res is None or old is not None and res.get("failed"):
+                continue
+            res["phase"] = "footprint"
+            _web_banner_cves([res], {p["port"]: _ww})
+            if old is None:
+                footprints.append(res)
+                if res.get("failed"):                    # que el siguiente --resume lo reintente
+                    footprint_ok, footprint_partial = False, True
+            else:
+                _carry_web_findings([res], [old])
+                _note_other_host(res, old, extra_dom, fuzz_on)
+                footprints[footprints.index(old)] = res
+            whatweb_cache[p["port"]] = _ww
+        for port, old in _other.items():
+            if port in web_mirrors:      # con el nombre se ve que es el mismo sitio que otro puerto: «repite con --vhost» ya no vale
+                for k in ("gaps", "findings", "next"):
+                    old[k] = [x for x in old.get(k, []) if f"redirige a {extra_dom}" not in str(x)
+                              and f"--vhost {_shq(extra_dom)} --resume" not in str(x)]
     elif not _fp_off:
         try:
             footprints, whatweb_cache = footprint_services(ip, services, host, extra_dom, args.aggressive, webs_fp,
@@ -30923,6 +31235,8 @@ def run_one(ip, name, args, folder=None):
                                                             explicit_domain=getattr(args, "domain", None))
             for f in footprints:
                 f["phase"] = "footprint"
+            # sin depender de escáneres opt-in; solo recién calculado (lo reutilizado ya lo trae)
+            _web_banner_cves(footprints, whatweb_cache)
             if resume_reuse_ok:   # lo que falla ahora pero salió bien la otra vez se conserva
                 whatweb_cache = _whatweb_or_prev(whatweb_cache)
                 _ok_prev = {(f["proto"], tuple(f["ports"])): f for f in _prev_footprint_phase() if not f.get("failed")}
@@ -30932,6 +31246,10 @@ def run_one(ip, name, args, folder=None):
                               for f in footprints]
             if resume_reuse_ok:
                 _carry_web_findings(footprints, _prev_footprint_phase())
+                for old in _prev_footprint_phase():
+                    for f in footprints:
+                        if f["proto"] == old["proto"] == "web" and f["ports"] == old["ports"]:
+                            _note_other_host(f, old, extra_dom, fuzz_on)
             footprint_partial = any(f.get("failed") for f in footprints)
             footprint_ok = not footprint_partial
         except Exception as e:
@@ -30939,11 +31257,11 @@ def run_one(ip, name, args, folder=None):
             if resume_reuse_ok:
                 footprints = _prev_footprint_phase()
                 footprint_partial = bool(footprints)
+            else:
+                _web_banner_cves(footprints, whatweb_cache)     # la web ya estaba hecha cuando falló otra cosa
 
     will_slow_web = bool(webs_fp) and (NIKTO or NUCLEI or CMS_SCAN or CRAWL) \
         and any(f["proto"] == "web" for f in footprints)
-    if will_slow_web:
-        _web_banner_cves(footprints, whatweb_cache)
 
     try:
         _launch_web()
@@ -31203,8 +31521,16 @@ def run_one(ip, name, args, folder=None):
     # Fase 5 web (ver primary_web_ports/_redirect_hostnames, calculado antes del footprint) —
     # mismo tratamiento que los demás orígenes de esta lista: entra a /etc/hosts y a la Fase 7
     # (vhost fuzzing lo prueba como Host:, además del diccionario genérico).
+    # Más los que resuelven al propio objetivo ('medtech.com'), aunque el TLD no sea de laboratorio.
+    _redirect_hosts = sorted(set(_redirect_hosts) | {f["redirect_host"] for f in footprints if f.get("redirect_host")})
     if _redirect_hosts:
         domains = sorted(set(domains) | set(_redirect_hosts))
+    # Nombres que dice la propia web (enlaces, cabeceras); con dominio conocido, solo los suyos.
+    _bases = {base_domain(d) for d in domains if not _is_ip(d)}
+    _web_named = sorted({h for f in footprints for h in f.get("web_hosts", [])
+                         if not _bases or base_domain(h) in _bases})
+    if _web_named:
+        domains = sorted(set(domains) | set(_web_named))
     # Identidad sacada de la salida de nxc del footprint (name:HOST / domain:DOM) — para hosts
     # sin 445/LDAP/DNS (p. ej. SQL01, solo 139) es la ÚNICA fuente de su hostname/dominio, que
     # si no sale resaltada por todo el informe pero nunca como identidad del objetivo. Se añade
@@ -31563,6 +31889,27 @@ def run_one(ip, name, args, folder=None):
         if scans.serial:
             _finish_web()
 
+        def _crawl_hosts():
+            return sorted({h for j in scans.jobs if j.result for h in j.crawled.get("hosts", [])})
+
+        def _add_known_vhosts(declared, seen):
+            if args.no_vhost_fuzz:       # bug bounty: los demás nombres del dominio pueden estar fuera de alcance
+                seen = []
+            with scans.live():
+                got = _known_vhosts(ip, webs_fuzz, declared, seen,
+                                    skip={h["host"] for _, hits in vhosts for h in hits} | {extra_dom, *_web_targets})
+            for h in got:
+                _add_vhosts(vhosts, base_domain(h["host"]), [h])
+                new_vhost_hosts.add(h["host"])
+                info(f"Vhost conocido sin diccionario: {h['host']} → se analiza por cabecera Host")
+            return [h["host"] for h in got]
+
+        # Nombres ya conocidos (redirect, enlaces, certificado, dominios): se miran como vhost, haya o no fuzzing.
+        if any(f["proto"] == "web" for f in footprints):
+            _add_known_vhosts(_redirect_hosts, _web_named + _crawl_hosts() + [n for p in webs_fuzz for n in _cert_names(p)]
+                              + [d for d in domains if d not in passive_subs])
+        vhost_findings: list = []   # hallazgos de la Fase 7b; van a la sección de vhosts
+
         if fuzz_on:
 
             def _vhost_noted(p, dom, wordlist):
@@ -31632,19 +31979,36 @@ def run_one(ip, name, args, folder=None):
                             else:
                                 info(f"{tag} ({dom}) — sin vhosts.")
                         _write_report(preliminary=True, quiet=True)   # informe en vivo: crece con cada dominio de vhost
+            elif webs_fuzz and not vhost_names and not args.no_vhost_fuzz:
+                scan_gaps.append("Vhosts sin probar: no se conoce ningún dominio (usa --vhost DOMINIO).")
 
             # Fase 7b — fuzzing de DIRECTORIOS por cada vhost concreto descubierto (no solo
             # el vhost por defecto que vio la Fase 6): en labs de Virtual Hosts cada FQDN
             # sirve un árbol distinto. Se conecta a la IP con Host: <vhost> (no depende de
             # DNS). Acotado a 6 vhosts para no disparar el tiempo.
-            vh_fqdns = sorted({h["host"] for _, hits in vhosts for h in hits})
+            vh_fqdns = sorted({h["host"] for _, hits in vhosts for h in hits}
+                              - ({extra_dom} if _resolves(extra_dom) else set()))      # ese ya lo hizo la Fase 6
+            # El tope es para los del diccionario: los que ya se conocían van siempre (6 como mucho) y no les quitan sitio.
+            _vh_known = list(dict.fromkeys(h["host"] for _, hits in vhosts for h in hits if h.get("known")))
+            _vh_found = set(vh_fqdns) - set(_vh_known)
+            _vh_skip = (_vh_found if len(_vh_found) > 6 else set()) | set(_vh_known[6:]) & set(vh_fqdns)
+            if wls and _vh_skip:
+                info(f"Fase 7b — {len(vh_fqdns)} vhosts (>6): me salto el fuzzing de directorios de {len(_vh_skip)} para no dispararme")
+                scan_gaps.append(f"Fase 7b omitida en {len(_vh_skip)} vhosts (>6): sus directorios NO se fuzzearon.")
+                vh_fqdns = [h for h in vh_fqdns if h not in _vh_skip]
             _FUZZ_STOP.clear()   # el Ctrl-C de la Fase 6 cortó SOLO aquel fuzzing: sin esto fuzz_dirs sale al instante y 7b dice "sin resultados"
-            if wls and vh_fqdns and len(vh_fqdns) <= 6:
+            if wls and vh_fqdns:
                 phase(f"Fase 7b — fuzzing de directorios por vhost ({len(vh_fqdns)} nombre/s, Host: por cabecera)",
                       "cada vhost puede servir un árbol de directorios distinto; la Fase 6 solo vio el vhost por defecto del servidor")
+                with scans.live():
+                    _own = _vhost_ports(ip, webs_fuzz, vh_fqdns)
                 for fqdn in vh_fqdns:
-                    for p in webs_fuzz:
-                        exts = ext if ext is not None else guess_extensions(p, whatweb_cache.get(p["port"], ""))
+                    for p in [p for p, _st in _own[fqdn]] or webs_fuzz:   # donde no mira el Host repetiría la Fase 6
+                        # su tecnología puede no ser la del sitio por defecto: cabeceras, cookies y enlaces propios
+                        _vh, _vb = _http_get(f"{web_scheme(p)}://{ip}:{p['port']}/", host=fqdn, follow=False)[1:]
+                        _hints = [f"{k}: {v}" for k, v in _vh.items()] + re.findall(r"\.(?:php|jsp)\b", _vb)
+                        exts = ext if ext is not None else guess_extensions(
+                            p, " ".join([whatweb_cache.get(p["port"], ""), *_hints]))
                         tag = f"{web_scheme(p)}://{fqdn}:{p['port']} (Host:)"
                         _p7 = []
                         with scans.live():
@@ -31654,6 +32018,24 @@ def run_one(ip, name, args, folder=None):
                             warn(f"{tag} — fuzzing PARCIAL ({', '.join(_p7)})")
                             scan_gaps.append(("media", f"Fuzzing del vhost {fqdn}:{p['port']} PARCIAL — {', '.join(_p7)}."))
                         if hits:
+                            _cgi_hits = []
+                            _dirs = _cgi_dirs_from_hits(hits)
+                            _cwl = _cgi_wordlist(webdir, None if args.stealth else WORDLIST_FALLBACK) if _dirs else None
+                            for d in _dirs if _cwl else []:
+                                _cp7: list = []
+                                with scans.live():
+                                    _cgi_hits += fuzz_dirs(
+                                        ip, p, [_cwl], _CGI_EXT_WINDOWS if _target_is_windows(services, host) else _CGI_EXT_LINUX,
+                                        webdir, stealth=args.stealth, proxy=args.proxy, host_header=fqdn, subpath=d,
+                                        recursion=False, partial=_cp7)
+                                if _cp7:
+                                    scan_gaps.append(("media", f"Fuzzing de {fqdn}:{p['port']}/{d} PARCIAL — {', '.join(_cp7)}."))
+                            hits = hits + [h for h in _cgi_hits if h not in hits]
+                            vhost_findings += [(s, f"{fqdn} — {t}", [_ffuf_backup_cmd(
+                                p["port"], hits, f"{web_scheme(p)}://{fqdn}:{p['port']}/")] if "copias de respaldo" in t else [])
+                                for s, t in _ffuf_hit_findings(p["port"], hits)]
+                            vhost_findings += [(s, f"{fqdn} — {t}", c) for s, t, c in _cgi_findings(
+                                ip, p["port"], web_scheme(p), fqdn, _cgi_scripts_from_hits(hits))]
                             web_hits[f"{fqdn}:{p['port']}"] = hits
                             _write_report(preliminary=True, quiet=True)
                             good(f"{tag} — {len(hits)} rutas:")
@@ -31661,9 +32043,6 @@ def run_one(ip, name, args, folder=None):
                                 print(f"    {C_GREEN}{h['status']}{C_RESET} /{h['path']}  ({h['length']} b)")
                         elif not _p7:
                             info(f"{tag} — sin resultados.")
-            elif wls and len(vh_fqdns) > 6:
-                info(f"Fase 7b — {len(vh_fqdns)} vhosts (>6): me salto el fuzzing de directorios por vhost para no dispararme")
-                scan_gaps.append(f"Fase 7b omitida: {len(vh_fqdns)} vhosts (>6), sus directorios NO se fuzzearon.")
         elif not args.no_fuzz and webs and not shutil.which("ffuf"):
             warn("ffuf no está instalado: me salto el fuzzing web.")
         elif not args.no_fuzz and not webs:
@@ -31686,8 +32065,38 @@ def run_one(ip, name, args, folder=None):
             vw = fp_vhost_web(ip, webs_fuzz, vhosts)
             render_footprint([vw])
             footprints.append(vw)
+        _vfp = next((f for f in footprints if f.get("proto") == "vhost-web"), None)
+        if _vfp is not None and vhost_findings:
+            # con --resume la sección trae los de la otra vez: los de ffuf de ese vhost y puerto se sustituyen
+            _new = tuple({m.group() for _s, t, _c in vhost_findings if (m := re.match(r".+? — ffuf \d+:", t))})
+            _vfp["findings"] = [x for x in _vfp["findings"] if not (_new and str(x[1]).startswith(_new))]
+            for sev, text, cmds in vhost_findings:
+                if (sev, text) not in _vfp["findings"]:
+                    _vfp["findings"].append((sev, text))
+                    _attach_cmd(_vfp, text, cmds)
 
         _finish_web()
+        # A la vez que el resto, katana acaba después de la Fase 7: lo que ha nombrado se mira ahora.
+        _late = _add_known_vhosts([], _crawl_hosts())
+        if _late:
+            maybe_add_hosts(ip, _late, args)
+            vw = fp_vhost_web(ip, webs_fuzz, [("", [{"host": h}]) for h in _late])
+            render_footprint([vw])
+            if _vfp is None:
+                footprints.append(vw)
+            else:
+                for k in ("steps", "findings", "next", "missing"):
+                    _vfp[k] += [x for x in vw[k] if x not in _vfp[k]]
+                _vfp.setdefault("_cmd_for", {}).update(vw.get("_cmd_for") or {})
+                for g in vw.get("gaps", []):
+                    _add_gap(_vfp, g)
+            if fuzz_on:
+                scan_gaps.append(f"Sin fuzzing de directorios en {', '.join(_late)} (los nombró katana al final): repite con "
+                                 f"--vhost-names {','.join(_late)} --resume.")
+        _vh_all = sorted({h["host"] for _, hits in vhosts for h in hits} - {extra_dom})
+        if _vh_all and (NIKTO or NUCLEI or CMS_SCAN or CRAWL):
+            scan_gaps.append(f"Los escáneres web opt-in no se lanzan contra los vhosts ({', '.join(_vh_all[:6])}): "
+                             "repite con --vhost <nombre>.")
         render_quick_wins(quick_wins(footprints, vulns))   # lo más accionable, al final y bien visible
         _check_abort()   # el fuzzing se traga el Ctrl-C: que un run abortado no conste como completo
         completed = True
