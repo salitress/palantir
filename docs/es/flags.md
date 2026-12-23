@@ -42,7 +42,7 @@
 | `--vhost-names LISTA` | Vhosts YA CONOCIDOS, separados por coma. |
 | `--vhost-wordlist FICHERO` | Wordlist de subdominios para el vhost fuzzing. |
 | `--no-vhost-fuzz` | Salta SOLO la Fase 7 (adivinar subdominios); mantiene la Fase 6. |
-| `--nikto` / `--cms-scan` / `--crawl` / `--nuclei` | Escáneres web lentos, opt-in. Corren **en segundo plano** mientras sigue el resto (Fase 5e); `--nuclei` y `--crawl`, cuando ffuf acaba en ese puerto, también sobre los directorios que descubrió. Ninguno prueba contraseñas por defecto: eso queda sugerido. |
+| `--nikto` / `--cms-scan` / `--crawl` / `--nuclei` | Escáneres web lentos, opt-in. Corren **en segundo plano** mientras sigue el resto (Fase 5e); `--nuclei` y `--crawl`, cuando ffuf acaba en ese puerto, también sobre los directorios que descubrió. Ninguno prueba contraseñas por defecto: eso queda sugerido. Las plantillas OAST de `nuclei` contactan con los servidores `interactsh` de ProjectDiscovery. |
 | `--web-sequential` | Los cuatro de uno en uno y **después** del fuzzing, en vez de hasta 3 a la vez en segundo plano. Para un objetivo frágil. Con `--stealth` y `--tunnel` ya es así. [más](#--web-sequential) |
 
 ## Credenciales

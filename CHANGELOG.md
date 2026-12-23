@@ -6,10 +6,28 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.39.0] - 2026-12-23
+
+Los escáneres web lentos corren en segundo plano mientras sigue el resto, y una tanda larga de arreglos para que
+lo que no se pudo comprobar no se lea como limpio. Flag nuevo: `--web-sequential`.
+
+### Added
+
+- **Escáneres web en segundo plano**: `nikto` y el de CMS arrancan al empezar la Fase 5; `nuclei` y `katana`, cuando
+  `ffuf` acaba en ese puerto. En un laboratorio local con listas reducidas: de 92 a 41 s con 2 puertos web; con uno
+  solo se gana poco, porque el total lo marca `nikto`.
+- Se siguen en vivo desde otra terminal con `tail -F <outdir>/<ip>/web/*.log`; lo que encuentran entra en el informe.
+- `--web-sequential`: de uno en uno y después de `ffuf`, para objetivos frágiles. Con `--stealth` y `--tunnel` ya es así.
+- `--resume` reutiliza cada escáner que terminó y repite el que quedó a medias.
+- WPScan: los backups de `wp-config.php` y los volcados de base de datos accesibles salen como hallazgo. Nikto: los
+  ítems más interesantes, no solo cuántos hay.
 
 ### Cambios de comportamiento
 
+- `nikto` ya no prueba contraseñas por defecto ni hace PUT/DELETE, y `nuclei` deja fuera las plantillas de DoS, fuzzing,
+  fuerza bruta y contraseñas por defecto. Las pruebas de contraseñas y la de PUT/DELETE quedan como comandos manuales.
+- Un escáner web cortado, fallido o con la web saturada sale como **PARCIAL** o «no se pudo comprobar».
+- Ctrl-C durante `ffuf` corta solo `ffuf`; mientras se espera a los escáneres, los corta y conserva lo que llevaban.
 - `--diff` con un escaneo nuevo incompleto avisa del motivo y dice «no comprobado o ya no detectado», no «resuelto».
 - `~/.palantirrc` mal escrito: palantir se para e indica la línea (antes ignoraba el resto en silencio). Un `#`
   entre comillas o pegado a una palabra ya no es un comentario.

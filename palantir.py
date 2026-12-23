@@ -173,7 +173,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.38.0"
+__version__ = "2.39.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -12650,9 +12650,11 @@ class _WebScans:
                 for j in self._parts(f["ports"][0]):
                     if j.result:
                         _merge_tool(f, j.tool, *j.result)
-                    elif j.t0:
-                        _merge_tool(f, j.tool, j.partial("en curso"), "en curso")
-                        f["findings"].append(("info", f"{_WEB_TOOLS[j.tool]} {j.port}: en curso — resultado provisional"))
+                    else:                       # como hueco: si el run muere aquí, --resume no lo da por comprobado
+                        part, gap = (j.partial("en curso"), "PARCIAL (en curso al guardar este informe) — resultado provisional") \
+                            if j.t0 else (_fp("web", "", [j.port]), "NO se lanzó todavía (en cola al guardar este informe)")
+                        part["findings"].append(("media", f"{_WEB_TOOLS[j.tool]} {j.port}: {gap}"))
+                        _merge_tool(f, j.tool, part, gap)
             out.append(f)
         return out
 
@@ -12677,12 +12679,17 @@ class _WebScans:
                     _merge_extra_identities(str(base), emails, label=f"web@{ip}:{j.port}")
 
 
+# Lo que --crawl deja sin el prefijo «Katana N:»: para reconocerlo en un findings.json anterior a la 2.39 (sin by_tool).
+_CRAWL_EXTRA_RE = re.compile(r"(?:HTTP methods|Upload form|(?:IDOR|CmdI|SSTI|SSRF) candidates) \d+:|Web \d+ \(JS\):|LFI → php\.ini|Cloud storage detectado")
+
+
 def _tool_part(fp, tool):
     """Lo que `tool` aportó a un footprint web, en la forma de otro footprint: así un --resume lo conserva entero, y
     si se repite se SUSTITUYE en vez de duplicarse. `by_tool` ({herramienta: textos de hallazgos y de siguientes
     pasos}) se guarda en findings.json; en uno anterior a esa marca, los hallazgos se reconocen por su prefijo."""
     mark = (fp.get("by_tool") or {}).get(tool)
-    texts = mark["findings"] if mark else [t for _s, t in fp["findings"] if str(t).startswith(_WEB_TOOLS[tool] + " ")]
+    texts = mark["findings"] if mark else [t for _s, t in fp["findings"] if str(t).startswith(_WEB_TOOLS[tool] + " ")
+                                                 or (tool == "katana" and _CRAWL_EXTRA_RE.match(str(t)))]
     return {"findings": [tuple(x) for x in fp["findings"] if x[1] in texts],
             "next": [n for n in fp["next"] if mark and n in mark["next"]],
             "steps": [st for st in fp["steps"] if str(st.get("cmd", "")).split(" ", 1)[0] == tool],
@@ -12705,14 +12712,17 @@ def _put_tool(fp, tool, src):
 
 
 def _merge_tool(fp, tool, src, gap):
-    """_put_tool, salvo que este intento quedara a medias SIN sacar nada: entonces se conserva lo que hubiera de un
-    run anterior, y se dice que es de antes."""
+    """_put_tool, salvo que este intento quedara a medias: entonces no se lleva por delante lo de un run anterior que
+    terminó entero, ni lo de ninguno si este no sacó nada. Se dice cuál es de antes."""
     def _real(part):
         return [x for x in part["findings"] if not _WEB_GAP_RE.match(x[1]) and "de un run ANTERIOR" not in x[1]]
-    if gap and not _real(src):
-        old = _tool_part(fp, tool)
-        if _real(old):
-            note = ("info", f"{_WEB_TOOLS[tool]} {fp['ports'][0]}: este intento no dio resultados; los de arriba son de un run ANTERIOR")
+    if gap:
+        old, new = _tool_part(fp, tool), _real(src)
+        whole = not any(_WEB_GAP_RE.match(t) for _s, t in old["findings"]) \
+            or any("de un run ANTERIOR" in t for _s, t in old["findings"])
+        if _real(old) and (whole or not new):
+            note = ("info", f"{_WEB_TOOLS[tool]} {fp['ports'][0]}: este intento " + (
+                "quedó a medias; se conservan también los resultados" if new else "no dio resultados; los de arriba son") + " de un run ANTERIOR")
             src = {"findings": _real(old) + [note] + src["findings"], "next": old["next"] + src["next"],
                    "steps": old["steps"] + src["steps"], "_cmd_for": {**old["_cmd_for"], **(src.get("_cmd_for") or {})}}
     _put_tool(fp, tool, src)
@@ -12732,8 +12742,8 @@ def _install_exit_guards():
     atexit.register(_kill_web_scans)
 
     def _die(sig, _frame):
-        _CLOSING.set()
-        _WEB_ABORT.set()
+        for ev in (_CLOSING, _ABORT, _FUZZ_STOP, _WEB_ABORT):     # al soltar un objetivo, --jobs abriría el siguiente
+            ev.set()
         _kill_web_scans("palantir recibió una señal de cierre")
         for proc in list(_FFUF_PROCS):
             if proc.poll() is None:
@@ -28028,7 +28038,12 @@ def run_one(ip, name, args, folder=None):
     def _on_interrupt():
         """Ctrl-C (o un fallo interno) a media faena: informe DEFINITIVO marcado como parcial (no un preliminar «en curso»
         que se auto-refresca para siempre)."""
-        scans.cut("run interrumpido")
+        if not all(j.result for j in scans.jobs):
+            warn("corto los escáneres web y guardo el informe parcial (unos segundos)…")
+        try:
+            scans.cut("run interrumpido")
+        except KeyboardInterrupt:         # con prisa: ya están muertos y su log se lee igual
+            pass
         fps, v, c, done = _partial_state()
         meta = _scan_meta_footprint(ip, missing=missing, fase2_truncada=_fase2_truncada, port_args=port_args)
         fps = [f for f in fps if f.get("phase") not in ("scanmeta", "coverage", "adpath")]
@@ -28049,6 +28064,11 @@ def run_one(ip, name, args, folder=None):
 
     def _prev_footprint_phase():
         return [_norm_fp(f) for f in (prev.get("footprints", []) if prev else []) if f.get("phase") == "footprint"]
+
+    def _whatweb_or_prev(cache):
+        """Si la web no contesta ahora, su CMS es el que se vio en el run anterior (o --cms-scan se callaría)."""
+        old = _whatweb_from_footprints(_prev_footprint_phase()) if resume_reuse_ok else {}
+        return {**old, **{port: out for port, out in cache.items() if out}}
 
     def _launch_web(last_chance=False):
         """Arranca la Fase 5e. A la vez que el resto: nikto y el escáner de CMS en cuanto hay fingerprint, salvo que
@@ -28095,7 +28115,7 @@ def run_one(ip, name, args, folder=None):
             f["phase"] = "footprint"
         if resume_reuse_ok:
             _carry_web_findings(web_fps, _prev_footprint_phase())
-        footprints, whatweb_cache = list(web_fps), cache
+        footprints, whatweb_cache = list(web_fps), _whatweb_or_prev(cache)
         try:
             _launch_web()
         except Exception as e:
@@ -28117,7 +28137,10 @@ def run_one(ip, name, args, folder=None):
             for f in footprints:
                 f["phase"] = "footprint"
             if resume_reuse_ok:   # lo que falla ahora pero salió bien la otra vez se conserva
+                whatweb_cache = _whatweb_or_prev(whatweb_cache)
                 _ok_prev = {(f["proto"], tuple(f["ports"])): f for f in _prev_footprint_phase() if not f.get("failed")}
+                scan_gaps += [("media", f"{f['title']}: NO se pudo comprobar en este run; lo que se muestra es de uno ANTERIOR.")
+                              for f in footprints if f.get("failed") and (f["proto"], tuple(f["ports"])) in _ok_prev]
                 footprints = [_ok_prev.get((f["proto"], tuple(f["ports"])), f) if f.get("failed") else f
                               for f in footprints]
             if resume_reuse_ok:
@@ -29581,8 +29604,8 @@ def main():
 
     # Secuencial (--jobs 1, por defecto): comportamiento de siempre, salida limpia y prompts.
     if jobs <= 1:
-        if NIKTO or NUCLEI or CMS_SCAN or CRAWL:
-            sys.stdout = _TaggedStdout(sys.stdout)     # sin etiqueta: solo para que cada línea salga ENTERA
+        # sin etiqueta: cada línea sale ENTERA, y un «| tee» muerto con el mismo Ctrl-C no revienta el run
+        sys.stdout, sys.stderr = _TaggedStdout(sys.stdout), _TaggedStdout(sys.stderr)
         rc = 0
         for tip, tname in targets:
             if len(targets) > 1:
