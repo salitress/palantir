@@ -202,7 +202,8 @@ def _selftest_nucleo():
             ap = real_args()
             ap.set_defaults(cve=True)
             return ap
-        with _patched(_build_argparser=_cve_args):
+        with _patched(_build_argparser=_cve_args,   # el reintento tras un 403 no espera de verdad
+                      _nvd_shared_throttle=lambda k: _NvdThrottle(sleep=lambda s: None)):
             d, out = _run(td / "nvd", have=lambda n: False, _http_get=lambda *a, **k: (403, {}, ""))
             assert "cve" not in d["phases_done"] and "NVD NO contestó" in out, (d["phases_done"], out)
             assert any("NVD" in x and "HTTP 403" in x for x in _incomplete_reasons(d)), _incomplete_reasons(d)
@@ -3677,7 +3678,284 @@ def _selftest_aud_resume():
 
 def _selftest_aud_nucleo():
     """Regresiones de la auditoría 2.39.2: lote nucleo."""
-    pass
+    import contextlib
+    import io
+    import json
+    import tempfile
+    from pathlib import Path
+
+    @contextlib.contextmanager
+    def _patched(**fakes):
+        saved = {k: globals()[k] for k in fakes}
+        globals().update(fakes)
+        try:
+            yield
+        finally:
+            globals().update(saved)
+
+    def _quiet(fn, *a, **k):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            return fn(*a, **k), buf.getvalue()
+
+    # NUC-1: el SUID desconocido no se pierde y el texto tras «--->» no se toma por ruta
+    ls = "-rwsr-xr-x 1 root root 16K Jan  1  2024 "
+    dump = (ls + "/usr/bin/pkexec  --->  Linux4.10_to_5.1.17(CVE-2019-13272)/rhel_6(CVE-2011-1485)/Generic_CVE-2021-4034\n"
+            + ls + "/usr/bin/passwd  --->  Sun_Solaris_2.3_to_2.5.1(02-1997)\n"
+            + ls + "/opt/app/backup_tool (Unknown SUID binary!)\n"
+            + "You own the SUID file: /opt/mio/propio\nYou can write SUID file: /usr/bin/mount\n")
+    assert _linpeas_suid_paths(dump)[:2] == ["/opt/app/backup_tool", "/opt/mio/propio"]
+    f = [t for _s, t in _linpeas_findings(dump)["findings"]]
+    assert any("fuera de los de fábrica" in t and "backup_tool" in t and "Solaris" not in t and "4034" not in t
+               for t in f), f
+    assert any("puedes escribir" in t and "/usr/bin/mount" in t for t in f), f
+    # un SUID propio no tiene ficha en GTFOBins: el comando mira el binario (con la ruta entrecomillada)
+    f = _linpeas_findings(ls + "/opt/mi app/x (Unknown SUID binary!)\n" + ls + "/usr/bin/bash\n")["next"]
+    assert f[0].startswith("strings '/opt/mi app/x'   #") and "gtfobins/bash/#suid" in f[1], f
+
+    # NUC-2: los grupos de OTROS usuarios no son los tuyos
+    dump = ("uid=1001(bob) gid=1001(bob) groups=1001(bob)\n"
+            "uid=1000(ubuntu) gid=1000(ubuntu) groups=1000(ubuntu),110(lxd)\n")
+    f = _linpeas_findings(dump)["findings"]
+    assert not any(s == "critica" for s, _t in f), f
+    assert any(s == "info" and "ubuntu" in t and "lxd" in t for s, t in f), f
+    f = _linpeas_findings("uid=1000(ubuntu) gid=1000(ubuntu) groups=1000(ubuntu),110(lxd)\n")["findings"]
+    assert any(s == "critica" and "lxd" in t for s, t in f), f
+    # tuyos aunque la sesión aún no los tenga, con uid sin nombre, y sin confundirse con un log de PAM
+    for dump in ("uid=1001(bob) gid=1001(bob) groups=1001(bob)\nuid=1001(bob) gid=1001(bob) groups=1001(bob),110(lxd)\n",
+                 "uid=1001 gid=0(root) groups=0(root),110(lxd)\nuid=0(root) gid=0(root) groups=0(root)\n",
+                 "authentication failure; logname= uid=0(root) euid=0\nuid=1000(u) gid=1000(u) groups=1000(u),110(lxd)\n"):
+        f = _linpeas_findings(dump)["findings"]
+        assert [s for s, t in f if "lxd" in t] == ["critica"], (dump, f)
+
+    # NUC-3: los conjuntos de capsh no son capabilities de un fichero
+    caps = ("CapBnd:\t0x000001ffffffffff=cap_chown,cap_setuid,cap_sys_admin\n"
+            "CapEff:  cap_setuid\n/usr/bin/python3.8 cap_setuid=ep\n")
+    assert _parse_caps(caps) == [("/usr/bin/python3.8", "cap_setuid=ep")]
+
+    # NUC-7: un NSE que confirma la vulnerabilidad es UN hallazgo con severidad, CVE y comprobación
+    hb = ("\n  VULNERABLE:\n  The Heartbleed Bug is a serious vulnerability\n    State: VULNERABLE\n"
+          "    Risk factor: High\n    References:\n      https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2014-0160\n")
+    safe = "\n  NOT VULNERABLE:\n  X\n    State: NOT VULNERABLE\n"
+    svc = [{"port": 443, "proto": "tcp", "name": "https", "state": "open", "product": "", "version": "",
+            "extrainfo": "", "banner": "", "scripts": {"ssl-heartbleed": hb, "ssl-ccs-injection": safe}}]
+    fps = []
+    _add_nse_vulns(fps, "192.0.2.1", svc, {})
+    found = _all_findings(svc, {}, fps, None)
+    assert len(found) == 1 and found[0][0] == "alta" and "ssl-heartbleed" in found[0][1], found
+    assert "CVE-2014-0160" in found[0][1] and _confidence_for(*found[0]) == "confirmado", found
+    win = quick_wins(fps)[0]
+    assert win["targeted"] and "openssl_heartbleed" in win["cmds"][0] and "192.0.2.1" in win["cmds"][0], win
+    assert _all_findings(svc, {}, [], None), "sin el footprint no se puede callar"
+
+    # NUC-8: el relleno genérico no pone un exploit ajeno bajo un hallazgo
+    steps = ["git clone https://example.invalid/SMBGhost_RCE_Poc && python3 exploit.py",
+             "impacket-addcomputer corp.test/ana:x -computer-name EVIL$", "nxc smb 192.0.2.1 -u ana -p x --shares"]
+    assert _cmds_for("SMB: «ana» SÍ es una credencial VÁLIDA por Kerberos", steps) == [steps[2]]
+    # ni uno que modifique el objetivo, ni el de otra credencial
+    steps = ["impacket-rbcd -delegate-from 'EVIL$' -delegate-to 'DC$' -action write corp.test/ana:x",
+             "nxc smb 192.0.2.1 -u luis -p y --shares", "nxc smb 192.0.2.1 -u ana -p x --shares"]
+    assert _cmds_for("SMB: credencial aportada válida — «ana:x»", steps) == [steps[2]]
+    assert _cmds_for("SMB (cred luis): share(s) legible(s) — datos", steps) == [steps[1]]
+    # un relleno genérico no le quita el comando al hallazgo que lo trae vinculado
+    fpr = dict(_fp("smb", "SMB", [445]), next=[steps[2]],
+               findings=[("alta", "SMB: «ana» SÍ es una credencial VÁLIDA por Kerberos"), ("alta", "SMB: propio")])
+    _attach_cmd(fpr, "SMB: propio", [steps[2]])
+    assert {w["title"]: w["cmds"] for w in quick_wins([fpr])}["SMB: propio"] == [steps[2]]
+
+    # NUC-11: se leen todas las páginas, y lo que no cabe se dice
+    def _page(url, *a, **k):
+        start = int(url.split("startIndex=")[1]) if "startIndex=" in url else 0
+        ids = [{"cve": {"id": f"CVE-2000-{start + i}"}} for i in range(2)]
+        return 200, {}, json.dumps({"totalResults": total, "vulnerabilities": ids})
+    urls = []
+    with _patched(_http_get=lambda url, *a, **k: urls.append(url) or _page(url)):
+        total = 4
+        status, hits = _nvd_query_one("x", "1", _NvdThrottle(sleep=lambda s: None))
+        assert status == 200 and len(hits) == 4 and hits.partial is None, (status, hits, urls)
+        total = 90000
+        out, _o = _quiet(nvd_cve_search, [{"port": 80, "name": "http", "product": "nginx", "version": "1.0"}],
+                         throttle=_NvdThrottle(sleep=lambda s: None))
+        assert _nvd_partial(out) == ["solo 6 de 90000 CVE de nginx 1.0"], out
+        assert "startIndex=86000" in urls[-2], urls   # salta a los más recientes
+
+    # NUC-21: un solo limitador para todo el proceso, y un único reintento ante 403/429
+    assert _nvd_shared_throttle(False) is _nvd_shared_throttle(False)
+    codes, waits = [429, 200], []
+    with _patched(_http_get=lambda *a, **k: (codes.pop(0), {}, '{"vulnerabilities": []}')):
+        status, _h = _nvd_query_one("x", "", _NvdThrottle(sleep=waits.append))
+    assert status == 200 and not codes and waits and waits[0] >= 30, (status, waits)
+
+    # NUC-12: lo que no cabe en pantalla no está «fuera de rango»
+    cves = [{"product": "p", "version": "1", "ports": [80], "term": "p", "http_status": 200, "cves": [
+        {"id": f"CVE-2000-{i}", "sev": "alta", "score": None, "desc": "d", "status": "en_rango"} for i in range(20)]}]
+    _r, shown = _quiet(render_cves, cves)
+    html = _html_cve_block(cves)[0]
+    md = build_markdown("192.0.2.1", [], {}, [], None, [], {}, [], None, "hoy", cves=cves)
+    for text in (shown, html, md):
+        assert "fuera de rango de versión (no se listan)" not in text and "más que no caben" in text, text
+    old_cve = {"id": "CVE-1999-1", "sev": "critica", "score": 10, "desc": "d", "status": "sin_verificar"}
+    shown, notes = _cve_cut([old_cve] * 9 + cves[0]["cves"][:3], 4)
+    assert [c["status"] for c in shown] == ["en_rango"] * 3 + ["sin_verificar"] and "0 en rango, 8 sin" in notes[0], notes
+
+    # NUC-14: un UDP sin respuesta no es un puerto abierto, y queda como no comprobado
+    mute = dict(svc[0], port=161, proto="udp", state="open|filtered", name="snmp", scripts={}, ip="192.0.2.1")
+    both = [dict(svc[0], scripts={}, ip="192.0.2.1"), mute]
+    assert ('<div class="n">1</div><div class="l">Puertos abiertos (+1 UDP sin confirmar)'
+            in _html_cards(both, [], [])[0])
+    md = build_markdown("192.0.2.1", both, {}, [], None, [], {}, [], None, "hoy")
+    assert "Puertos y servicios (1 + 1 UDP sin confirmar)" in md and "| 161/udp | open\\|filtered |" in md, md
+    cov = _coverage_ledger(both, True, True, True, True, True, True, True)
+    assert cov and any("161" in t and "NO comprobado" in t for _s, t in cov["findings"]), cov
+    assert _diff_scans({"ports": [both[0]]}, {"ports": both})["ports_added"] == []
+    assert _diff_scans({"ports": both}, {"ports": [both[0]]})["ports_removed"] == []
+    opened = dict(mute, state="open", product="net-snmp")      # ahora sí contesta: es nuevo, no un «cambio»
+    d = _diff_scans({"ports": both}, {"ports": [both[0], opened]})
+    assert d["ports_added"] == [opened] and not d["ports_changed"], d
+    with tempfile.TemporaryDirectory() as td:
+        _quiet(write_reports, Path(td), "192.0.2.1", both, {}, [], None, [], {}, [], None, quiet=True)
+        data = json.loads((Path(td) / "findings.json").read_text())
+    assert [p["state"] for p in data["ports"]] == ["open", "open|filtered"], data["ports"]
+
+    # NUC-15: productos genéricos de Windows sin versión en info, y el nivel del DC como build mínimo
+    def _ss(term):
+        return [{"edb": "1", "title": "Microsoft Windows RPC DCOM - Remote", "sev": "alta", "platform": "windows",
+                 "codes": "", "verified": False, "path": "", "type": "remote"},
+                {"edb": "2", "title": "Windows XP something", "sev": "alta", "platform": "windows",
+                 "codes": "", "verified": False, "path": "", "type": "remote"}]
+    base = dict(svc[0], scripts={}, port=135, name="msrpc", version="")
+    with _patched(have=lambda n: True, searchsploit_one=_ss):
+        rows, _o = _quiet(vuln_search, [dict(base, product="Microsoft Windows RPC")])
+        assert {e["sev"] for e in rows[0]["exploits"]} == {"baja"}, rows
+        xp = {"smb-os-discovery": "OS: Windows XP (Windows 2000 LAN Manager)"}   # antiguo confirmado: aplican
+        rows, _o = _quiet(vuln_search, [dict(base, product="Microsoft Windows RPC")], xp)
+        assert {e["sev"] for e in rows[0]["exploits"]} == {"alta"}, rows
+        dc = dict(base, port=389, product="Otro", scripts={"ldap-rootdse": "domainControllerFunctionality: 7"})
+        rows, _o = _quiet(vuln_search, [dc])
+    assert [e["sev"] for e in rows[0]["exploits"]] == ["alta", "baja"], rows
+
+    # NUC-19: el mismo hecho con dos credenciales es una tarjeta
+    fps = [dict(_fp(f"reuse-smb{u}", "SMB", [445]), findings=[("alta", f"SMB (cred {u}): share ESCRIBIBLE")])
+           for u in ("ana", "luis")]
+    cards = _actionable_cards(_all_findings([], {}, fps, None), quick_wins(fps))
+    assert [t for t, _c in cards] == ["SMB (cred ana, luis): share ESCRIBIBLE"], cards
+
+    # NUC-20: lo observado sale «confirmado» y lo deducido, «inferido»
+    for t in ("SMB: credencial aportada válida — «ana»", "SMB (cred ana): share(s) legible(s) — datos",
+              "SMB (cred ana): al menos un share ESCRIBIBLE (WRITE)", "Botín (cred ana) 'datos': id_rsa — clave privada"):
+        assert _confidence_for("alta", t) == "confirmado", t
+    assert _confidence_for("info", "LAPS no legible con esta credencial") == "inferido"
+    assert _confidence_for("critica", "Camino a Domain Admin en 2 paso(s): a partir de lo ya detectado") == "inferido"
+
+    # RARO-16: -H 'LM:NT' llega como NT
+    seen, which = [], shutil.which
+    real = sys.argv, sys.stdout, sys.stderr
+    names = ("RESUME", "SNMP_WORDLIST", "NIKTO", "CMS_SCAN", "CRAWL", "CONNECT", "NUCLEI", "SPIDER",
+             "SPIDER_PATTERN", "TUNNEL", "USERENUM_WORDLIST", "NO_USERENUM", "SPRAY_PASSWORDS",
+             "SHOW_SECRETS", "VERBOSE", "LOOT", "LOOT_MAX_MB", "FUZZ_BUDGET_S", "WEB_SEQUENTIAL")
+    flags = {n: globals()[n] for n in names}
+    nt = "0123456789abcdef" * 2
+    try:
+        with tempfile.TemporaryDirectory() as td, _patched(
+                _load_rc_args=lambda path=None: [], is_root=lambda: False, write_index=lambda o: None,
+                _run_one_guarded=lambda ip, name, a, folder=None: seen.append(a.hash) or True):
+            shutil.which = lambda n, *a, **k: f"/usr/bin/{n}"
+            sys.argv = ["palantir", "127.0.0.1", "-u", "ana", "-H", "a" * 32 + ":" + nt, "-o", td]
+            _quiet(main)
+            # RARO-24: una terminal latin-1 no tumba ni --help
+            sys.argv = ["palantir", "--help"]
+            out = io.TextIOWrapper(io.BytesIO(), encoding="latin-1")
+            sys.stdout = out
+            try:
+                main()
+            except SystemExit as e:
+                assert e.code == 0, e.code
+    finally:
+        sys.argv, sys.stdout, sys.stderr = real
+        shutil.which = which
+        globals().update(flags)
+    assert seen == [nt], seen
+    with tempfile.TemporaryDirectory() as td:     # commands.log no depende de la codificación del sistema
+        old_log = _commands_log()
+        _set_commands_log(Path(td) / "c.log")
+        try:
+            _log("ffuf \udce9 «x»")
+            assert "«x»" in (Path(td) / "c.log").read_text(encoding="utf-8")
+        finally:
+            _set_commands_log(old_log)
+
+    # RARO-8 / RARO-17: sin SYN raw no se fragmenta; con IPv6 nmap lleva -6 y lo no soportado se dice
+    cmds: list = []
+    with _patched(_nmap_run=lambda cmd, *a: cmds.append(cmd) or {"ports": [], "host": {}}):
+        for root in (False, True):
+            with _patched(is_root=lambda r=root: r, CONNECT=False):
+                _quiet(fast_ports, "192.0.2.1", Path("/nonexistent"), 5000, False, stealth=True)
+        assert "-f" not in cmds[0] and "-f" in cmds[1] and "-6" not in cmds[1], cmds
+        cmds.clear()
+        with _patched(is_root=lambda: True, CONNECT=False):
+            _quiet(fast_ports, "2001:db8::1", Path("/nonexistent"), 5000, False, stealth=True)
+            _quiet(deep_scan, "2001:db8::1", [22], Path("/nonexistent"), ["banner"], "deep", "20s", stealth=True)
+            _quiet(udp_scan, "2001:db8::1", Path("/nonexistent"))
+    assert len(cmds) == 3 and all("-6" in c and "-f" not in c for c in cmds), cmds
+    assert "nmap -6 -sV -p 22,80 2001:db8::1" in str(_scan_meta_footprint("2001:db8::1", missing=[22, 80]))
+
+    class _V6only:                                      # nombre con solo registro AAAA
+        AF_INET6 = socket.AF_INET6
+        gethostbyname = staticmethod(lambda n: (_ for _ in ()).throw(OSError()))
+        getaddrinfo = staticmethod(lambda n, p, fam: [(fam, 1, 6, "", ("2001:db8::7", 0, 0, 0))])
+    with _patched(socket=_V6only):
+        assert expand_targets(["v6.lab.test"]) == [("2001:db8::7", "v6.lab.test")]
+
+    # nmap sin ruta hasta el objetivo sale con código 0 y «0 equipos»: no es «sin puertos abiertos»
+    def _no_ports(total):
+        def _fast(ip, nmapdir, *a, **k):
+            (nmapdir / "fast.xml").write_text('<nmaprun args="nmap -p 80 x"><runstats><finished exit="success"/>'
+                                              f'<hosts up="{total}" down="0" total="{total}"/></runstats></nmaprun>')
+            return []
+        return _fast
+    for total, want in ((0, "NO significa que no haya puertos"), (1, "No hay puertos abiertos")):
+        with tempfile.TemporaryDirectory() as td:
+            args = _build_argparser().parse_args(["192.0.2.1", "-o", td, "--port", "80"])
+            args._noninteractive = True
+            old_log = _commands_log()
+            try:
+                with _patched(fast_ports=_no_ports(total), is_root=lambda: False, chown_dirs=lambda *a: None):
+                    rc, out = _quiet(run_one, "192.0.2.1", "", args)
+            finally:
+                _set_commands_log(old_log)
+                _TLS.nmap_problems = {}
+            xml = Path(td) / "192.0.2.1" / "nmap" / "fast.xml"
+            assert rc is False and want in out, (total, out)
+            assert bool(_cached_scan_mismatch(["nmap", "-p", "80"], xml)) == (total == 0)   # --resume lo repite
+
+    def _no(*a, **k):
+        raise AssertionError("fase sin soporte IPv6 lanzada")
+    with tempfile.TemporaryDirectory() as td:
+        args = _build_argparser().parse_args(["2001:db8::1", "-o", td, "-u", "ana", "-p", "x", "--cve"])
+        args._noninteractive = True
+        web = dict(svc[0], port=80, name="http", scripts={}, tunnel="")
+        reads, done = ([NVD_PAGE, 9000], [NVD_PAGE * NVD_MAX_PAGES, 9000]), []
+        old_log = _commands_log()
+        try:
+            with _patched(fast_ports=lambda *a, **k: [80], deep_scan=lambda *a, **k: {"ports": [web], "host": {}},
+                          grab_all_banners=lambda *a, **k: None, udp_scan=lambda *a, **k: [],
+                          footprint_services=_no, primary_web_ports=_no, creds_check=_no, provided_creds_check=_no,
+                          have=lambda n: False, chown_dirs=lambda *a: None, chown_results=lambda *a: None,
+                          maybe_add_hosts=lambda *a, **k: None, _make_hostname_symlinks=lambda *a, **k: None,
+                          is_root=lambda: False, render_cves=lambda c: None,
+                          nvd_cve_search=lambda *a, **k: [dict(cves[0], http_status=200, partial=reads[len(done)])]):
+                while len(done) < len(reads):
+                    _quiet(run_one, "2001:db8::1", "", args)
+                    data = json.loads((Path(td) / "2001:db8::1" / "findings.json").read_text())
+                    done.append("cve" in data["phases_done"])
+        finally:
+            _set_commands_log(old_log)
+            _TLS.nmap_problems = {}
+    assert done == [False, True], done        # una página perdida se repite con --resume; el tope, no
+    texts = [t for fp in data["footprints"] for _s, t in fp["findings"]]
+    assert any("IPv6" in t and "NO comprobados" in t for t in texts), texts
+    assert not any("aporta -u/-p" in t or "--nikto" in t or "--no-footprint" in t or "--no-creds" in t
+                   for t in texts), texts
 
     # fin del lote nucleo
 

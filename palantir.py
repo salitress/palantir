@@ -744,7 +744,7 @@ def _log(line):
     path = _commands_log()
     if path:
         try:
-            with _LOG_LOCK, open(path, "a") as f:
+            with _LOG_LOCK, open(path, "a", encoding="utf-8", errors="replace") as f:
                 f.write(line + "\n")
         except OSError:
             pass
@@ -1277,6 +1277,7 @@ def _scan_meta_footprint(ip, missing=None, fase2_truncada=False, port_args=("-p-
       • Fase 2 truncada (nmap cortado por timeout): marca el informe como PARCIAL.
     Devuelve None si no hay nada que anotar (nunca un footprint vacío)."""
     findings = []
+    v6 = "-6 " if ":" in ip else ""
     if CONNECT:
         st = "connect scan (-sT), forzado por --tcp-connect o auto-fallback (los SYN raw no volvían)"
     elif is_root():
@@ -1284,24 +1285,29 @@ def _scan_meta_footprint(ip, missing=None, fase2_truncada=False, port_args=("-p-
     else:
         st = "connect scan (-sT): sin root, nmap no puede hacer SYN raw"
     findings.append(("info", f"Escaneo: tipo efectivo = {st}. "
-                     f"Reproducible con: nmap {scan_type()} -Pn {' '.join(port_args)} {ip}"))
+                     f"Reproducible con: nmap {v6}{scan_type()} -Pn {' '.join(port_args)} {ip}"))
     if missing:
         ml = ", ".join(map(str, missing))
         findings.append(("media",
             f"Escaneo: {len(missing)} puerto(s) 'flapping' — la Fase 1 los vio ABIERTOS pero el "
             f"re-escaneo de la Fase 2 ya no: {ml}. NO entran en footprint/credenciales/informe (no "
             f"necesariamente cerrados: probable rate-limit/flapping tras dos barridos seguidos). "
-            f"Compruébalo a mano: nmap -sV -p {ml} {ip}"))
+            f"Compruébalo a mano: nmap {v6}-sV -p {ml.replace(', ', ',')} {ip}"))
     if fase2_truncada:
         _why = fase2_truncada if isinstance(fase2_truncada, str) else "nmap cortado por timeout"
         findings.append(("media",
             f"Escaneo: la Fase 2 (enumeración de servicios) NO terminó limpia ({_why}) — este informe "
             "puede estar INCOMPLETO: léelo como parcial, no como 'no hay nada más'. Repite con más "
-            f"margen: nmap -sV -p <puertos> --host-timeout 20m {ip}"))
+            f"margen: nmap {v6}-sV -p <puertos> --host-timeout 20m {ip}"))
     if not findings:
         return None
     return {"proto": "scan", "title": "Escaneo / cobertura", "ports": [], "steps": [],
             "findings": findings, "next": [], "missing": [], "phase": "scanmeta"}
+
+
+_IPV6_GAP = ("Objetivo IPv6: solo se hizo nmap (puertos, scripts, UDP) y searchsploit/CVE. El footprint por "
+             "protocolo, la web y el fuzzing, el spray y las credenciales NO admiten IPv6: NO comprobados "
+             "(repite con la dirección IPv4 o con un nombre que la resuelva).")
 
 
 def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, udp, extra=None,
@@ -1336,7 +1342,15 @@ def _coverage_ledger(services, has_creds, crawl, nikto, cms_scan, nuclei, fuzz, 
     if not udp:
         gaps.append("No se hizo barrido UDP (SNMP/IPMI/TFTP…): servicios UDP sin cubrir. "
                     + (f"Motivo: {udp_why}." if udp_why else "Quita --no-udp o corre como root."))
-    if not has_creds and not any(_CREDS_CUT in str(g) for g in extra or []):
+    unsure = [p for p in (services or []) if not _confirmed_open(p)]
+    if unsure:
+        nums = ",".join(str(p["port"]) for p in unsure)
+        gaps.append(f"UDP sin confirmar (open|filtered, sin respuesta), NO comprobado: {nums}. Verifica con "
+                    f"sudo nmap {'-6 ' if ':' in str(unsure[0].get('ip', '')) else ''}-sU -sV -p {nums} "
+                    f"{unsure[0].get('ip') or '<IP>'}")
+    if any(":" in str(p.get("ip", "")) for p in services or []):
+        gaps = [_IPV6_GAP] + [g for g in gaps if g.startswith(("UDP", "No se hizo barrido UDP"))]
+    elif not has_creds and not any(_CREDS_CUT in str(g) for g in extra or []):
         if creds_given:
             gaps.append("Se aportaron credenciales pero NINGUNA quedó confirmada: el camino AUTENTICADO "
                         "sigue SIN comprobar (revisa usuario/contraseña/dominio).")
@@ -1440,10 +1454,11 @@ def _coverage_from_run(args, services, footprints, domains=(), vulns=None, udp_o
         extra.append("Sin scripts NSE de vulnerabilidades (Fase 2b desactivada).")
     if args.no_banner:
         extra.append("Sin banner grabbing (--no-banner).")
-    if (args.no_footprint or args.default_creds) and not any(f.get("phase") == "footprint" for f in footprints):
+    v6 = any(":" in str(p.get("ip", "")) for p in services)   # ya lo dice _IPV6_GAP: no pedir que quite flags
+    if (args.no_footprint or args.default_creds) and not v6 and not any(f.get("phase") == "footprint" for f in footprints):
         extra.append("No se hizo el footprint por protocolo (SMB/LDAP/web/…): quita --no-footprint"
                      + ("/--default-creds." if args.default_creds else "."))
-    if args.no_creds and not any(f.get("phase") == "creds_default" for f in footprints):
+    if args.no_creds and not v6 and not any(f.get("phase") == "creds_default" for f in footprints):
         extra.append("No se probaron credenciales por defecto (--no-creds).")
     if args.no_searchsploit:
         extra.append("No se buscaron exploits conocidos con searchsploit.")
@@ -1959,9 +1974,10 @@ def _mask_out(text, secret):
 
 def _nmap_incomplete(path):
     """Motivo por el que el XML de nmap NO recoge un escaneo completo, o None si lo recoge (o no hay
-    fichero). Tres casos reales: (1) run() mata a nmap por timeout con SIGKILL → el XML queda SIN
+    fichero). Casos reales: (1) run() mata a nmap por timeout con SIGKILL → el XML queda SIN
     CERRAR y no parsea; (2) <finished exit="error">; (3) --host-timeout agotado → nmap escribe
-    exit="success" pero marca el host timedout="true" y OMITE sus puertos."""
+    exit="success" pero marca el host timedout="true" y OMITE sus puertos; (4) sin ruta hasta el
+    objetivo («failed to determine route») → exit="success" con 0 equipos escaneados."""
     try:
         text = Path(path).read_text(errors="replace")
     except OSError:
@@ -1975,6 +1991,9 @@ def _nmap_incomplete(path):
         return "nmap terminó con error"
     if any(h.get("timedout") == "true" for h in root.findall("host")):
         return "nmap agotó --host-timeout: faltan puertos y salida de scripts"
+    hosts = root.find("./runstats/hosts")
+    if hosts is not None and hosts.get("total") == "0":
+        return "nmap no escaneó ningún equipo: no hay ruta hasta el objetivo (¿VPN caída, sin IPv6?)"
     return None
 
 
@@ -2013,6 +2032,8 @@ def _cached_scan_mismatch(cmd, outfile):
     fin = root.find("./runstats/finished")
     if fin is not None and fin.get("exit") == "error":
         return "el escaneo anterior terminó con error"
+    if root.find("./runstats/hosts[@total='0']") is not None:
+        return "el escaneo anterior no llegó a escanear ningún equipo"
     if not root.get("args"):
         return None
     old_ports, old_scripts = _scan_params(root.get("args", "").split())
@@ -2111,7 +2132,12 @@ def _ports_arg(ports):
     return ",".join(parts)
 
 
-def _fast_scan_timing(stealth, tunnel, min_rate):
+def _nmap_v6(*targets):
+    """['-6'] si el objetivo es IPv6: sin él nmap no escanea nada y sale con código 0."""
+    return ["-6"] if any(":" in t for t in targets) else []
+
+
+def _fast_scan_timing(stealth, tunnel, min_rate, ipv6=False):
     """Flags de timing de nmap para el barrido de puertos (Fase 1), según el modo:
     - stealth: -T2 + fragmentación + relleno (sigilo, muy lento).
     - tunnel/pivoting: -T3, SIN --min-rate y con --max-retries 10 (el DEFAULT de nmap, no
@@ -2130,7 +2156,9 @@ def _fast_scan_timing(stealth, tunnel, min_rate):
     stealth tiene prioridad sobre tunnel: su timing es aún más suave y también sirve por
     túnel (el -sT lo fuerza aparte CONNECT)."""
     if stealth:
-        return ["-T2", "-f", "--data-length", "24"]
+        # -f exige SYN raw (root y -sS) e IPv4: si no, nmap aborta con «QUITTING!»
+        frag = ["-f"] if is_root() and scan_type() == "-sS" and not ipv6 else []
+        return ["-T2"] + frag + ["--data-length", "24"]
     if tunnel:
         return ["-T3", "--max-retries", "10"]
     return ["-T4", "--min-rate", str(min_rate), "--max-retries", "2"]
@@ -2162,7 +2190,7 @@ def _sweepable_ips(specs):
     quiere sí o sí (una box de HTB no responde a ping — por eso el escaneo va con -Pn)."""
     out = set()
     for s in specs:
-        if not _is_multihost_spec(s):
+        if not _is_multihost_spec(s) or ":" in s:   # el barrido de la Fase 0 es solo IPv4
             continue
         s = s.strip()
         try:
@@ -2211,7 +2239,7 @@ def fast_ports(ip, nmapdir, min_rate, top, stealth=False, source_port=None, port
     # 'Reintento con -sT…' que nunca corría y se latcheaba CONNECT sin enviar un solo paquete (#13).
     prefix = str(nmapdir / tag)
     cmd = ["nmap", scan_type(), "-Pn", "-n", "--open", "-oA", prefix]
-    cmd += _fast_scan_timing(stealth, tunnel, min_rate)
+    cmd += _fast_scan_timing(stealth, tunnel, min_rate, ":" in ip) + _nmap_v6(ip)
     if source_port:
         cmd += ["--source-port", str(source_port)]
     if ports:
@@ -2243,6 +2271,7 @@ def deep_scan(ip, ports, nmapdir, scripts, tag, script_timeout, host_timeout=Non
     prefix = str(nmapdir / tag)
     cmd = ["nmap", scan_type(), "-sV", "-Pn", "-n", "-p", _ports_arg(ports),
            "--script", ",".join(scripts), "--script-timeout", script_timeout]
+    cmd += _nmap_v6(ip)
     if hostname:
         # Los scripts http-* (http-title, http-enum, http-headers…) mandan el Host:
         # que les dé la librería NSE — contra la IP desnuda, un WAF/CDN con SNI
@@ -2254,7 +2283,7 @@ def deep_scan(ip, ports, nmapdir, scripts, tag, script_timeout, host_timeout=Non
         # -f (fragmentación) exige socket crudo: con -sT (sin root) + -sV, nmap no lo
         # ignora como hace en un escaneo de puertos simple — aborta con "QUITTING!"
         # y la Fase 2 entera se pierde. Solo se añade si de verdad hay -sS (root).
-        cmd += ["-T2", "-f"] if (is_root() and scan_type() == "-sS") else ["-T2"]
+        cmd += ["-T2", "-f"] if (is_root() and scan_type() == "-sS" and ":" not in ip) else ["-T2"]
     elif tunnel:
         # Por túnel/pivot: -T3 y --max-retries 10 (el default de nmap, no menos) para que
         # -sV + scripts no pierdan puertos por probes caídos en la pila userland del relay
@@ -2297,7 +2326,7 @@ def udp_scan(ip, nmapdir, stealth=False, source_port=None, tunnel=False):
            "-p", UDP_PORTS, "-sV", "--version-intensity", "0"]
     if source_port:
         cmd += ["--source-port", str(source_port)]
-    cmd += ["-oA", prefix, ip]
+    cmd += _nmap_v6(ip) + ["-oA", prefix, ip]
     phase("Fase 3 — barrido UDP (puertos habituales)",
           "servicios críticos (DNS, SNMP, IPMI, TFTP) hablan UDP y un escaneo TCP no los ve; "
           "se hace aquí, justo tras la Fase 2 y antes del banner grabbing/footprinting, para "
@@ -2313,7 +2342,7 @@ def udp_scan(ip, nmapdir, stealth=False, source_port=None, tunnel=False):
 # ───────────────────────── Banner grabbing ─────────────────────────
 def grab_banner(ip, port, timeout=3.0, web=False, source_port=None):
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        with socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
             if source_port:              # mismo truco que --source-port en nmap: la
                 # SO_REUSEADDR/REUSEPORT: con --source-port, grab_all_banners lanza hasta 16 sockets
@@ -3865,17 +3894,95 @@ INTERESTING = [
     (re.compile(r"Anonymous access:\s*READ", re.I), "Share SMB legible anónimo"),
     (re.compile(r"/\.git", re.I), ".git expuesto"),
     (re.compile(r"Disallow:\s*/\S", re.I), "robots.txt con Disallow"),
-    (re.compile(r"VULNERABLE", re.I), "NSE marca VULNERABLE"),
+    (re.compile(r"(?<!NOT )VULNERABLE", re.I), "NSE marca VULNERABLE"),
     (re.compile(r"\bpublic\b.*community", re.I), "SNMP community 'public'"),
 ]
 
 
-def highlight(ports, host):
-    text = "\n".join([f"{sid}: {out}" for p in ports for sid, out in p["scripts"].items()] +
-                     [f"{sid}: {out}" for sid, out in host.items()])
+# NSE de la librería 'vulns' que lanza la Fase 2b: id → (qué es, severidad, comprobación MANUAL)
+_NSE_MSF = "msfconsole -q -x 'use auxiliary/scanner/{mod}; set RHOSTS {{ip}}; set RPORT {{port}}; run; exit'"
+_NSE_VULNS = {
+    "smb-vuln-ms17-010": ("MS17-010 (EternalBlue), RCE por SMBv1", "critica",
+                          _NSE_MSF.format(mod="smb/smb_ms17_010") + "   # detecta, no explota"),
+    "smb-double-pulsar-backdoor": ("puerta trasera DoublePulsar", "critica",
+                                   _NSE_MSF.format(mod="smb/smb_ms17_010") + "   # detecta, no explota"),
+    "http-shellshock": ("Shellshock, RCE por CGI", "critica", "searchsploit shellshock   # PoC a revisar"),
+    "http-vuln-cve2017-5638": ("Apache Struts, RCE (S2-045)", "critica",
+                               "searchsploit --cve 2017-5638   # PoC a revisar"),
+    "ftp-vsftpd-backdoor": ("puerta trasera de vsFTPd 2.3.4", "critica",
+                            "searchsploit vsftpd 2.3.4   # PoC a revisar"),
+    "http-vuln-cve2015-1635": ("MS15-034 (HTTP.sys)", "alta",
+                               "searchsploit --cve 2015-1635   # PoC a revisar (puede tirar el equipo)"),
+    "rdp-vuln-ms12-020": ("MS12-020 (RDP)", "alta",
+                          _NSE_MSF.format(mod="rdp/ms12_020_check") + "   # detecta, no explota"),
+    "ssl-heartbleed": ("Heartbleed, lectura de memoria del servidor", "alta",
+                       _NSE_MSF.format(mod="ssl/openssl_heartbleed") + "   # lee memoria (solo lectura)"),
+    "ssl-ccs-injection": ("CCS Injection (MITM sobre TLS)", "media",
+                          "nmap {six}-p{port} --script ssl-ccs-injection {ip}   # re-confirmar"),
+    "ssl-poodle": ("POODLE (SSLv3, requiere estar en medio)", "info", ""),
+}
+_NSE_STATE_RX = re.compile(r"^\s*State:\s*((?:LIKELY )?VULNERABLE(?: \([^)]*\))?)\s*$", re.M)
+
+
+def _nse_vuln(out):
+    """(estado, título, [CVE]) de la salida de un NSE de la librería 'vulns', o None si no declara
+    ningún «State: … VULNERABLE» (NOT VULNERABLE y UNKNOWN no cuentan). Puro."""
+    states = list(_NSE_STATE_RX.finditer(out or ""))
+    if not states:
+        return None
+    best = next((m for m in states if not m.group(1).startswith("LIKELY")), states[0])
+    before = [l.strip() for l in out[:best.start()].splitlines() if l.strip()]
+    cves = list(dict.fromkeys(re.findall(r"CVE-\d{4}-\d{4,7}", out)))[:3]
+    return best.group(1), before[-1] if before else "", cves
+
+
+def _nse_vuln_footprint(ip, services, host):
+    """Un hallazgo por script (y puerto) que confirme una vulnerabilidad, con su severidad, sus CVE y
+    la comprobación manual. Sin esto quedaban como líneas «media» sueltas. None si no hay. Puro."""
+    res = {"proto": "nse-vuln", "title": "Vulnerabilidades según nmap (NSE)", "ports": [],
+           "steps": [], "findings": [], "next": [], "missing": []}
+    items = [(sid, out, p) for p in services for sid, out in p.get("scripts", {}).items()]
+    items += [(sid, out, None) for sid, out in host.items()]
+    for sid, out, p in items:
+        hit = _nse_vuln(out)
+        if not hit:
+            continue
+        state, title, cves = hit
+        name, sev, cmd = _NSE_VULNS.get(sid, (title[:100] or sid, "alta" if "Exploitable" in state else "media", ""))
+        where = f" en {p['port']}/{p['proto']}" if p else ""
+        doubt = "resultado probable, " if state.startswith("LIKELY") else ""
+        text = (f"NSE {sid}{where}: {name} — {doubt}State: {state}" + (f" ({', '.join(cves)})" if cves else ""))
+        if any(t == text for _s, t in res["findings"]):
+            continue
+        res["findings"].append((sev, text))
+        if p and p["port"] not in res["ports"]:
+            res["ports"].append(p["port"])
+        if not cmd and sid not in _NSE_VULNS and cves:
+            cmd = f"searchsploit --cve {cves[0][4:]}   # PoC a revisar"
+        if cmd:
+            _attach_cmd(res, text, [cmd.format(ip=ip, port=p["port"] if p else 445,
+                                               six="-6 " if ":" in ip else "")])
+    return res if res["findings"] else None
+
+
+def _add_nse_vulns(footprints, ip, services, host):
+    """Pone (o rehace) en `footprints` las vulnerabilidades NSE de este escaneo."""
+    footprints[:] = [f for f in footprints if f.get("proto") != "nse-vuln"]
+    fp = _nse_vuln_footprint(ip, services, host)
+    if fp:
+        footprints.append(fp)
+
+
+def highlight(ports, host, skip_vulns=False):
+    """Líneas NSE destacadas. `skip_vulns`: las vulnerabilidades ya van como hallazgo propio
+    (ver _nse_vuln_footprint), no se repiten como línea suelta."""
+    outs = [(sid, out) for p in ports for sid, out in p["scripts"].items()] + list(host.items())
     seen = []
     for rx, label in INTERESTING:
-        for line in text.splitlines():
+        lines = [l for sid, out in outs
+                 if not (skip_vulns and label == "NSE marca VULNERABLE" and _nse_vuln(out))
+                 for l in f"{sid}: {out}".splitlines()]
+        for line in lines:
             if rx.search(line) and (label, line.strip()[:100]) not in seen:
                 seen.append((label, line.strip()[:100]))
     return seen
@@ -4213,7 +4320,7 @@ def _confirmed_open(p):
     simplemente mudo): no es fiable y lleva a enumeración especulativa / falsos
     positivos (p. ej. un 'IPMI RAKP' fantasma sobre un 623/udp que no responde). Solo se
     footprintea el UDP en estado 'open' puro; en TCP, 'open' siempre vale."""
-    return not (p["proto"] == "udp" and "filtered" in (p.get("state") or ""))
+    return not (p.get("proto") == "udp" and "filtered" in str(p.get("state") or ""))
 
 
 def _nse_for(services, host, ids):
@@ -10373,7 +10480,11 @@ _CONF_CONF_RX = re.compile(
     r"\(pwn3d!?\)|login\s+an[óo]nimo|sesi[óo]n\s+nula|an[óo]nimo\s+permitid\w*|sin\s+autenticaci[óo]n|"
     r"\baccesibles?\b|acceso\s+de\s+(?:lectura|escritura)|lectura/escritura|le[íi]d[oa]s?\b|listad\w*|"
     r"volcad\w*|\bdump\b|expone\b|expuest\w*|habilitad\w*|deshabilitad\w*|permitid\w*|\bpermite\b|"
-    r"responde\b|devuelve\b|detectad\w*|encontrad\w*|hallad\w*|abiert\w*|accede\b|entr[óo]\b", re.I)
+    r"responde\b|devuelve\b|detectad\w*|encontrad\w*|hallad\w*|abiert\w*|accede\b|entr[óo]\b|"
+    r"credencial aportada v[áa]lida|(?<!no )\blegibles?(?:\(s\))?(?!\w)|escribible \(WRITE\)|\bbot[íi]n\b[^\n]*\(cred|^bot[íi]n\b|"
+    r"clave privada SSH descargada|State:\s*VULNERABLE", re.I)
+# El grafo de ataque DEDUCE sobre lo ya detectado: nunca es algo observado
+_CONF_DEDUCED_RX = re.compile(r"^(?:Camino a Domain Admin|Paso \d+/\d+)")
 
 _CONF_DISP = {"confirmado": "confirmado", "inferido": "inferido", "heuristico": "heurístico"}
 
@@ -10384,6 +10495,8 @@ def _confidence_for(sev, text):
     autor gana sobre una de observación; sin ninguna de las dos, el default honesto es 'inferido'
     (lo más común: palantir detecta una condición y deduce la consecuencia, sin re-confirmarla)."""
     t = text or ""
+    if _CONF_DEDUCED_RX.search(t):
+        return "inferido"
     if _CONF_HEUR_RX.search(t):
         return "heuristico"
     if _NOT_CHECKED_RX.search(t):     # «DC detectado; no se pudo comprobar…» no es un confirmado
@@ -16487,7 +16600,8 @@ def _parse_caps(out):
         # 'cap_setuid' en el lado de la ruta en el formato moderno y se perdía la capability (falso
         # negativo real en targets modernos). Ahora se parte por el PRIMER espacio.
         parts = line.split(None, 1)
-        if len(parts) != 2:
+        # solo getcap («/ruta caps»): linPEAS imprime además CapInh/CapEff/CapBnd de varios procesos
+        if len(parts) != 2 or not parts[0].startswith("/") or parts[0].endswith(":"):
             continue
         path, caps = parts[0], parts[1].lstrip("= ").strip()
         if any(c in caps.lower() for c in _DANGEROUS_CAPS):
@@ -19169,15 +19283,21 @@ def _winpeas_findings(out):
 def _linpeas_suid_paths(out):
     """Rutas de binarios SUID de un volcado estilo 'ls -l': el bit 's'/'S' en la posición de
     ejecución del dueño ('-rws------', '-rwsr-xr-x'…). Se apoya en ese bit (formato estable de
-    'ls -l'), no en las cabeceras de linPEAS. Puro → testeable sin red."""
-    paths = []
+    'ls -l'), no en las cabeceras de linPEAS. linPEAS añade detrás de la ruta ' (Unknown SUID
+    binary!)' o '  --->  <exploit conocido>' (1_SUID.sh): no son parte de ella. Los desconocidos van
+    primero. Puro → testeable sin red."""
+    unknown, rest = [], []
     for line in (out or "").splitlines():
         s = line.strip()
-        if re.match(r"^-[rwx-]{2}[sS]", s):                  # fichero regular con SUID (owner-exec = s/S)
-            m = re.search(r"(/\S+)\s*$", s)                  # la ruta absoluta al final de la línea
+        owned = re.match(r"^You (?:own the|can write) SUID file:\s*(/.+)$", s)   # sin línea de ls
+        if owned:
+            unknown.append(owned.group(1))
+        elif re.match(r"^-[rwx-]{2}[sS]", s):                # fichero regular con SUID (owner-exec = s/S)
+            clean = re.split(r"\s+--->|\s+\(Unknown S[UG]ID binary", s)[0].rstrip()
+            m = re.search(r"\s(/.*)$", clean)                 # primera ruta absoluta tras los campos del ls
             if m:
-                paths.append(m.group(1))
-    return paths
+                (unknown if "(Unknown SUID binary" in s else rest).append(m.group(1))
+    return list(dict.fromkeys(unknown + rest))
 
 
 # linPEAS envuelve en rojo-sobre-amarillo lo que considera "95% a PE vector" (su propia leyenda):
@@ -19326,9 +19446,19 @@ def _linpeas_findings(out):
         _c = "sudo -l   # con la contraseña del usuario; busca el binario de la regla en gtfobins.github.io"
         res["next"].append(_c); _attach_cmd(res, txt, [_c])
     # 2) grupos peligrosos (línea de 'id'/'groups')
-    gline = " ".join(l for l in text.splitlines()
-                     if re.search(r"\b(uid|gid|groups)=", l) or l.strip().lower().startswith(("groups", "grupos")))
+    # linPEAS ejecuta 'id' para CADA usuario de /etc/passwd («All users & groups»): el usuario actual
+    # es el del primer uid= («Basic information» / «My user»); las demás líneas suyas también cuentan
+    # (grupo ya asignado que la sesión aún no tiene: 'newgrp' o volver a entrar)
+    _ids = [(m.group(1), m.group(2) or m.group(1), l) for l in text.splitlines()
+            for m in [re.search(r"\buid=(\d+)(?:\(([^)]*)\))?\s+gid=\d+", l)] if m]
+    gline = " ".join(l for u, _n, l in _ids if u == _ids[0][0]) if _ids else " ".join(
+        l for l in text.splitlines()
+        if re.search(r"\b(uid|gid|groups)=", l) or l.strip().lower().startswith(("groups", "grupos")))
     for grp, sev, hint in _LINUX_GROUP_PRIV:
+        others = list(dict.fromkeys(n for u, n, l in _ids if u != _ids[0][0] and f"({grp})" in l))
+        if others:
+            res["findings"].append(("info", f"privesc Linux: {', '.join(others[:5])} en el grupo «{grp}» (no tu "
+                                            "usuario) — objetivo de movimiento lateral"))
         if re.search(rf"\b{grp}\b", gline):
             txt = f"privesc Linux: en el grupo «{grp}» — equivalente a root en este host"
             res["findings"].append((sev, txt))
@@ -19346,6 +19476,12 @@ def _linpeas_findings(out):
             res["next"].append(_cc); _cmds.append(_cc)
         _attach_cmd(res, txt, _cmds[:3])
     # 4) SUID fuera de fábrica → GTFOBins
+    # escribible: importa aunque sea de fábrica, pero el kernel quita el bit SUID al escribir en él
+    _wr = list(dict.fromkeys(re.findall(r"(?m)^\s*You can write SUID file:\s*(/.+?)\s*$", text)))
+    if _wr:
+        res["findings"].append(("alta", "privesc Linux: puedes escribir en fichero(s) SUID — " + ", ".join(_wr[:8])
+                                + (" …" if len(_wr) > 8 else "") + ": al escribir pierden el bit SUID, así que "
+                                "la vía es que root (cron, servicio, otro usuario) los ejecute después"))
     suid = _suid_interesting("\n".join(_linpeas_suid_paths(text)))
     if suid:
         shown = ", ".join(Path(p).name for p in suid[:8]) + (" …" if len(suid) > 8 else "")
@@ -19353,7 +19489,10 @@ def _linpeas_findings(out):
         res["findings"].append(("alta", txt))
         _cmds = []
         for p in suid[:8]:
-            _cc = f"https://gtfobins.github.io/gtfobins/{Path(p).name}/#suid   # SUID confirmado: {p}"
+            # desconocido para linPEAS = no está en GTFOBins: hay que mirar qué hace por dentro
+            _cc = (f"strings {shlex.quote(p)}   # SUID propio, sin ficha en GTFOBins: ¿llama a algo sin ruta absoluta?"
+                   if re.search(re.escape(p) + r" \(Unknown S[UG]ID binary|SUID file: *" + re.escape(p) + r"\s*$", text, re.M)
+                   else f"https://gtfobins.github.io/gtfobins/{Path(p).name}/#suid   # SUID confirmado: {p}")
             res["next"].append(_cc); _cmds.append(_cc)
         _attach_cmd(res, txt, _cmds[:3])
     # 5) sudo conserva variables de carga de librerías (línea 'Matching Defaults entries' de 'sudo -l')
@@ -25700,6 +25839,21 @@ def _downgrade_wrong_product_exploits(vulns, product_word):
                                 "probable cruce de nombres con otro producto, verifica antes de asumir que aplica]")
 
 
+# Productos de Windows que nmap da SIN versión: searchsploit devuelve 20 años de exploits para ellos
+_GENERIC_WIN_PRODUCT_RE = re.compile(
+    r"^Microsoft Windows (?:RPC(?: over HTTP)?|Kerberos|Active Directory LDAP|netbios-ssn)$")
+
+
+def _dc_min_build(services, host=None):
+    """Build MÍNIMO de un DC por su rootDSE (domainControllerFunctionality: 7 = Server 2016 o
+    posterior, 10 = 2025), para cuando no hay RDP ni SMBv1. Solo una cota inferior. Puro."""
+    texts = [(host or {}).get("ldap-rootdse", "")]
+    texts += [(p.get("scripts") or {}).get("ldap-rootdse", "") for p in services]
+    levels = [int(m) for t in texts for m in re.findall(r"domainControllerFunctionality:\s*(\d+)", t or "")]
+    level = max(levels, default=0)
+    return 26100 if level >= 10 else 14393 if level >= 7 else None
+
+
 def vuln_search(services, host=None, whatweb_by_port=None):
     """Por cada versión detectada (product+version), busca en searchsploit.
     Devuelve None si no está instalado, o una lista (una fila por versión única,
@@ -25751,7 +25905,14 @@ def vuln_search(services, host=None, whatweb_by_port=None):
         if cache[name] is None:
             out[-1]["failed"] = True
 
-    build = _detect_win_build(services, host)
+    build = _detect_win_build(services, host) or _dc_min_build(services, host)
+    if build is None or build >= WIN_MODERN_BUILD:   # con un Windows antiguo confirmado sí pueden aplicar
+        for v in out:
+            if _GENERIC_WIN_PRODUCT_RE.match(v["product"]) and v["version"] in ("", "1.0"):
+                for e in v["exploits"]:
+                    if e["sev"] != "baja":
+                        e["sev"] = "baja"
+                        e["title"] += "  [producto genérico sin versión — no se sabe si aplica]"
     if build is not None and build >= WIN_MODERN_BUILD:
         for v in out:
             for e in v["exploits"]:
@@ -25800,20 +25961,35 @@ class _NvdThrottle:
         self._clock = clock
         self._sleep = sleep
         self._hist = []
+        self._lock = threading.Lock()   # con --jobs, el límite de NVD es UNO para todo el proceso
+        self.no_retry = False           # un reintento que tampoco pasa: no se vuelve a esperar
+
+    def cooldown(self):
+        """Espera una ventana entera: NVD rechazó (403/429) aunque nuestra cuenta iba dentro del límite."""
+        self._sleep(self.window + 0.05)
 
     def wait(self):
         """Bloquea lo justo para que la petición que viene no rompa el límite. Se llama
         SIEMPRE antes de disparar la petición (incluida la primera, barata: historial vacío
         → espera 0)."""
-        now = self._clock()
-        self._hist = [t for t in self._hist if now - t < self.window]
-        if len(self._hist) >= self.max_req:
-            delay = self.window - (now - self._hist[0]) + 0.05   # margen pequeño, no exacto al límite
-            if delay > 0:
-                self._sleep(delay)
+        with self._lock:
             now = self._clock()
             self._hist = [t for t in self._hist if now - t < self.window]
-        self._hist.append(now)
+            if len(self._hist) >= self.max_req:
+                delay = self.window - (now - self._hist[0]) + 0.05   # margen pequeño, no exacto al límite
+                if delay > 0:
+                    self._sleep(delay)
+                now = self._clock()
+                self._hist = [t for t in self._hist if now - t < self.window]
+            self._hist.append(now)
+
+
+_NVD_THROTTLES: dict = {}
+
+
+def _nvd_shared_throttle(has_key):
+    """El limitador del proceso: todos los objetivos de --jobs cuentan en la misma ventana."""
+    return _NVD_THROTTLES.setdefault(bool(has_key), _NvdThrottle(has_key=has_key))
 
 
 def _nvd_cvss(metrics):
@@ -25912,31 +26088,75 @@ def _nvd_parse(body, version=""):
         nvd_sev, score = _nvd_cvss(cve.get("metrics") or {})
         out.append({"id": cid, "nvd_sev": nvd_sev, "sev": NVD_SEV_MAP.get(nvd_sev, "media"),
                     "score": score, "desc": desc, "status": _nvd_cve_status(version, cve)})
-    out.sort(key=lambda c: (SEV_ORDER.get(c["sev"], 9),
-                            _NVD_STATUS_ORDER.get(c["status"], 9), -(c["score"] or 0)))
+    out.sort(key=_nvd_sort_key)
     return out
 
 
-def _nvd_query_one(term, version, throttle, api_key=None, timeout=20):
+def _nvd_sort_key(c):
+    return SEV_ORDER.get(c["sev"], 9), _NVD_STATUS_ORDER.get(c["status"], 9), -(c["score"] or 0)
+
+
+# NVD: resultados por página (el máximo que admite la API 2.0) y páginas por término
+NVD_PAGE = 2000
+NVD_MAX_PAGES = 3
+
+
+class _NvdHits(list):
+    """Lista de CVE de un término. `partial` = (leídos, totales) si no se pudieron leer todos."""
+    partial = None
+
+
+def _nvd_query_one(term, version, throttle, api_key=None, timeout=60):
     """Una consulta a NVD por `term` — respeta el rate-limit (`throttle.wait()`) ANTES de
-    disparar la petición, incluso la primera. Devuelve (status_http, lista de _nvd_parse).
-    Error de red o HTTP != 200 (incl. 403/429 por rate-limit o clave inválida) → (status, []); un 200
-    con el JSON cortado → (None, []): ninguno de los dos es «sin CVEs» (ver _nvd_unchecked). Todo
-    sin lanzar — el resto del run sigue normal, igual que cualquier otra fuente externa que
-    falle (mismo criterio que fp_wayback/fp_subdomains)."""
+    disparar cada petición, incluso la primera. Devuelve (status_http, _NvdHits de _nvd_parse).
+    Error de red o HTTP != 200 (incl. 403/429 por rate-limit o clave inválida, tras UN reintento)
+    → (status, []); un 200 con el JSON cortado → (None, []): ninguno de los dos es «sin CVEs» (ver
+    _nvd_unchecked). NVD ordena por fecha de publicación: si no caben todos, se leen la primera
+    página y las ÚLTIMAS (los recientes) y la lista queda marcada como parcial. Todo sin lanzar —
+    el resto del run sigue normal, igual que cualquier otra fuente externa que falle."""
     import urllib.parse
-    throttle.wait()
-    url = f"{NVD_API_URL}?keywordSearch={urllib.parse.quote(term)}&resultsPerPage=20"
     headers = {"apiKey": api_key} if api_key else None
-    # 20 CVEs con sus CPE pasan de largo de los 64 KiB por defecto: el JSON llegaba cortado y salían 0 CVEs
-    status, _hdrs, body = _http_get(url, timeout=timeout, extra_headers=headers, max_bytes=20_000_000)
-    if status != 200:
-        return status, []
-    try:
-        json.loads(body)
-    except ValueError:
-        return None, []
-    return status, _nvd_parse(body, version)
+    base = f"{NVD_API_URL}?keywordSearch={urllib.parse.quote(term)}&resultsPerPage={NVD_PAGE}"
+    hits, start, read, total = _NvdHits(), 0, 0, 0
+    for page in range(NVD_MAX_PAGES):
+        url = base + (f"&startIndex={start}" if start else "")
+        throttle.wait()
+        # los CVE con sus CPE pasan de largo de los 64 KiB por defecto: cortado, el JSON daba 0 CVE
+        status, _hdrs, body = _http_get(url, timeout=timeout, extra_headers=headers, max_bytes=60_000_000)
+        if status in (403, 429) and not getattr(throttle, "no_retry", False):
+            throttle.cooldown()
+            throttle.wait()
+            status, _hdrs, body = _http_get(url, timeout=timeout, extra_headers=headers, max_bytes=60_000_000)
+            throttle.no_retry = status in (403, 429)
+        data = None
+        if status == 200:
+            try:
+                data = json.loads(body)
+            except ValueError:
+                status = None
+        if data is None:
+            if not page:
+                return status, _NvdHits()
+            break
+        got = len(data.get("vulnerabilities") or [])
+        total = max(total, data.get("totalResults") or got)
+        hits += _nvd_parse(body, version)
+        read += got
+        start += got
+        if not page and total > NVD_PAGE * NVD_MAX_PAGES:
+            start = total - NVD_PAGE * (NVD_MAX_PAGES - 1)
+        if not got or start >= total:
+            break
+    hits.sort(key=_nvd_sort_key)
+    if read < total:
+        hits.partial = (read, total)
+    return 200, hits
+
+
+def _nvd_partial(cves):
+    """'solo N de M CVE de X' de cada consulta a NVD que no se pudo leer entera. Puro."""
+    return [f"solo {v['partial'][0]} de {v['partial'][1]} CVE de {v['product']} {v['version']}".rstrip()
+            for v in cves or [] if v.get("partial")]
 
 
 def _nvd_unchecked(cves):
@@ -25969,7 +26189,7 @@ def nvd_cve_search(services, host=None, api_key=None, throttle=None):
         prod = (p["product"] or "").strip()
         if prod:
             uniq.setdefault((prod, (p["version"] or "").strip()), []).append(p)
-    throttle = throttle or _NvdThrottle(has_key=bool(api_key))
+    throttle = throttle or _nvd_shared_throttle(bool(api_key))
     out, cache = [], {}
     for (prod, ver), ps in uniq.items():
         cves, term_used, codes = [], "", []
@@ -25987,7 +26207,24 @@ def nvd_cve_search(services, host=None, api_key=None, throttle=None):
         out.append({"ports": sorted({p["port"] for p in ps}),
                     "service": ps[0]["name"] or "?", "product": prod, "version": ver,
                     "term": term_used, "http_status": status, "cves": cves})
+        if getattr(cves, "partial", None):
+            out[-1]["partial"] = list(cves.partial)
     return out
+
+
+def _cve_cut(found, limit):
+    """(a mostrar, [avisos]) de los CVE de un producto: los que aplican y no caben son otra cosa que
+    los descartados por versión. Primero los que están en rango: con cientos de CVE, los «sin
+    verificar» antiguos los echaban de la lista. Puro."""
+    applies = sorted((c for c in found if c["status"] != "fuera_de_rango"), key=lambda c: c["status"] != "en_rango")
+    notes = []
+    if len(applies) > limit:
+        inside = sum(c["status"] == "en_rango" for c in applies[limit:])
+        notes.append(f"… y {len(applies) - limit} más que no caben aquí ({inside} en rango, "
+                     f"{len(applies) - limit - inside} sin verificar; todos en findings.json)")
+    if len(found) > len(applies):
+        notes.append(f"{len(found) - len(applies)} fuera de rango de versión (no se listan)")
+    return applies[:limit], notes
 
 
 def render_cves(cves):
@@ -25999,6 +26236,8 @@ def render_cves(cves):
     unchecked = _nvd_unchecked(cves)
     if unchecked:
         warn(f"NVD NO contestó para {', '.join(unchecked)}: NO significa que no haya CVEs.")
+    if _nvd_partial(cves):
+        warn(f"NVD: se revisaron {'; '.join(_nvd_partial(cves))}.")
     if not rows:
         if not unchecked:
             info("NVD: sin coincidencias para las versiones detectadas.")
@@ -26008,8 +26247,7 @@ def render_cves(cves):
     rows.sort(key=lambda v: min(SEV_ORDER.get(c["sev"], 9) for c in v["cves"]))
     for v in rows:
         pstr = ",".join(map(str, v["ports"]))
-        shown = [c for c in v["cves"] if c["status"] != "fuera_de_rango"][:12]
-        dropped = len(v["cves"]) - len(shown)
+        shown, notes = _cve_cut(v["cves"], 12)
         print(f"\n  {C_BOLD}{C_CYAN}▸ {_vis_line(v['product'])} {_vis_line(v['version'])}{C_RESET} "
               f"{C_GREY}({pstr}) · término: {_vis_line(v['term'])}{C_RESET}")
         for c in shown:
@@ -26017,8 +26255,8 @@ def render_cves(cves):
             score = f" CVSS {c['score']}" if c.get("score") is not None else ""
             print(f"    {col}[{c['sev']:<7}]{C_RESET} {C_RED}{c['id']}{C_RESET}  "
                   f"{sanitize(c['desc'])[:140]}  {C_GREY}[{statuslbl[c['status']]}{score}]{C_RESET}")
-        if dropped:
-            print(f"    {C_GREY}… y {dropped} más fuera de rango de versión (no se listan){C_RESET}")
+        for note in notes:
+            print(f"    {C_GREY}{note}{C_RESET}")
     print(f"\n  {C_GREY}Severidad = CVSS oficial de NVD. 'en rango'/'fuera de rango' viene de los datos "
           f"de CPE del propio CVE — 'sin verificar' = NVD no acotó versión, revisa a mano. "
           f"Búsqueda por texto (keywordSearch): hay falsos negativos.{C_RESET}\n")
@@ -26329,6 +26567,15 @@ _POST_FOOTHOLD_FINDING_RE = re.compile(
     r"credencial aportada|\(cred [^)]|Pwn3d|credencial[^\n]*v[áa]lida", re.I)
 
 
+# Pasos que explotan o modifican el objetivo: solo valen bajo SU hallazgo, nunca de relleno genérico
+_EXPLOIT_STEP_RE = re.compile(
+    r"git clone http|exploit(?!-db)|\bPoC\b|msfconsole|zerologon|PrintNightmare|add-?computer|"
+    r"account create|-user VICTIMA|impacket-(?:rbcd|dacledit|owneredit|changepasswd)|"
+    r"bloodyAD[^\n]*\s(?:add|set)\s", re.I)
+# Credencial que nombra el hallazgo: «usuario», «usuario:secreto» o (cred usuario)
+_FINDING_USER_RE = re.compile(r"credencial[^\n«]*«([^»:]+)|«([^»:]+)[^»]*» SÍ es una credencial|\(cred ([^)]+)\)")
+
+
 def _cmds_for(finding_text, next_steps, n=3):
     """Comandos de 'next' más RELEVANTES para ESTE hallazgo, no solo "los primeros N del
     footprint entero": un footprint (p. ej. fp_smb en un DC) acumula next-steps de VARIOS
@@ -26363,7 +26610,15 @@ def _cmds_for(finding_text, next_steps, n=3):
         # bug real reportado en vivo contra HTB Forest. Mejor sin comando que uno engañoso:
         # el hallazgo se sigue viendo en Quick Wins, solo que sin un "$ ..." que no es suyo.
         return matched[:n]
-    return list(next_steps[:n])
+    # Relleno genérico: ni código de explotación ajeno (PoC de SMBGhost, addcomputer…: copiarlo puede
+    # tirar el equipo) ni el comando de OTRA credencial
+    pool = [c for c in next_steps if not _EXPLOIT_STEP_RE.search(c)]
+    m = _FINDING_USER_RE.search(finding_text)
+    if m:
+        user = re.split(r"[\\/]", next(g for g in m.groups() if g))[-1]
+        mine = re.compile(rf"(?<![\w.-]){re.escape(user)}(?![\w-])|\bUSER\b", re.I)
+        pool = [c for c in pool if mine.search(c)]
+    return pool[:n]
 
 
 def _card_order(card):
@@ -26449,8 +26704,9 @@ def quick_wins(footprints, vulns=None):
     # comentarios distintos (p. ej. GetNPUsers desde SMB y desde LDAP, con '# AS-REP roast (con
     # creds)' vs '# AS-REP roast (con credenciales válidas)') se consideraba distinto y salía
     # DUPLICADO en el informe — justo lo que este dedup debía evitar.
+    # Primero reparten los dirigidos: un relleno genérico no le quita el comando al hallazgo dueño.
     seen_cmds = set()
-    for w in wins:
+    for w in sorted(wins, key=lambda w: not w["targeted"]):
         kept = []
         for c in w["cmds"]:
             key = c.split("   #", 1)[0].rstrip()
@@ -27405,7 +27661,8 @@ def _all_findings(services, host, footprints, vulns):
         # pero no inflan «Hallazgos: N» ni las tarjetas.
         meta = fpr.get("phase") in ("scanmeta", "coverage")
         all_findings += [f for f in fpr["findings"] if not (meta and f[0] == "info")]
-    for label, line in highlight(services, host):
+    covered = any(fpr.get("proto") == "nse-vuln" for fpr in footprints)
+    for label, line in highlight(services, host, skip_vulns=covered):
         all_findings.append(("media", f"{label}: {line}"))
     for v in (vulns or []):
         if v["exploits"]:
@@ -27466,8 +27723,13 @@ def _actionable_cards(all_findings, wins):
     antes el mismo hallazgo salía como quick win y otra vez como accionable justo debajo.
     Primero los que traen comando; dentro de cada severidad se conserva el orden. Puro."""
     cards: dict = {}
+
+    def _key(text):   # el mismo hecho con otra credencial es la MISMA tarjeta (ver _all_findings)
+        return _CRED_TAG_RE.sub("(cred)", text)
+    merged = {_key(t): t for _s, t in all_findings}
     for w in wins:
-        card = cards.setdefault(w["title"], {"sev": w["sev"], "cmds": [], "tip": None, "targeted": False})
+        title = merged.get(_key(w["title"]), w["title"])
+        card = cards.setdefault(title, {"sev": w["sev"], "cmds": [], "tip": None, "targeted": False})
         card["cmds"] += [c for c in w["cmds"][:2] if c not in card["cmds"]]
         card["tip"] = card["tip"] or w.get("tip")
         card["targeted"] = card["targeted"] or bool(w.get("targeted"))
@@ -27526,10 +27788,17 @@ def _html_actionable_block(all_findings, wins):
     return sev_bar_html, len(rows), block, context_html
 
 
+def _ports_count(services):
+    """'22', o '22 + 9 UDP sin confirmar' si hay UDP sin respuesta (open|filtered)."""
+    n = sum(map(_confirmed_open, services))
+    return f"{n} + {len(services) - n} UDP sin confirmar" if n < len(services) else str(n)
+
+
 def _html_cards(services, footprints, all_findings):
     n_crit = sum(1 for s, _ in all_findings if s == "critica")
     n_alta = sum(1 for s, _ in all_findings if s == "alta")
     n_protos = len(_group_footprints_by_protocol(footprints))
+    n_unsure = sum(not _confirmed_open(p) for p in services)
     _pt = _posture_score(all_findings)
     _band = (_pt["band"] or "").lower()
     # color de la banda de exposición (lo reusa también la cabecera): crítica→rojo, alta→naranja,
@@ -27544,7 +27813,8 @@ def _html_cards(services, footprints, all_findings):
     _expo_bd = _posture_breakdown(_pt)
     _expo_attr = (' title="' + _h(_expo_bd) + '"') if _expo_bd else ""
     cards = [
-        ("Puertos abiertos", len(services), "", "", ""),
+        ("Puertos abiertos" + (f" (+{n_unsure} UDP sin confirmar)" if n_unsure else ""),
+         len(services) - n_unsure, "", "", ""),
         ("Protocolos", n_protos, "", "", ""),
         ("Críticas", n_crit, "sev-critica" if n_crit else "", "", ""),
         ("Altas", n_alta, "sev-alta" if n_alta else "", "", ""),
@@ -27768,16 +28038,14 @@ def _html_cve_block(cves):
     blocks_c = []
     for v in rows_c:
         pstr = ",".join(map(str, v["ports"]))
-        shown = [c for c in v["cves"] if c["status"] != "fuera_de_rango"][:10]
-        dropped = len(v["cves"]) - len(shown)
+        shown, notes = _cve_cut(v["cves"], 10)
         _crows = []
         for c in shown:
             _score = f' CVSS {c["score"]}' if c.get("score") is not None else ""
             _crows.append(f'<tr><td><span class="badge {c["sev"]}">{c["sev"].upper()}</span></td>'
                           f'<td class="p">{_h(c["id"])}</td><td>{_h(c["desc"][:200])}</td>'
                           f'<td class="miss">{_h(_statuslbl.get(c["status"], c["status"]))}{_score}</td></tr>')
-        more_c = (f'<p class="miss">… y {dropped} más fuera de rango de versión (no se listan)</p>'
-                  if dropped else "")
+        more_c = "".join(f'<p class="miss">{_h(note)}</p>' for note in notes)
         blocks_c.append(
             f'<h3>{_h(v["product"])} {_h(v["version"])} '
             f'<span class="miss">({pstr} · término: {_h(v["term"])})</span></h3>'
@@ -27943,7 +28211,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     nav_html = _html_toc(
         n_cards, sum(1 for f in all_findings if f[0] not in ("critica", "alta")),
         min((f[0] for f in all_findings), key=lambda v: SEV_ORDER.get(v, 9), default=""), sev_bar_html,
-        len(services), fp_toc,
+        sum(map(_confirmed_open, services)), fp_toc,
         [e for e, present in ((("sec-vulns", "Exploits (EDB)", n_edb), vuln_html),
                               (("sec-cves", "CVEs (NVD)", n_c), cve_html),
                               (("sec-web", "Fuzzing web/vhosts", None), web_html),
@@ -27980,7 +28248,7 @@ def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts,
     {why_btn}
     <button class="btn" id="copyall" title="copia los comandos sugeridos ejecutables, sin repetir (ni plantillas, ni manuales, ni lo ya ejecutado)">Copiar comandos</button>
   </div></div>
-  <details open id="sec-ports"><summary>Puertos y servicios <span class="pill">{len(services)}</span></summary>
+  <details open id="sec-ports"><summary>Puertos y servicios <span class="pill">{_ports_count(services)}</span></summary>
     <div class="body">{ports_tbl}</div></details>
   {fp_html}
   {vuln_html}
@@ -28070,9 +28338,10 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
             L.append(f"| {s} | {_CONF_DISP[_confidence_for(s, t)]} | {_md_esc(t)} |")
         L.append("")
 
-    L += [f"## Puertos y servicios ({len(services)})", "", "| Puerto | Servicio | Versión | Banner |", "|---|---|---|---|"]
+    L += [f"## Puertos y servicios ({_ports_count(services)})", "",
+          "| Puerto | Estado | Servicio | Versión | Banner |", "|---|---|---|---|---|"]
     for p in sorted(services, key=lambda x: (x["proto"], x["port"])):
-        L.append(f"| {p['port']}/{p['proto']} | {_md_esc(p['name'] or '?')} | {_md_esc(version_str(p))} | {_md_esc(p.get('banner', ''))} |")
+        L.append(f"| {p['port']}/{p['proto']} | {_md_esc(p.get('state') or 'open')} | {_md_esc(p['name'] or '?')} | {_md_esc(version_str(p))} | {_md_esc(p.get('banner', ''))} |")
     L.append("")
 
     # Agrupado por protocolo REAL (ver _group_footprints_by_protocol): footprint anónimo +
@@ -28129,14 +28398,12 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
               "CVE contra la versión detectada por nmap; 'sin verificar' = NVD no acotó versión._", ""]
         for v in rows_c:
             L.append(f"### {_md_esc(v['product'])} {_md_esc(v['version'])} ({','.join(map(str, v['ports']))})")
-            shown = [c for c in v["cves"] if c["status"] != "fuera_de_rango"][:15]
+            shown, notes = _cve_cut(v["cves"], 15)
             for c in shown:
                 _score = f" CVSS {c['score']}" if c.get("score") is not None else ""
                 L.append(f"- [{c['sev']}] {c['id']} — {_md_esc(c['desc'][:200])} "
                          f"[{_statuslbl_md.get(c['status'], c['status'])}{_score}]")
-            dropped = len(v["cves"]) - len(shown)
-            if dropped:
-                L.append(f"- _… y {dropped} más fuera de rango de versión (no se listan)_")
+            L += [f"- _{note}_" for note in notes]
             L.append("")
 
     if any(web_hits.values()) or vhosts:
@@ -28273,8 +28540,9 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
         data = {
             "target": ip, "name": name or "", "generated": when, "preliminary": preliminary,
             "palantir_version": __version__,
-            "ports": [{k: p[k] for k in ("port", "proto", "name", "product", "version",
-                                         "extrainfo", "banner", "scripts")} for p in services],
+            "ports": [dict({k: p[k] for k in ("port", "proto", "name", "product", "version",
+                                              "extrainfo", "banner", "scripts")},
+                           state=p.get("state") or "open") for p in services],
             "host_scripts": host,
             # Las claves internas con prefijo '_' (metadata transitoria: '_cmd_for' de
             # _attach_cmd, '_ldap_signing_disabled' de nxc_auth, '_pending_kerbrute', etc.) NO se
@@ -28726,11 +28994,14 @@ def _diff_scans(prev, cur):
 
     pv_ports = {_diff_port_key(p): p for p in _ports(prev)}
     cu_ports = {_diff_port_key(p): p for p in _ports(cur)}
-    ports_added = [cu_ports[k] for k in cu_ports if k not in pv_ports]
-    ports_removed = [pv_ports[k] for k in pv_ports if k not in cu_ports]
+    # un UDP open|filtered (sin respuesta) no es un puerto que aparezca, desaparezca ni cambie; si
+    # ahora SÍ contesta, es nuevo
+    ports_added = [p for k, p in cu_ports.items()
+                   if _confirmed_open(p) and not (k in pv_ports and _confirmed_open(pv_ports[k]))]
+    ports_removed = [p for k, p in pv_ports.items() if _confirmed_open(p) and k not in cu_ports]
     ports_changed = []
     for k in cu_ports:
-        if k in pv_ports:
+        if k in pv_ports and _confirmed_open(pv_ports[k]) and _confirmed_open(cu_ports[k]):
             a, b = pv_ports[k], cu_ports[k]
             if inc_cur and not (b.get("name") or b.get("product")):
                 continue                     # sin enumerar en el nuevo: no es un cambio de servicio
@@ -28931,7 +29202,7 @@ def write_index(outdir):
         name = data.get("name") or ""
         discovered = data.get("domains") or []
         label = f"{ip} ({name})" if name else (f"{ip} ({', '.join(discovered)})" if discovered else ip)
-        n_ports = len(data.get("ports", []))
+        n_ports = len([p for p in data.get("ports") or [] if not isinstance(p, dict) or _confirmed_open(p)])
         sevs = {}
         for f in data.get("findings", []):
             sevs[f.get("sev", "info")] = sevs.get(f.get("sev", "info"), 0) + 1
@@ -30174,8 +30445,10 @@ def _append_ad_path(footprints, ip, services, local_auth, base):
         # exploit-db … — verificar") y los destacados NSE ("NSE marca VULNERABLE: …") NO son abusos
         # AD y sus textos podían chocar por azar con una regla amplia (un producto llamado p. ej.
         # "GoodSync Server" disparaba un 'Camino a Domain Admin' CRÍTICO inventado). Todas las aristas
-        # AD reales nacen de footprints, así que restringir la entrada no pierde ninguna.
-        findings = [f for fp in footprints for f in fp["findings"]]
+        # AD reales nacen de footprints, así que restringir la entrada no pierde ninguna. El footprint
+        # 'nse-vuln' (añadido por _add_nse_vulns antes del reasoner) tampoco entra: su "VULNERABLE" no
+        # es un abuso AD y podría forjar un camino falso.
+        findings = [f for fp in footprints if fp.get("proto") != "nse-vuln" for f in fp["findings"]]
         cmds = {t: c for fp in footprints for t, c in (fp.get("_cmd_for") or {}).items()}
         # «Tienes credencial» = un login CONFIRMADO, no que se pasara -u (con --local-auth, solo
         # LDAP prueba una cuenta de dominio).
@@ -30363,7 +30636,10 @@ def expand_targets(specs):
             rip = socket.gethostbyname(s)
             out.append((rip, s))
         except (OSError, ValueError):              # ValueError: nombre imposible de codificar (IDNA)
-            warn(f"no pude resolver '{s}', lo ignoro.")
+            try:                                   # nombre con solo registro AAAA
+                out.append((socket.getaddrinfo(s, None, socket.AF_INET6)[0][4][0], s))
+            except (OSError, ValueError):
+                warn(f"no pude resolver '{s}', lo ignoro.")
     seen, dedup = set(), []
     for ip, name in out:
         key = (ip, name)
@@ -30717,6 +30993,17 @@ _INTERRUPTED_NOTE = ("El run se INTERRUMPIÓ (Ctrl-C o error) antes de terminar:
                      "falta NO se comprobó. Repite con --resume.")
 
 
+def _ipv6_args(args):
+    """Copia de `args` sin las fases que construyen órdenes o URL con la IP y no admiten IPv6."""
+    off = {"no_footprint": True, "no_creds": True, "no_fuzz": True, "no_vhost_fuzz": True, "default_creds": False,
+           "user": None, "password": None, "hash": None, "user_list": None, "pass_list": None,
+           "creds_file": None, "spray": None}
+    new = argparse.Namespace(**vars(args))
+    for k, v in off.items():
+        setattr(new, k, v)
+    return new
+
+
 def run_one(ip, name, args, folder=None):
     """Escaneo + footprint + creds + exploits + fuzz + informes de UN objetivo.
     'name' es el hostname (si el objetivo se dio por nombre); se añade a los dominios.
@@ -30774,6 +31061,7 @@ def run_one(ip, name, args, folder=None):
     # -sS inicial salió a 0 se SALTABA su propio reintento -sT (el guard `not CONNECT` ya era
     # falso) → los objetivos no-web quedaban en 0 puertos y se descartaban en silencio.
     _initial_connect = (scan_type() == "-sT")
+    _fase1 = "fast"   # último barrido completo lanzado (ver «No hay puertos abiertos» más abajo)
     ports = fast_ports(ip, nmapdir, args.min_rate, args.top, stealth=args.stealth,
                        source_port=args.source_port, ports=forced_ports, tunnel=args.tunnel)
     if ports is None:
@@ -30802,8 +31090,9 @@ def run_one(ip, name, args, folder=None):
         # mismo síntoma que --tunnel existe para tratar — así que este reintento concreto
         # fuerza tunnel=True (perfil sin pérdidas: -T3, sin --min-rate, 10 reintentos) SIEMPRE,
         # pase lo que pase con args.tunnel.
+        _fase1 = "fast_connect"
         ports = fast_ports(ip, nmapdir, args.min_rate, args.top, stealth=args.stealth,
-                           source_port=args.source_port, ports=forced_ports, tunnel=True, tag="fast_connect")
+                           source_port=args.source_port, ports=forced_ports, tunnel=True, tag=_fase1)
     if not ports and not forced_ports:
         # Algunos WAF/CDN/firewalls detectan y bloquean el PATRÓN de un barrido masivo
         # (muchos puertos en poco tiempo) pero dejan pasar una conexión HTTP normal —
@@ -30818,8 +31107,12 @@ def run_one(ip, name, args, folder=None):
             scan_gaps.append(("media", "El barrido de puertos no devolvió nada: SOLO se miraron 80/443/8080/8443. "
                                        "El resto de puertos está SIN comprobar (revisa VPN/filtrado y repite)."))
     if not ports:
-        warn("No hay puertos abiertos (o el host filtra todo).")
-        _mark_stale_report(base, "no se encontró ningún puerto abierto" if ports is not None
+        _why1 = _scan_problem(_fase1, nmapdir / f"{_fase1}.xml")
+        if _why1:
+            err(f"Fase 1 sin resultado ({_why1}): NO significa que no haya puertos abiertos.")
+        else:
+            warn("No hay puertos abiertos (o el host filtra todo).")
+        _mark_stale_report(base, "no se encontró ningún puerto abierto" if ports is not None and not _why1
                            else "la Fase 1 de nmap falló")
         return False
     if args.resume and port_args[:2] != ["-p", "80,443,8080,8443"]:
@@ -30872,7 +31165,7 @@ def run_one(ip, name, args, folder=None):
              f"{', '.join(map(str, missing))} — no entran en el resto del recon (footprint/informe). "
              f"Probable rate-limit/flapping tras dos barridos completos seguidos, no necesariamente "
              f"que el puerto esté cerrado de verdad. Compruébalo a mano "
-             f"(nmap -sV -p {','.join(map(str, missing))} {ip}) o repite el run — --resume NO sirve "
+             f"(nmap {'-6 ' if ':' in ip else ''}-sV -p {','.join(map(str, missing))} {ip}) o repite el run — --resume NO sirve "
              f"aquí, reutilizaría este mismo resultado sin volver a preguntarle al objetivo.")
     want_udp = args.udp   # --no-udp manda también con --default-creds
     udp_problem = None
@@ -30969,6 +31262,7 @@ def run_one(ip, name, args, folder=None):
             _early_footprints = [_norm_fp(dict(f)) for f in prev_creds]
             if prev_spray:
                 _early_footprints.append(dict(prev_spray, phase="spray"))
+        _add_nse_vulns(_early_footprints, ip, services, host)
         _early_phases_done = list(_early_prev.get("phases_done", [])) if _early_prev else []
         _early_vulns = (_early_prev.get("vulns") or []) if _early_prev else []
         _early_cves = (_early_prev.get("cves") or []) if _early_prev else []
@@ -30979,12 +31273,15 @@ def run_one(ip, name, args, folder=None):
         chown_results(base)
         good(f"Informe HTML preliminar (solo escaneo; footprint/credenciales en curso): {base / 'report.html'}")
 
+    if ":" in ip:
+        args = _ipv6_args(args)
+        warn(_IPV6_GAP)
     # Puertos web: separa primarios de ESPEJOS (80→443, 8080→8443… el mismo sitio en
     # varios puertos a la vez) UNA SOLA VEZ aquí arriba — antes cada fase (footprint,
     # fuzzing, vhost) repetía este chequeo por su cuenta, y footprint_services ni
     # siquiera lo hacía: footprinteaba (y, peor, le lanzaba nikto/nuclei/wpscan/katana
     # a) CADA puerto espejo por separado — el mismo sitio, hasta 2-4 veces.
-    webs = [p for p in services if is_web(p)]
+    webs = [] if ":" in ip else [p for p in services if is_web(p)]   # las URL con IPv6 literal no se arman
     if webs and extra_dom:        # una entrada vieja en /etc/hosts manda todo lo que va por nombre a otra máquina
         _ips = _host_ips(extra_dom)
         if _ips and ip not in _ips:
@@ -31058,6 +31355,7 @@ def run_one(ip, name, args, folder=None):
         fps = scans.view(footprints)
         if fresh_creds_provided:
             fps = list(fps) + _fold_creds(fresh_creds_provided, prev_creds_provided)
+        _add_nse_vulns(fps, ip, services, host)
         done = ["banner"] if banners_done else []
         # con kerbrute diferido pendiente, el footprint no está completo: --resume lo rehace
         if footprint_ok and not any(f.get("_pending_kerbrute") for f in fps):
@@ -31316,9 +31614,13 @@ def run_one(ip, name, args, folder=None):
                 if _nvd_bad:
                     scan_gaps.append(("media", f"CVEs (NVD) NO comprobados para {', '.join(_nvd_bad)}: NO significa "
                                                "que no haya. Repite con --resume."))
-                cve_ok = not _nvd_bad             # con fallos no se da por hecha: --resume la reintenta
+                # con fallos (o una página perdida, que no es el tope) no se da por hecha: --resume la reintenta
+                cve_ok = not _nvd_bad and not any(v["partial"][0] < NVD_PAGE * NVD_MAX_PAGES
+                                                  for v in cves if v.get("partial"))
             except Exception as e:
                 _phase_fail("CVEs (NVD)", e, base)
+        if _nvd_partial(cves):
+            scan_gaps.append(f"CVEs (NVD): se revisaron {'; '.join(_nvd_partial(cves))}.")
 
     # TEMA 6 (retroalimentación): credenciales por defecto que la Fase 5c confirma por sí misma
     # (SMB/SSH/WinRM/MySQL/Oracle/IPMI… — ver _cc_nxc/cc_*) se sueldan al pool de reutilización de
@@ -31482,6 +31784,7 @@ def run_one(ip, name, args, folder=None):
     # ambos aparecen — ver _combine_relay_opportunity. ANTES del reasoner (su arista nace de este
     # hallazgo) y de los rellenos de placeholders (que así rellenan también su comando).
     _combine_relay_opportunity(footprints, ip)
+    _add_nse_vulns(footprints, ip, services, host)
     _demote_redundant_krb(footprints)
     _append_ad_path(footprints, ip, services, args.local_auth, base)
     render_footprint(footprints)
@@ -31597,7 +31900,7 @@ def run_one(ip, name, args, folder=None):
     # ACTIVO (puede bloquear cuentas) pero pedido explícitamente con --spray; kerbrute --safe lo
     # protege. Solo en un DC con dominio resuelto (ver _spray_phase).
     spray_fp, spray_hits = None, []
-    if SPRAY_PASSWORDS:
+    if SPRAY_PASSWORDS and ":" not in ip:
         try:
             ad_domain_for_spray = _pick_ad_domain(domains, extra_dom, getattr(args, "domain", None),
                                         declared=_declared_ad_domain(services, host))
@@ -32586,7 +32889,24 @@ def _drop_inherited_ccache():
              "credencial que le des, no ese ticket).")
 
 
+def _nt_hash(value):
+    """'LM:NT' (o ':NT'), como lo da secretsdump, → NT: las órdenes anteponen ':' y con el par salían
+    inválidas. Cualquier otra cosa se deja como está. Puro."""
+    v = _unquote_cred(value)
+    m = re.fullmatch(r"(?:[0-9a-fA-F]{32})?:([0-9a-fA-F]{32})", v)
+    return m.group(1) if m else value
+
+
+def _lossy_output():
+    """En una terminal que no es UTF-8, los marcos y flechas salen como '?' en vez de tumbar el run."""
+    for stream in (sys.stdout, sys.stderr):
+        if (getattr(stream, "encoding", "") or "").lower().replace("-", "") != "utf8":
+            try:
+                stream.reconfigure(errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass   # salida sustituida (StringIO, ya cerrada): no hay nada que ajustar
 def main():
+    _lossy_output()
     _drop_inherited_ccache()
     ap = _build_argparser()
     _ABORT.clear()
@@ -32647,6 +32967,9 @@ def main():
     global USERENUM_WORDLIST, NO_USERENUM, SPRAY_PASSWORDS, SHOW_SECRETS, VERBOSE, LOOT, LOOT_MAX_MB
     global FUZZ_BUDGET_S, WEB_SEQUENTIAL
     SHOW_SECRETS = not args.hide_secrets
+    if args.hash:
+        _register_secret(_unquote_cred(args.hash))   # tal como se escribió (sale en el eco de la orden)
+        args.hash = _nt_hash(args.hash)
     # Registra la credencial aportada (una sola --pass/--hash) para enmascararla en commands.log y el
     # eco de --verbose si --hide-secrets. Las wordlists -U/-P NO se registran (serían miles de
     # entradas y volverían lento cada run_capture); los aciertos de spray entran por el pool (_pool_add).
@@ -32734,7 +33057,9 @@ def main():
              "credenciales por defecto); lo que falte o no exista se escanea/calcula de cero — si es un "
              "objetivo nuevo sin datos previos, equivale a un escaneo normal.")
     if args.stealth:
-        warn("Modo sigiloso: nmap a -T2/fragmentado y ffuf con delay — todo mucho más lento.")
+        warn("Modo sigiloso: nmap a -T2/fragmentado y ffuf con delay — todo mucho más lento." if is_root() and not args.connect
+             else "Modo sigiloso: sin SYN raw (sin root o con --tcp-connect) nmap NO fragmenta; --stealth "
+                  "solo baja la velocidad (-T2) y ffuf va con delay.")
     if args.tunnel:
         info("Modo --tunnel/--pivoting: connect scan (-sT) + timing apto para túnel (sin --min-rate, "
              "--max-retries 10) para no perder puertos por un pivot (ligolo-ng/chisel/SOCKS).")
@@ -32799,7 +33124,7 @@ def main():
     # — si no, cada IP del rango se come un -p- completo aunque no exista (una /24 con 50 vivas
     # = 200 escaneos tirados). Solo poda IPs que SALEN del rango; las IPs sueltas/hostnames
     # escritos a mano se escanean siempre (una box de HTB no responde a ping, por eso -Pn).
-    sweep_specs = [s for s in specs if _is_multihost_spec(s)]
+    sweep_specs = [s for s in specs if _is_multihost_spec(s) and ":" not in s]
     if args.sweep and sweep_specs and not args.tunnel:
         live = host_discovery(sweep_specs, source_port=args.source_port)
         if live is not None:
