@@ -2250,7 +2250,460 @@ def _selftest_aud_web():
 
 def _selftest_aud_servicios():
     """Regresiones de la auditoría 2.39.2: lote servicios."""
-    pass
+    import contextlib
+    import ftplib
+    import smtplib
+    import tempfile
+
+    @contextlib.contextmanager
+    def sim(**kw):
+        old = {k: globals().get(k) for k in kw}
+        globals().update(kw)
+        try:
+            yield
+        finally:
+            globals().update(old)
+
+    argvs = []
+
+    def fake(fn):
+        def _rc(cmd, timeout=None, **kw):
+            argvs.append(list(cmd))
+            r = fn(list(cmd), kw)
+            return r if isinstance(r, tuple) else (0, r)
+        return _rc
+
+    def texts(res, sev=None):
+        return [t for s, t in res["findings"] if sev in (None, s)]
+
+    def gaps(res):                # lo que el ledger de cobertura da por no comprobado
+        return " | ".join(res.get("gaps", []))
+
+    def svc(port, name="", **kw):
+        return dict({"port": port, "proto": "tcp", "name": name, "product": "", "version": "", "extrainfo": "",
+                     "tunnel": "", "banner": "", "scripts": {}}, **kw)
+
+    quiet = {"have": lambda t: True, "nxc_bin": lambda: None, "grab_banner": lambda *a, **k: ""}
+
+    def srv3():   # MSSQL: el comando repite el modo con el que se validó
+        c = _cred_use_cmd("mssql", "10.0.0.1", "maria", "Clave1", domain="corp.htb")
+        assert c.startswith("impacket-mssqlclient corp.htb/maria:Clave1@10.0.0.1 -windows-auth"), c
+        h = _cred_use_cmd("mssql", "10.0.0.1", "maria", "aabbccdd", is_hash=True)
+        assert "-hashes" in h and "-windows-auth" in h and "maria:aabbccdd@" not in h, h
+        assert "-windows-auth" not in _cred_use_cmd("mssql", "10.0.0.1", "app", "x", local_auth=True)
+        assert "--local-auth" in _cred_use_cmd("wmi", "10.0.0.1", "ana", "x", local_auth=True)
+
+        # entra 'sa' (login SQL) o la sesión nula (Windows auth): todo lo que sigue usa esa identidad
+        for who, extra, imp in (("sa", ["--local-auth"], "impacket-mssqlclient sa:''@10.0.0.1 -no-pass -port 1444"),
+                                ("", [], "impacket-mssqlclient '':''@10.0.0.1 -windows-auth -no-pass -port 1444")):
+            def rc(cmd, kw, who=who):
+                return "MSSQL 10.0.0.1 1444 S [+] S\\x: (Pwn3d!)" if cmd[4] == who else "MSSQL 10.0.0.1 1444 S [-] no"
+            mods = []
+            with sim(nxc_bin=lambda: "NXC", run_capture=fake(rc),
+                     _run_nxc_mods=lambda res, cmd, *a, mods=mods: (mods.append(cmd), (0, "", None))[1],
+                     _nxc_split_by_module=lambda o, m: {x: "" for x in m}):
+                argvs.clear()
+                res = fp_mssql("10.0.0.1", [svc(1444)], [], {}, False)
+            assert mods == [["NXC", "mssql", "10.0.0.1", "-u", who, "-p", ""] + extra + ["--port", "1444"]], mods
+            rce = [n for n in res["next"] if n.startswith("nxc mssql")][0]
+            assert ("--local-auth" in rce) == bool(extra) and "--port 1444" in rce, rce
+            assert any(n.startswith(imp) for n in res["next"]), res["next"]
+            assert all("--port" in a for a in argvs), argvs
+            assert "USER:'PASS'@10.0.0.1 -port 1444" in res["next"][-1], res["next"][-1]
+
+        def rc2(cmd, kw):     # login SQL: con -windows-auth falla
+            if "-windows-auth" in cmd:
+                return "[-] ERROR(S): Login failed for user"
+            return "appdb\n" if "sys.databases" in kw["input_text"] else ""
+        with sim(have=lambda t: True, run_capture=fake(rc2)):
+            res = _fp("mssql", "MSSQL", [1444])
+            _db_enum(res, "mssql", "10.0.0.1", 1444, "PublicUser", "pw", None)
+        last = res["next"][-1]
+        assert "-windows-auth" not in last and "-port 1444" in last, last
+
+    def srv4():   # sudo -l: etiquetas delante de NOPASSWD y comandos concretos con contraseña
+        head = "User bob may run the following commands on h:\n"
+        for rule in ("(root) SETENV: NOPASSWD: /opt/x.sh", "(root) NOEXEC: NOPASSWD: /opt/x.sh",
+                     "(root) NOPASSWD: LOG_OUTPUT: /opt/x.sh", "(root) CWD=* NOPASSWD: /opt/x.sh"):
+            assert _parse_sudo_l(head + "    " + rule)[2] == ["x.sh"], rule
+        assert _parse_sudo_l(head + "    (root) NOPASSWD: sudoedit /etc/hosts")[2] == ["sudoedit"]
+        assert _parse_sudo_l(head + "    (ALL : ALL) SETENV: ALL") == (False, True, [])
+
+        out = ("__PALANTIR_SUDO__\n" + head + "    (ALL : ALL) /usr/bin/vim /etc/x.conf\n"
+               "    (root) SETENV: /usr/bin/python3 /opt/s.py\n")
+        with sim(_sshpass_bin=lambda: "sshpass", run_capture=fake(lambda c, k: out)):
+            res = _fp("ssh", "SSH", [22])
+            _ssh_post_enum(res, "10.0.0.1", 22, "bob", "pw")
+        t = [x for x in texts(res, "alta") if "contraseña conocida" in x]
+        assert t and "/usr/bin/vim /etc/x.conf" in t[0] and "LD_PRELOAD" in t[0], res["findings"]
+        lp = _linpeas_findings("(root) /not/sudo\n" + head + "    (ALL, !root) /bin/bash\n")
+        t = [x for x in texts(lp, "media") if "pide contraseña" in x]
+        assert t and "/bin/bash" in t[0] and "/not/sudo" not in t[0] and "conocida" not in t[0], lp["findings"]
+        assert not any("sudo" in x for x in texts(_linpeas_findings("(root) /not/sudo\n"), "media"))
+
+        # la orden sugerida respeta el usuario, las excepciones y sudoedit
+        for rule, sev, cmd in (
+                ("(ALL) NOPASSWD: ALL", "critica", "sudo /bin/sh "),
+                ("(ana) NOPASSWD: ALL", "alta", "sudo -u ana /bin/sh "),
+                ("(ALL, !root) NOPASSWD: ALL", "alta", "sudo -u#-1 /bin/sh "),
+                ("(ALL) NOPASSWD: ALL, !/bin/sh", "critica", "sudo env /bin/sh "),
+                ("(ana) NOPASSWD: /usr/bin/find", "alta", "sudo -u ana find "),
+                ("(root) NOPASSWD: sudoedit /etc/motd", "alta", "sudoedit /etc/motd "),
+                ("(root) NOPASSWD: /opt/x.sh", "alta", "ls -l /opt/x.sh; sudo /opt/x.sh ")):
+            lp = _linpeas_findings(head + "    " + rule + "\n")
+            assert lp["findings"][0][0] == sev and lp["next"][0].startswith(cmd), (rule, lp["findings"], lp["next"])
+        out = "__PALANTIR_SUDO__\n" + head + "    (ana) NOPASSWD: ALL\n    (web : web) sudoedit /srv/*/x\n"
+        with sim(_sshpass_bin=lambda: "sshpass", run_capture=fake(lambda c, k: out)):
+            res = _fp("ssh", "SSH", [22])
+            _ssh_post_enum(res, "10.0.0.1", 22, "bob", "pw")
+        assert not texts(res, "critica") and any("no como root" in t for t in texts(res, "alta")), res["findings"]
+        assert any("'sudoedit -u web /srv/*/x'" in n for n in res["next"]), res["next"]
+
+    nodata = ".1.3.6.1.2.1.25 = No Such Object available on this agent at this OID\n"
+
+    def srv9():   # SNMP con vista limitada: no es «árbol accesible» y se buscan otras communities
+        def rc(cmd, kw):
+            if cmd[0] == "onesixtyone":
+                return "10.0.0.1 [public] x\n10.0.0.1 [interna] x\n"
+            if "1.3.6.1.2.1.1.1.0" in cmd:
+                return ".1.3.6.1.2.1.1.1.0 = STRING: Linux\n"
+            return nodata if "public" in cmd else ".1.3.6.1.2.1.25.4.2.1.2.1 = STRING: \"sshd\"\n"
+        with tempfile.NamedTemporaryFile("w") as wl, sim(have=lambda t: True, run_capture=fake(rc),
+                                                          SNMP_WORDLIST=wl.name, _commands_log=lambda: None):
+            res = fp_snmp("10.0.0.1", [svc(161)], [], {}, True)
+        assert any("vista limitada" in t for t in texts(res)), res["findings"]
+        assert any("otra community" in t and "interna" in t for t in texts(res)), res["findings"]
+        assert not any(s["ok"] for s in res["steps"] if "-c public 10.0.0.1 1.3.6.1.2.1.25" in s["cmd"])
+        assert not gaps(res) and any(n.startswith("snmpbulkwalk -v2c -c interna ") for n in res["next"]), res
+        with sim(have=lambda t: True, run_capture=fake(rc)):
+            argvs.clear()
+            res = cc_snmp("10.0.0.1", [svc(161)], False)
+        assert any("private" in a for a in argvs), argvs      # no para en la de vista limitada
+        assert len(res["steps"]) == len(argvs), res["steps"]
+
+        def mute(cmd, kw):     # sin respuesta al recorrer: no es «vista limitada», es que no se sabe
+            if "1.3.6.1.2.1.1.1.0" in cmd or cmd[-1] == "1.3.6.1.2.1.1":
+                return '.1.3.6.1.2.1.1.4.0 = STRING: "Me <me@example.org>"\n'
+            return 1, "Timeout: No Response from 10.0.0.1"
+        with sim(have=lambda t: True, run_capture=fake(mute), _commands_log=lambda: None):
+            res = fp_snmp("10.0.0.1", [svc(161)], [], {}, False)
+        assert "sin comprobar" in gaps(res) and not any("limitada" in t or "email" in t for t in texts(res)), res
+        assert _snmp_dump_cmd("10.0.0.1", "a b", "-v1").startswith("snmpwalk -v1 -c 'a b' 10.0.0.1 ")
+
+    def srv10():  # DMARC: se pregunta al mismo servidor y sin respuesta no hay veredicto
+        def rc(cmd, kw):
+            if "NS" in cmd:
+                return "ns1.corp.htb.\n" if "@10.0.0.1" in cmd else ""
+            if "@10.0.0.1" not in cmd and "axfr" not in cmd:
+                return ""
+            if "_dmarc.corp.htb" in cmd:
+                return 9, ";; connection timed out; no servers could be reached\n"
+            return "10.0.0.1\n" if "a" in cmd else ""
+        with sim(have=lambda t: True, run_capture=fake(rc)):
+            argvs.clear()
+            res = fp_dns_nameservers(["corp.htb"], None, dc_ip="10.0.0.1")
+        for q in ("TXT", "MX"):
+            assert all("@10.0.0.1" in a for a in argvs if q in a), argvs
+        assert "DMARC de corp.htb sin comprobar" in gaps(res), res
+        assert not any("SPOOFEABLE" in t for t in texts(res)) and not any("swaks" in n for n in res["next"])
+        assert any(a[:2] == ["dig", "axfr"] and a[-1] == "@10.0.0.1" for a in argvs), argvs
+
+        def rc2(cmd, kw):      # registro ausente de verdad, y el NS es el propio objetivo
+            return ("ns1." + cmd[2] + ".\n") if "NS" in cmd else "10.0.0.1\n" if "a" in cmd else ""
+        with sim(have=lambda t: True, run_capture=fake(rc2)):
+            for dom, sev in (("corp.htb", "info"), ("corp.com", "media")):
+                argvs.clear()
+                res = fp_dns_nameservers([dom], None, dc_ip="10.0.0.1", dns_open=True)
+                assert [s for s, t in res["findings"] if "SPOOFEABLE" in t] == [sev], res["findings"]
+
+            def rc3(cmd, kw):
+                return "" if "NS" in cmd and "@10.0.0.1" not in cmd else rc2(cmd, kw)
+            for is_open in (True, False):      # con el 53 abierto, del AXFR al objetivo ya se ocupa fp_dns
+                with sim(run_capture=fake(rc3)):
+                    argvs.clear()
+                    fp_dns_nameservers(["corp.htb"], None, dc_ip="10.0.0.1", dns_open=is_open)
+                assert any("axfr" in a for a in argvs) != is_open, argvs
+
+    def srv11():  # rpcdump que no conecta no confirma nada
+        dc = [svc(135, "msrpc"), svc(88, "kerberos-sec"), svc(389, "ldap"), svc(445, "microsoft-ds")]
+        out = "[*] Retrieving endpoint list from x\n[-] Protocol failed: timed out\n[*] No endpoints found.\n"
+        with sim(nxc_bin=lambda: None, _rpcdump_bin=lambda: "RPC", run_capture=fake(lambda c, k: out)):
+            res = fp_msrpc("10.0.0.1", [svc(135)], dc, {}, False)
+        assert res["steps"][0]["ok"] is False and "spooler/MS-EFSR (coacción) sin comprobar" in gaps(res), res
+        assert not any("no vio" in n for n in res["next"]), res["next"]
+        with sim(nxc_bin=lambda: None, _rpcdump_bin=lambda: "RPC",
+                 run_capture=fake(lambda c, k: "[*] Received one endpoint.\n")):
+            assert fp_msrpc("10.0.0.1", [svc(135)], dc, {}, False)["steps"][0]["ok"]
+
+    def srv12():  # mysql sugerido: --skip-ssl y puerto real
+        with sim(have=lambda t: True, run_capture=fake(lambda c, k: "1\n"), _db_enum=lambda *a, **k: None):
+            res = cc_mysql("10.0.0.1", [svc(3307)], False)
+        n = [x for x in res["next"] if x.startswith("mysql ")][0]
+        assert "-P 3307" in n and "--skip-ssl" in n, n
+        assert "--skip-ssl" in _cred_use_cmd("mysql", "10.0.0.1", "u", "p")
+        # psql entra por defecto en la base del usuario: siempre -d. Los nombres de tabla son del objetivo
+        assert _cred_use_cmd("postgres", "10.0.0.1", "ana", "p").startswith("psql -h 10.0.0.1 -U ana -d postgres ")
+        for proto, want in (("postgres", "psql -h 10.0.0.1 -p 99 -U ana -d tienda-web -c 'SELECT * FROM app.\"Users\" LIMIT 50' "),
+                            ("mysql", "mysql -h 10.0.0.1 -P 99 -u ana -p --skip-ssl -e 'SELECT * FROM `tienda-web`.`app.Users` LIMIT 50' ")):
+            with sim(**{f"_db_enum_{proto}": lambda *a: (["tienda-web"], {"tienda-web": ["app.Users"]})}):
+                res = _fp(proto, proto, [99])
+                _db_enum(res, proto, "10.0.0.1", 99, "ana", "p", None)
+            assert any(n.startswith(want) for n in res["next"]), res["next"]
+        with sim(_db_enum_mysql=lambda *a: (["x"], {"x": ["user'; id; '"]})):
+            res = _fp("mysql", "mysql", [3306])
+            _db_enum(res, "mysql", "10.0.0.1", 3306, "ana", "p", None)
+        cmd = [n for n in res["next"] if "id;" in n][0]
+        assert shlex.split(cmd, comments=True)[-1] == "SELECT * FROM x.`user'; id; '` LIMIT 50", cmd
+
+    class _Ftp:
+        def connect(self, ip, port, timeout=None):
+            pass
+
+        def getwelcome(self):
+            return "220 (vsFTPd 2.3.4)"
+
+        def login(self, *a):
+            raise ftplib.error_perm("550 SSL/TLS required on the control channel")
+
+        def set_pasv(self, v):
+            pass
+
+        def quit(self):
+            pass
+        close = quit
+
+    class _FtpS(_Ftp):
+        def login(self, *a):
+            pass
+
+        def prot_p(self):
+            pass
+
+        def retrlines(self, cmd, cb):
+            cb("-rw-r--r-- 1 0 0 10 Jan 01 00:00 id_rsa")
+
+    def srv13():  # FTP que exige TLS y banner sin login
+        real = ftplib.FTP
+        ftplib.FTP = _Ftp
+        modes = []
+
+        def cli(kind):
+            return lambda implicit=False: (modes.append(implicit), kind())[1]
+        try:
+            with sim(_ftp_modcopy=lambda *a: None, _ftp_tls_client=cli(_FtpS)):
+                res = fp_ftp("10.0.0.1", [svc(21)], [], {}, False)
+                assert any("anónimo permitido por TLS" in t for t in texts(res, "alta")), res["findings"]
+                assert any("CVE" in t for t in texts(res)), res["findings"]
+                assert not any("anónimo denegado" in s["output"] for s in res["steps"]), res["steps"]
+                res = fp_ftp("10.0.0.1", [svc(990)], [], {}, False)      # FTPS implícito
+                assert modes == [False, True] and any("ftps://10.0.0.1:990 " in n for n in res["next"]), (modes, res["next"])
+            with sim(_ftp_modcopy=lambda *a: None, _ftp_tls_client=cli(_Ftp)):    # por TLS también lo niega
+                res = fp_ftp("10.0.0.1", [svc(21)], [], {}, False)
+                assert any(n.startswith("hydra ") and "ftps://10.0.0.1:21" in n for n in res["next"]) and not gaps(res), res
+
+            def broken():
+                raise OSError("handshake")
+            nse = svc(21, "ftp", scripts={"ftp-anon": "Anonymous FTP login allowed (FTP code 230)"})
+            with sim(_ftp_modcopy=lambda *a: None, _ftp_tls_client=cli(broken)):
+                assert "FTP 21: login anónimo sin comprobar" in gaps(fp_ftp("10.0.0.1", [svc(21)], [], {}, False))
+                res = fp_ftp("10.0.0.1", [svc(21)], [nse], {}, False)      # nmap sí pudo: no queda hueco
+            assert any("ftp-anon" in t for t in texts(res, "alta")) and not gaps(res), res["findings"]
+
+            class _No450(_FtpS):
+                def retrlines(self, cmd, cb):
+                    if cmd == "LIST -a":
+                        raise ftplib.error_temp("450 -a: No such file or directory")
+                    super().retrlines(cmd, cb)
+            ftplib.FTP = _No450
+            with sim(_ftp_modcopy=lambda *a: None):
+                res = fp_ftp("10.0.0.1", [svc(21)], [], {}, False)
+            assert any("(1 entradas listadas)" in t for t in texts(res)), res["findings"]
+        finally:
+            ftplib.FTP = real
+
+    def srv14():  # SMTP que acepta cualquier destinatario
+        class _S:
+            esmtp_features = {}
+
+            def __init__(self, *a, **k):
+                pass
+
+            def connect(self, *a):
+                return 220, b"mx"
+
+            def ehlo(self, *a):
+                return 250, b""
+
+            def verify(self, *a):
+                return 252, b"x"
+
+            def mail(self, *a):
+                return 250, b""
+
+            def rcpt(self, *a):
+                return 250, b""
+
+            def quit(self):
+                pass
+            close = quit
+        real, real_which = smtplib.SMTP, shutil.which
+        smtplib.SMTP, shutil.which = _S, lambda *a, **k: "smtp-user-enum"
+        try:
+            with tempfile.NamedTemporaryFile("w") as wl, sim(SMTP_USERLIST=wl.name, run_capture=fake(lambda c, k: "")):
+                argvs.clear()
+                res = fp_smtp("10.0.0.1", [svc(25)], [], {}, True, ["corp.htb"])
+                assert not argvs and any("cualquier destinatario" in t for t in texts(res)), res
+                _S.rcpt = lambda self, *a: (550, b"")         # sin catch-all, pero salida absurda
+                out = "".join(f"10.0.0.1: u{i}@corp.htb exists\n" for i in range(50))
+                merged = []
+                with sim(run_capture=fake(lambda c, k: out), _merge_extra_identities=lambda *a, **k: merged.append(a)):
+                    res = fp_smtp("10.0.0.1", [svc(25)], [], {}, True, ["corp.htb"])
+                assert not merged and not any("válido(s)" in t for t in texts(res)), res["findings"]
+            with sim(SMTP_USERLIST="/no/existe"):
+                res = fp_smtp("10.0.0.1", [svc(25)], [], {}, True, ["corp.htb"])
+            assert any("wordlist" in m for m in res["missing"]), res["missing"]
+        finally:
+            smtplib.SMTP, shutil.which = real, real_which
+
+    def srv15():  # community que solo habla SNMPv1
+        several = False
+        def rc(cmd, kw):
+            if cmd[0] == "onesixtyone":
+                return "10.0.0.1 [impresora] x\n" + ("10.0.0.1 [otra] x\n" if several else "")
+            return ".1.3 = STRING: x\n" if "-v1" in cmd and ("impresora" in cmd or "private" in cmd) else (1, "Timeout: No Response")
+        with tempfile.NamedTemporaryFile("w") as wl, sim(have=lambda t: True, run_capture=fake(rc),
+                                                          SNMP_WORDLIST=wl.name):
+            assert _snmp_find_community(_fp("snmp", "SNMP", [161]), "10.0.0.1") == ("impresora", "-v1")
+            res = cc_snmp("10.0.0.1", [svc(161)], False)
+            several = True
+            many = _fp("snmp", "SNMP", [161])
+            assert _snmp_find_community(many, "10.0.0.1") == ("impresora", "-v1")
+        assert [n.split(" 10.0.0.1")[0] for n in many["next"]] == ["snmpwalk -v1 -c impresora"], many["next"]
+        assert any("private" in t for t in texts(res)), res["findings"]
+        assert any("-v1 -c private" in n for n in res["next"]), res["next"]
+
+    def srv16():  # puerto real en lo que se ejecuta y se sugiere
+        with sim(**quiet):
+            assert any("/v:10.0.0.1:3390 " in n for n in fp_rdp("10.0.0.1", [svc(3390)], [], {}, False)["next"])
+            assert any("vncviewer 10.0.0.1::5901" in n for n in fp_vnc("10.0.0.1", [svc(5901)], [], {}, False)["next"])
+            assert any("-s 2323 " in n for n in cc_telnet("10.0.0.1", [svc(2323)], False)["next"])
+        with sim(have=lambda t: False):
+            assert any("10.0.0.1:1522/XE" in n for n in fp_oracle("10.0.0.1", [svc(1522)], [], {}, False)["next"])
+        with sim(_ssh_algo_findings=lambda t: [("media", "x")]):
+            assert any(n.startswith("ssh-audit -p 2222 ") for n in fp_ssh("10.0.0.1", [svc(2222)], [], {}, False)["next"])
+        with sim(have=lambda t: False):
+            assert any("-p5433 " in n for n in cc_postgres("10.0.0.1", [svc(5433)], False)["next"])
+        with sim(run_capture=fake(lambda c, k: "")):
+            argvs.clear()
+            nxc_auth("NXC", "rdp", "10.0.0.1", _fp("rdp", "RDP", [3390]), port=3390)
+        assert argvs and all(a[-2:] == ["--port", "3390"] for a in argvs), argvs
+
+    def srv18():  # IMAP/POP3: claro, STARTTLS y TLS implícito
+        with sim(**quiet):
+            n = fp_imap_pop3("10.0.0.1", [svc(143)], [], {}, False)["next"]
+            assert n and n[0].startswith("nc -C 10.0.0.1 143"), n
+            nse = svc(110, "pop3", scripts={"pop3-capabilities": "STLS USER TOP"})
+            with sim(grab_banner=lambda *a, **k: "+OK"):
+                res = fp_imap_pop3("10.0.0.1", [svc(110)], [nse], {}, False)
+            assert any("-starttls pop3" in x for x in res["next"]), res["next"]
+            assert not any("sin cifrar" in t for t in texts(res)), res["findings"]
+            assert "-quiet" in fp_imap_pop3("10.0.0.1", [svc(995)], [], {}, False)["next"][0]
+
+    def srv19():  # ni SUID de fábrica ni el crontab estándar; sí el trabajo de /etc/cron.d
+        stock = ("SHELL=/bin/sh\n### COPIAS\n17 * * * * root cd / && run-parts --report /etc/cron.hourly\n"
+                 "-rw-r--r-- 1 root root 102 /etc/cron.d/.placeholder\n### /etc/cron.d/e2scrub_all\n"
+                 "30 3 * * 0 root test -e /run/systemd/system\n")
+        suid = "/usr/lib/snapd/snap-confine\n/usr/lib/eject/dmcrypt-get-device\n/snap/core/1/usr/bin/x\n"
+        for cron, n in ((stock, 0), (stock + "### /etc/cron.d/backup\n*/5 * * * * root /opt/backup.sh\n", 1)):
+            out = f"__PALANTIR_SUID__\n{suid}__PALANTIR_CRON__\n{cron}"
+            with sim(_sshpass_bin=lambda: "sshpass", run_capture=fake(lambda c, k, out=out: out)):
+                res = _fp("ssh", "SSH", [22])
+                _ssh_post_enum(res, "10.0.0.1", 22, "bob", "pw")
+            assert not any("SUID" in t for t in texts(res)), res["findings"]
+            hit = [t for t in texts(res) if "crontab" in t]
+            assert len(hit) == n and (not n or "/opt/backup.sh" in hit[0]), res["findings"]
+        assert _cron_own_entries("### COPIAS\n* * * * * root /opt/x\n") == ["/etc/crontab: * * * * * root /opt/x"]
+        assert "cat \"$f\"" in _ssh_enum_script()
+
+    def srv20():  # «no se comprobó» no es «nada»
+        with sim(have=lambda t: True, run_capture=fake(lambda c, k: "DENIED Redis is running in protected mode")):
+            res = fp_redis("10.0.0.1", [svc(6379)], [], {}, False)
+        assert not res["steps"][0]["ok"] and any("modo protegido" in t for t in texts(res)), res
+        with sim(run_capture=fake(lambda c, k: (None, "[timeout]"))):
+            res = fp_tftp("10.0.0.1", [svc(69)], [], {}, False)
+        assert "sin comprobar" in gaps(res) and not any("no encontró" in n for n in res["next"])
+        err = "ERROR 1130 (HY000): Host '10.0.0.2' is not allowed to connect to this MariaDB server"
+        with sim(have=lambda t: True, run_capture=fake(lambda c, k: (1, err))):
+            argvs.clear()
+            res = cc_mysql("10.0.0.1", [svc(3306), svc(3307)], False)
+        assert len(argvs) == 2 and len(res["gaps"]) == 2 and "1130" in res["gaps"][0], res     # uno por puerto y basta
+        with sim(have=lambda t: True):
+            res = fp_subdomains_active("10.0.0.1", ["x.test"], None, "/no/existe")
+        assert any("wordlist" in m for m in res["missing"]), res
+
+    def srv22():  # marca del BMC: palabra completa y solo términos de BMC en banners ajenos
+        for noise in ("intelligent", "pilot", "silo", "Sunday"):
+            assert _ipmi_vendor_from_text(noise) is None, noise
+        for prod in ("Oracle TNS listener", "Intel something httpd"):
+            assert _ipmi_vendor_from_text(_ipmi_vendor_src("", [svc(1521, product=prod)])) is None, prod
+        for prod, vendor in (("Dell iDRAC httpd", "dell"), ("Dell Remote Access Controller 6 http interface", "dell"),
+                             ("HP-iLO-Server/1.30", "hp"), ("HP Integrated Lights-Out https redirector", "hp"),
+                             ("Sun-ILOM-Web-Server", "oracle"), ("Oracle Integrated Lights Out Manager", "oracle"),
+                             ("IBM Integrated Management Module telnetd", "ibm"), ("Lenovo XClarity Controller", "ibm")):
+            assert _ipmi_vendor_from_text(_ipmi_vendor_src("", [svc(443, product=prod)])) == vendor, prod
+
+    def srv23():  # un CNAME no es una subzona delegada
+        def rc(cmd, kw):
+            if "soa" in cmd:
+                return "ghs.google.com.\n" if "mail.corp.htb" in cmd else ""
+            return ""
+        with sim(run_capture=fake(rc)):
+            res = _fp("dns", "DNS", [53])
+            _dns_axfr_against(res, "corp.htb", "10.0.0.1", [])
+        assert not any("Subzonas" in t for t in texts(res)), res["findings"]
+
+    def srv25():   # huecos de solo lectura: LIST -a, grupo system, extend, rsync, IKE
+        seen = []
+
+        class _Anon(_FtpS):
+            def retrlines(self, cmd, cb):
+                seen.append(cmd)
+                for name in (".", "..", ".ssh"):
+                    cb(f"drwxr-xr-x 2 0 0 10 Jan 01 00:00 {name}")
+        real = ftplib.FTP
+        ftplib.FTP = _Anon
+        try:
+            with sim(_ftp_modcopy=lambda *a: None):
+                res = fp_ftp("10.0.0.1", [svc(21)], [], {}, False)
+        finally:
+            ftplib.FTP = real
+        assert seen == ["LIST -a"] and any("1 entradas" in t for t in texts(res)), (seen, res["findings"])
+        assert any("directorio interesante — .ssh" in t for t in texts(res, "alta")), res["findings"]
+        ext = "1.3.6.1.4.1.8072.1.3.2.3.1.2"
+
+        def rc(cmd, kw):
+            return f'.{ext}.1.97 = STRING: "password=Inventada1"\n' if ext in cmd else nodata
+        with sim(run_capture=fake(rc)):
+            argvs.clear()
+            res = _fp("snmp", "SNMP", [161])
+            _snmp_walk_juicy(res, "10.0.0.1", "public")
+        assert any(a[-1] == "1.3.6.1.2.1.1" for a in argvs), argvs
+        assert any("extend" in t and "Inventada1" in t for t in texts(res, "alta")), res["findings"]
+        with sim(run_capture=fake(rc), SHOW_SECRETS=False):
+            res = _fp("snmp", "SNMP", [161])
+            _snmp_walk_juicy(res, "10.0.0.1", "public")
+        assert any("extend" in t for t in texts(res, "alta")) and not any("Inventada1" in t for t in texts(res)), res["findings"]
+        ls = "-rw------- 1,675 2024/01/01 10:00:00 id_rsa\n-rw------- 9 2024/01/01 10:00:00 a'; id; '.kdbx\n"
+        with sim(run_capture=fake(lambda c, k: ls)):
+            res = _fp("rsync", "rsync", [873])
+            _rsync_list_modules(res, "rsync://10.0.0.1/", ["backup"])
+        assert any("id_rsa" in t for t in texts(res, "alta")), res["findings"]
+        assert shlex.split(res["next"][1], comments=True) == ["rsync", "-a", "rsync://10.0.0.1/backup/a'; id; '.kdbx", "./loot_rsync/"]
+        assert classify(svc(500, "isakmp")) == "ike"
+
+    for _t in (srv3, srv4, srv9, srv10, srv11, srv12, srv13, srv14, srv15, srv16, srv18, srv19, srv20,
+               srv22, srv23, srv25):
+        _t()
 
     # fin del lote servicios
 
@@ -7907,7 +8360,7 @@ def _selftest_impl():
     assert "corp.local/bob@dc01.corp.local" in _ms_k_h and "-hashes :deadbeef" in _ms_k_h, _ms_k_h
     assert " -k " in _cred_use_cmd("wmi", "10.0.0.1", "bob", "pw", use_krb=True)
     assert " -k " not in _cred_use_cmd("wmi", "10.0.0.1", "bob", "pw")
-    assert _cred_use_cmd("vnc", "10.0.0.1", "", "p", port=5900).startswith("vncviewer 10.0.0.1 5900")
+    assert _cred_use_cmd("vnc", "10.0.0.1", "", "p", port=5900).startswith("vncviewer 10.0.0.1::5900")
     assert _cred_use_cmd("imap", "10.0.0.1", "u", "p").startswith("nxc imap 10.0.0.1 -u u -p p")  # genérico
     # P2 (operator-asked, visto en vivo HTB Sauna/EGOTISTICAL-BANK.LOCAL): sin --dns-server, nxc
     # falla con "Could not find a domain controller" — el Paso 0 de BloodHound vía _cred_use_cmd
@@ -10074,6 +10527,8 @@ def _selftest_impl():
             return 0, "ns1.corp.local.\n"
         if "NS" in cmd:   # resolutor del sistema: vacío
             return 0, ""
+        if "MX" in cmd:   # sin un MX real no se propone swaks
+            return 0, "10 mx.corp.local.\n"
         if "axfr" in cmd:
             return 0, ";; Transfer failed."
         return 0, ""
@@ -10085,7 +10540,7 @@ def _selftest_impl():
     assert any("corp.local" in s["cmd"] and "@1.2.3.4" in s["cmd"] for s in _dns19["steps"]), _dns19["steps"]
     assert any("ns1.corp.local" in t for _s, t in _dns19["findings"]), _dns19["findings"]
     # 2.10.0 W10 DMARC: _fake_dns19 devuelve "" para _dmarc.corp.local → dominio SPOOFEABLE (media)
-    assert any(c["cmd"] == "dig _dmarc.corp.local TXT +short" for c in _dns19["steps"]), _dns19["steps"]
+    assert any(c["cmd"] == "dig _dmarc.corp.local TXT @1.2.3.4 +short" for c in _dns19["steps"]), _dns19["steps"]
     assert any(sev == "media" and "DMARC ausente" in t and "SPOOFEABLE" in t
                for sev, t in _dns19["findings"]), _dns19["findings"]
     # …y el caso spoofeable deja un paso CONCRETO (swaks con el dominio real), no uno genérico

