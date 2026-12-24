@@ -1378,6 +1378,29 @@ def _selftest_aud_smb():
     assert [h["name"] for h in hits] == ["id_rsa", "web config.kdbx"], hits
     assert hits[0]["volume"] == "/srv/datos"
 
+    # SMB-rev1 (revisión del lote): una descripción VACÍA no se puede tragar la fila del siguiente
+    # usuario. Antes el separador \s+ incluía el salto de línea y, con descripción vacía (el caso
+    # NORMAL), capturaba la fila entera del usuario de debajo como descripción — y ese usuario se
+    # perdía (uno de cada dos). Columnas de ancho fijo reales: {user:<30}{pwd:<20}{badpw:<9}{desc}.
+    _ur = "\n".join([
+        "SMB 10.0.0.5 445 DC  Administrator  2024-01-01 00:00:00  0  Built-in admin",
+        "SMB 10.0.0.5 445 DC  Guest          2024-01-01 00:00:00  0  ",
+        "SMB 10.0.0.5 445 DC  alice          2024-01-01 00:00:00  0  ",
+        "SMB 10.0.0.5 445 DC  bob            2024-01-01 00:00:00  0  ",
+        "SMB 10.0.0.5 445 DC  carol          2024-01-01 00:00:00  0  password inicial: Cambiame9",
+        "SMB 10.0.0.5 445 DC  dave           <never>             3  ",
+    ])
+    _rows = _NXC_SMB_USER_ROW_RE.findall(_ur)
+    assert [u for u, _ in _rows] == ["Administrator", "Guest", "alice", "bob", "carol", "dave"], _rows
+    _by = dict(_rows)
+    assert _by["carol"] == "password inicial: Cambiame9", _rows    # su propia descripción, no la de otro
+    assert _by["bob"] == "" and _by["alice"] == "", _rows          # la descripción de carol NO se cuela en bob
+    # y la descripción-contraseña se atribuye a carol, no a bob:
+    _r = _fp("smb", "SMB", [445])
+    _smb_users_findings(_r, _ur, None)
+    assert any("usuario carol" in t for _s, t in _r["findings"]), _r["findings"]
+    assert not any("usuario bob" in t for _s, t in _r["findings"]), _r["findings"]
+
     # fin del lote smb
 
 
