@@ -44,6 +44,7 @@
 | `--no-vhost-fuzz` | Salta SOLO la Fase 7 (adivinar subdominios); mantiene la Fase 6. |
 | `--nikto` / `--cms-scan` / `--crawl` / `--nuclei` | Escáneres web lentos, opt-in. Corren **en segundo plano** mientras sigue el resto (Fase 5e); `--nuclei` y `--crawl`, cuando ffuf acaba en ese puerto, también sobre los directorios que descubrió. Ninguno prueba contraseñas por defecto: eso queda sugerido. Las plantillas OAST de `nuclei` contactan con los servidores `interactsh` de ProjectDiscovery. |
 | `--web-sequential` | Los cuatro de uno en uno y **después** del fuzzing, en vez de hasta 3 a la vez en segundo plano. Para un objetivo frágil. Con `--stealth` y `--tunnel` ya es así. [más](#--web-sequential) |
+| `--lfi` | **Opt-in.** Prueba de verdad los candidatos a **LFI/path-traversal** que `--crawl` ve dentro de un `.js` (p. ej. `index.php?referer=`): envía `?param=/etc/passwd` y, si lo confirma con la firma REAL de `/etc/passwd`, lee `php.ini` por `php://filter` y clasifica la rama de RCE. Es el **único** sondeo del crawl que manda un payload de explotación (el resto es solo lectura) — OFF por defecto para que palantir siga siendo OSCP-safe. Sin `--lfi` los parámetros salen como **candidato NO comprobado** con el `curl` listo. Necesita `--crawl`. |
 
 ## Credenciales
 
@@ -60,6 +61,7 @@
 | `--hide-secrets` / `--hide-passwords` | Enmascara con `***` la contraseña/hash que **aportaste tú** en las vistas previas de comando del informe (terminal + HTML/MD/JSON). Por defecto se muestra en claro, para copiar y pegar; úsalo si el informe se va a compartir. Las credenciales válidas que palantir **descubre** siguen saliendo en claro: son botín, no tu entrada. |
 | `--default-creds` (`--creds`) | **Solo** credenciales por defecto. Incompatible con `--no-creds`. Lo que pidas de forma explícita se sigue ejecutando además: las credenciales de `-u/-p/-H/-U/-P` (Fase 5d), `--cve` y `--spray`. |
 | `--no-creds` | No probar credenciales por defecto. |
+| `--odat-brute` | **Opt-in.** Oracle (Fase 5c): prueba las cuentas/contraseñas por defecto con `odat passwordguesser` contra cada SID descubierto (la lista entera de odat, ~550 cuentas por SID, hasta 3 SIDs). OFF por defecto: aunque son credenciales de fábrica, es mucho más ruidoso/lento (hasta 500 s/SID) que el resto de la Fase 5c. El **descubrimiento del SID** (`odat sidguesser`) sí corre siempre; sin `--odat-brute` queda el comando sugerido, marcado como NO probado. Con `--resume` fuerza rehacer la Fase 5c. |
 
 ## SMB y Active Directory
 

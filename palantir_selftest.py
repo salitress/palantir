@@ -42,7 +42,8 @@ def _selftest_nucleo():
         """main() sin nmap, sin ~/.palantirrc y sin preflight; restaura todo lo que main toca."""
         names = ("RESUME", "SNMP_WORDLIST", "NIKTO", "CMS_SCAN", "CRAWL", "CONNECT", "NUCLEI", "SPIDER",
                  "SPIDER_PATTERN", "TUNNEL", "USERENUM_WORDLIST", "NO_USERENUM", "SPRAY_PASSWORDS",
-                 "SHOW_SECRETS", "VERBOSE", "LOOT", "LOOT_MAX_MB", "FUZZ_BUDGET_S")
+                 "SHOW_SECRETS", "VERBOSE", "LOOT", "LOOT_MAX_MB", "FUZZ_BUDGET_S",
+                 "WEB_SEQUENTIAL", "LFI", "ODAT_BRUTE")
         flags = {n: globals()[n] for n in names}
         real = sys.argv, sys.stdout, sys.stderr, shutil.which
         sys.argv = ["palantir", *argv]
@@ -3875,7 +3876,8 @@ def _selftest_aud_nucleo():
     real = sys.argv, sys.stdout, sys.stderr
     names = ("RESUME", "SNMP_WORDLIST", "NIKTO", "CMS_SCAN", "CRAWL", "CONNECT", "NUCLEI", "SPIDER",
              "SPIDER_PATTERN", "TUNNEL", "USERENUM_WORDLIST", "NO_USERENUM", "SPRAY_PASSWORDS",
-             "SHOW_SECRETS", "VERBOSE", "LOOT", "LOOT_MAX_MB", "FUZZ_BUDGET_S", "WEB_SEQUENTIAL")
+             "SHOW_SECRETS", "VERBOSE", "LOOT", "LOOT_MAX_MB", "FUZZ_BUDGET_S", "WEB_SEQUENTIAL",
+             "LFI", "ODAT_BRUTE")
     flags = {n: globals()[n] for n in names}
     nt = "0123456789abcdef" * 2
     try:
@@ -5279,6 +5281,44 @@ def _selftest_impl():
     assert _ap_sv.epilog and "sudo palantir" in _ap_sv.epilog and "--install-missing" in _ap_sv.epilog
     _ns_port = _ap_sv.parse_args(["10.0.0.1", "--port", "80,8000-8001"])
     assert _parse_ports(_ns_port.port) == [80, 8000, 8001]
+
+    # Ayuda en dos niveles: `-h` RESUMEN compacto, `--help` DETALLE completo. El resumen se construye
+    # de los propios grupos/acciones (no un segundo texto), así que NINGÚN flag visible puede faltar.
+    _h_compact = _compact_help(_ap_sv)
+    _h_full = _ap_sv.format_help()
+    _visible = [a for a in _ap_sv._actions if a.help is not argparse.SUPPRESS]
+    _vis_opts = [o for a in _visible for o in (a.option_strings or [])]
+    for _o in _vis_opts:                       # todo flag visible aparece en AMBOS niveles
+        assert _o in _h_compact, f"-h no lista {_o}"
+        assert _o in _h_full, f"--help no lista {_o}"
+    assert "--lfi" in _vis_opts and "--odat-brute" in _vis_opts   # los opt-in nuevos existen y son visibles
+    assert "--aggressive" not in _h_compact and "--udp" not in _h_compact   # SUPPRESS sigue oculto
+    # cada grupo con opciones visibles titula una sección del resumen
+    for _g in _ap_sv._action_groups:
+        if any(a.help is not argparse.SUPPRESS for a in _g._group_actions):
+            assert _g.title in _h_compact, f"-h sin la sección {_g.title!r}"
+    # el resumen es de verdad MÁS corto que el detalle (si no, no sirve de nada)
+    assert len(_h_compact) * 2 < len(_h_full), (len(_h_compact), len(_h_full))
+    assert "--help" in _h_compact   # el resumen remite al detalle
+    # -h y --help salen con código 0 (acciones propias _CompactHelpAction/_FullHelpAction).
+    # Sumidero propio para no ensuciar la salida del selftest (io/contextlib son locales de
+    # _selftest_impl y aún no están ligados aquí).
+    _sink = type("_Sink", (), {"write": lambda self, *a: None, "flush": lambda self: None})()
+    _so_save = sys.stdout
+    try:
+        sys.stdout = _sink
+        for _hf in ("-h", "--help"):
+            try:
+                _ap_sv.parse_args([_hf])
+                raise AssertionError(f"{_hf} debería salir")
+            except SystemExit as _e:
+                assert _e.code == 0, (_hf, _e.code)
+    finally:
+        sys.stdout = _so_save
+    # _help_short: recorta a una frase/longitud y quita el escape '%%' de argparse
+    assert _help_short("Primera. Segunda frase larga.") == "Primera."
+    assert _help_short("vector %%95 de escalada", cap=80) == "vector %95 de escalada"
+    assert len(_help_short("x " * 200, cap=40)) <= 41
 
     # Detección de DC + parseo de RID cycling (sin tocar la red)
     assert is_domain_controller([{"port": 445}, {"port": 88}])           # Kerberos → DC
@@ -12200,6 +12240,10 @@ def _selftest_impl():
     # queda la ruta: _lfi_probe nunca debe acabar probando contra ese dominio ajeno.
     assert _extract_js_params('window.location="https://evil.example.com/track.php?referer="') == \
         [("/track.php", "referer")]
+    # protocol-relative (sin esquema) y doble-host tras quitar el esquema: se queda SOLO la ruta,
+    # nunca el host ajeno (si no, urljoin(objetivo, '//cdn/x') saltaría a //cdn → SSRF/leak).
+    assert _extract_js_params('a="//cdn.evil.com/x.php?q="') == [("/x.php", "q")]
+    assert _extract_js_params('b="https://e.com//other.tld/y.php?z="') == [("/y.php", "z")]
     # _lfi_probe: confirma con la firma REAL de /etc/passwd (nunca con un 200 vacío/200-a-todo).
     # Prueba primero la ruta absoluta y, si no cuela, el traversal relativo — se para en el
     # primer acierto (no gasta el 2º payload si el 1º ya confirmó).
@@ -16285,15 +16329,34 @@ def _selftest_impl():
     globals()["have"] = lambda t: t in ("tnscmd10g", "odat")
     globals()["run_capture"] = _t48_oracle_rc
     _t48_ora_pool = []   # TEMA 6/Priority 1: credencial por defecto confirmada → pool de reutilización
+    _t48_odat0 = globals().get("ODAT_BRUTE", False)
+    globals()["ODAT_BRUTE"] = True   # el passwordguesser es opt-in (--odat-brute); aquí probamos ESA rama
     try:
         _t48_ora_res = cc_oracle("10.0.0.7", [{"port": 1521}], False, pool=_t48_ora_pool)
     finally:
         globals()["have"], globals()["run_capture"] = _t48_have0, _t48_rc0
+        globals()["ODAT_BRUTE"] = _t48_odat0
     assert any(sev == "alta" and "SID(s) descubiertos: XE" in t for sev, t in _t48_ora_res["findings"])
     assert any(sev == "critica" and "scott/tiger" in t and "SID XE" in t for sev, t in _t48_ora_res["findings"])
     assert any("odat utlfile" in n and "--putFile" in n for n in _t48_ora_res["next"])
     assert any("scott/tiger" in k for k in _t48_ora_res.get("_cmd_for", {}))
     assert _t48_ora_pool == [{"user": "scott", "secret": "tiger", "is_hash": False}], _t48_ora_pool
+    # OSCP-safe: SIN --odat-brute (default), el sidguesser corre y descubre el SID, pero el
+    # passwordguesser NO se lanza — queda el comando sugerido marcado como NO probado, sin pool.
+    globals()["have"] = lambda t: t in ("tnscmd10g", "odat")
+    globals()["run_capture"] = _t48_oracle_rc
+    _t48_ora_pool2 = []
+    globals()["ODAT_BRUTE"] = False
+    try:
+        _t48_ora_off = cc_oracle("10.0.0.7", [{"port": 1521}], False, pool=_t48_ora_pool2)
+    finally:
+        globals()["have"], globals()["run_capture"] = _t48_have0, _t48_rc0
+        globals()["ODAT_BRUTE"] = _t48_odat0
+    assert any(sev == "alta" and "SID(s) descubiertos: XE" in t for sev, t in _t48_ora_off["findings"])
+    assert not any(sev == "critica" for sev, _t in _t48_ora_off["findings"]), _t48_ora_off["findings"]
+    assert any("passwordguesser" in n and "NO probado" in n and "--odat-brute" in n for n in _t48_ora_off["next"])
+    assert sum("odat passwordguesser" in n for n in _t48_ora_off["next"]) == 1, _t48_ora_off["next"]   # sin duplicar
+    assert _t48_ora_pool2 == [], _t48_ora_pool2
 
     # cc_smb(pool=…): el cableado del parámetro hasta _cc_nxc (TEMA 6/Priority 1) — no solo
     # _cc_nxc en aislado, sino el cc_* real que creds_check() despacha.
@@ -18049,9 +18112,10 @@ def _selftest_impl():
     assert any("'x.htb' no resuelve" in t for t in _texts(_d)), _texts(_d)
     # una URL hostil del crawl no se sale de las comillas en ningún comando sugerido (arjun, dast, LFI)
     _mala = "http://127.0.0.1:80/a';touch PWN;'.php?x=1"
-    _sv5 = {k: globals()[k] for k in ("_http_get", "_lfi_probe", "_lfi_php_rce_probe")}
+    _sv5 = {k: globals()[k] for k in ("_http_get", "_lfi_probe", "_lfi_php_rce_probe", "LFI")}
     globals().update({"_http_get": lambda u, **kw: (200, {}, "a.php?q=" if u.endswith(".js") else ""),
-                      "_lfi_probe": lambda *a, **k: (_mala, "/etc/passwd"), "_lfi_php_rce_probe": lambda *a, **k: None})
+                      "_lfi_probe": lambda *a, **k: (_mala, "/etc/passwd"), "_lfi_php_rce_probe": lambda *a, **k: None,
+                      "LFI": True})   # --lfi ON: aquí probamos la rama de sondeo activo (quoting a prueba de inyección)
     try:
         _ws = _WebScans(tempfile.mkdtemp())
         _jq = _WebScan(_ws, "katana", 80, "http://127.0.0.1:80/", None)
@@ -18061,6 +18125,27 @@ def _selftest_impl():
         globals().update(_sv5)
     _cq = [n for n in _jq.fp["next"] if "PWN" in n]
     assert {"arjun", "curl"} <= {n.split()[0] for n in _cq} and any("curl '" in n and "php://filter" in n for n in _cq), _cq
+    # OSCP-safe: SIN --lfi (default), un '.js' con 'index.php?referer=' NO se sondea (ningún payload
+    # /etc/passwd se envía); sale como candidato NO comprobado, con el curl listo y bien entrecomillado.
+    _sv6 = {k: globals()[k] for k in ("_http_get", "_lfi_probe", "LFI")}
+    _mala2 = "x';touch PWN2;'.php"
+    _probed = []
+    globals().update({"_http_get": lambda u, **kw: (200, {}, "index.php?referer=" if u.endswith(".js") else ""),
+                      "_lfi_probe": lambda *a, **k: _probed.append(a) or None, "LFI": False})
+    try:
+        _ws2 = _WebScans(tempfile.mkdtemp())
+        _jq2 = _WebScan(_ws2, "katana", 80, "http://" + _mala2 + ":80/", None)
+        _crawl_analyze(_jq2, {"urls": ["http://127.0.0.1:80/x.js"], "params": [], "forms": [], "form_details": [], "seen": 1},
+                       "127.0.0.1", None, None, False)
+    finally:
+        globals().update(_sv6)
+    assert _probed == [], "con --lfi OFF no se debe sondear ningún candidato a LFI"
+    assert any(s == "media" and "candidato" in t and "NO comprobado" in t for s, t in _jq2.fp["findings"]), _jq2.fp["findings"]
+    _lcq = [n for n in _jq2.fp["next"] if "¿LFI?" in n]   # la línea del candidato (no la de sqlmap)
+    assert _lcq and all(n.split()[0] == "curl" and "/etc/passwd" in n for n in _lcq), _lcq
+    for _n in _lcq:
+        _lx = shlex.shlex(_n.split("#", 1)[0].strip(), posix=True, punctuation_chars=True)
+        assert "touch" not in list(_lx), _n
     for _n in _cq:
         _lx = shlex.shlex(_n.lstrip("# "), posix=True, punctuation_chars=True)
         assert "touch" not in list(_lx), _n

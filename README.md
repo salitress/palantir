@@ -252,12 +252,14 @@ More detail in [pivoting](docs/en/pivoting.md).
 | When | What |
 |---|---|
 | **Does on its own** | Scan (including `nmap`'s `vuln` scripts), enumerate by reading, try the factory accounts once, look up exploits by version and fuzz the web. |
-| **Only if you ask** | `--spray`, crossing lists with `-U` and `-P`, `--nuclei`, `--nikto`, `--cms-scan`, `--crawl` and `--cve`. |
+| **Only if you ask** | `--spray`, crossing lists with `-U` and `-P`, `--nuclei`, `--lfi`, `--odat-brute`, `--nikto`, `--cms-scan`, `--crawl` and `--cve`. |
 | **Never does** | Launch an exploit, impersonate a user, request certificates or dump the whole domain. It leaves you the command and you decide. |
 
-Three things worth knowing beforehand:
+Worth knowing beforehand:
 
 - **`--nuclei`:** some community templates go as far as running the proof of concept. Review them or don't use it.
+- **`--lfi`:** it's the only crawl probe that sends a payload (`?param=/etc/passwd`). Without it, LFI candidates seen in a `.js` are only listed as NOT checked, with the ready `curl`.
+- **`--odat-brute`:** tries Oracle's full default-account list (`odat passwordguesser`). SID discovery still always runs; this is kept separate for noise/time.
 - **With a high-privilege credential of yours**, it does read secrets that account can already see, such as the passwords stored on the machine. If the account can replicate the domain, it reads a single hash (`krbtgt`), never all of them.
 - **On your own machine** it may adjust `/etc/krb5.conf` (with a backup) and the clock, because Kerberos needs it.
 

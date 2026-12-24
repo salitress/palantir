@@ -47,6 +47,7 @@
 | `--crawl` | Real crawling with `katana`: real links/JS/forms (not guessed). Capped (`-d 3`, max 60 pages). Runs in the background once ffuf is done with that port, over the root and the directories it discovered. OFF by default. |
 | `--nuclei` | Runs `nuclei` (ProjectDiscovery) against every web service: CVE/exposure/misconfig templates, filtered to `low+` severity (runs in the background once ffuf is done with that port, over the root and the directories it discovered). [more](#--nuclei) |
 | `--web-sequential` | Runs those four one at a time and **after** fuzzing, instead of up to 3 at once in the background. For a fragile target. `--stealth` and `--tunnel` already do this. [more](#--web-sequential) |
+| `--lfi` | **Opt-in.** Actually tests the **LFI/path-traversal** candidates `--crawl` finds inside a `.js` (e.g. `index.php?referer=`): sends `?param=/etc/passwd` and, if confirmed with the REAL `/etc/passwd` signature, reads `php.ini` via `php://filter` and classifies the RCE branch. It's the **only** crawl probe that sends an exploitation payload (everything else is read-only) — OFF by default so palantir stays OSCP-safe. Without `--lfi` those parameters are listed as a **NOT-checked candidate** with the ready `curl`. Needs `--crawl`. |
 
 ## Credentials
 
@@ -63,6 +64,7 @@
 | `--hide-secrets` / `--hide-passwords` | Masks with `***` the password/hash **you provided** in the command previews of the report (terminal + HTML/MD/JSON). Shown in clear by default, for direct copy-paste; use it when the report is going to be shared. Valid credentials palantir **discovers** are still shown in clear — they're loot, not your input. |
 | `--default-creds` (`--creds`) | **Only** verified default credentials across every service; skips footprinting, searchsploit, fuzzing and `--aggressive`'s vuln scripts. Incompatible with `--no-creds`. What you ask for explicitly still runs on top: credentials passed with `-u/-p/-H/-U/-P` (phase 5d), `--cve` and `--spray`. |
 | `--no-creds` | Don't try default credentials (skips phase 5c). |
+| `--odat-brute` | **Opt-in.** Oracle (phase 5c): tries the default accounts/passwords with `odat passwordguesser` against each discovered SID (odat's full list, ~550 accounts per SID, up to 3 SIDs). OFF by default: though these are factory credentials, it's far noisier/slower (up to 500 s/SID) than the rest of phase 5c. **SID discovery** (`odat sidguesser`) still always runs; without `--odat-brute` the command is left as a suggestion marked NOT tried. With `--resume` it forces phase 5c to re-run. |
 
 ## SMB and Active Directory
 

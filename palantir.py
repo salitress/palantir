@@ -175,7 +175,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.40.0"
+__version__ = "2.41.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1743,6 +1743,16 @@ CMS_SCAN = False  # --cms-scan: wpscan/joomscan/droopescan si whatweb detecta Wo
 CRAWL = False    # --crawl: katana (crawling real: sigue enlaces/JS/formularios, no adivina) (opt-in)
 WEB_SEQUENTIAL = False   # --web-sequential: esos cuatro de uno en uno y después de ffuf (también con --stealth/--tunnel)
 NUCLEI = False   # --nuclei: plantillas de nuclei (CVEs/exposiciones/misconfig) contra cada web (opt-in)
+LFI = False      # --lfi: PRUEBA de verdad los candidatos a LFI/path-traversal vistos en un .js (envía
+                 # ?param=/etc/passwd y, si confirma, lee php.ini por php://filter). OFF por defecto:
+                 # es el único sondeo del crawl que manda un payload de EXPLOTACIÓN al objetivo, no
+                 # solo lectura de recon — opt-in para mantener palantir OSCP-safe. Sin él, los
+                 # candidatos salen listados como "no comprobado" con el curl listo para copiar.
+ODAT_BRUTE = False  # --odat-brute: prueba las cuentas/contraseñas por defecto de Oracle con
+                 # 'odat passwordguesser' contra cada SID. OFF por defecto: aunque son credenciales
+                 # de fábrica, es la lista entera de odat (~550 cuentas) por SID — opt-in explícito,
+                 # separado del resto de credenciales por defecto. El descubrimiento del SID
+                 # ('odat sidguesser') sí corre siempre (recon). Sin él, queda el comando sugerido.
 SPIDER = False   # --spider: spidering de CONTENIDO de shares SMB con nxc (--spider --content), busca secretos dentro de los ficheros (opt-in, lento)
 SPIDER_PATTERN = None  # --pattern: patrón(es) para --spider (si no, un regex de secretos por defecto)
 LOOT = True      # botín (solo lectura) de shares legibles: ACTIVO por defecto desde v2.23.0; --no-loot lo apaga
@@ -9886,7 +9896,16 @@ def _extract_js_params(body):
     cada candidato contra la red."""
     seen = []
     for m in _JS_PARAM_RX.finditer(body or ""):
-        pair = (m.group(1), m.group(2))
+        script = m.group(1)
+        # Referencia protocol-relative '//host/ruta' (el regex solo quita 'scheme://host', no un
+        # '//host' sin esquema, y tras quitar un esquema puede quedar otro '//host'): nos quedamos
+        # SOLO con la ruta para que _lfi_probe NUNCA pruebe contra un host AJENO citado dentro del
+        # .js (ver el párrafo de arriba) — urljoin trataría '//host/x' como cambio de host.
+        while script.startswith("//"):
+            rest = script[2:]
+            slash = rest.find("/")
+            script = rest[slash:] if slash != -1 else "/"
+        pair = (script, m.group(2))
         if pair not in seen:
             seen.append(pair)
     return seen
@@ -14522,12 +14541,28 @@ def _crawl_analyze(job, crawled, ip, hostname, chrome, did_headless):
                 f"katana -u {url} -headless -no-sandbox -system-chrome -xhr-extraction -jc -fx -kf all "
                 "-d 3 -mdp 60 -or -ob -silent -jsonl -timeout 20   # el crawl headless falló aquí "
                 f"(¿{chrome} roto/incompatible?): reláncalo a mano para ejecutar JS y capturar XHR/fetch")
-    # LFI confirmado contra parámetros vistos DENTRO del JS (ver _extract_js_params):
-    # katana no ejecuta JS, así que 'script.php?param=' solo como string literal
-    # nunca se visita como URL por sí solo — caso real: index.php?referer= hallado
-    # leyendo un .js a mano, confirmado LFI con ?referer=/etc/passwd. Acotado a 20
-    # candidatos, 1-2 GETs de solo lectura cada uno, firma REAL de /etc/passwd exigida.
-    for script, param in js_params[:20]:
+    # Parámetros 'script.php?param=' vistos DENTRO de un .js (ver _extract_js_params): katana no
+    # ejecuta JS, así que como string literal nunca se visitan como URL por sí solos — caso real:
+    # index.php?referer= hallado leyendo un .js a mano, LFI con ?referer=/etc/passwd. Acotado a 20.
+    # --lfi los PRUEBA de verdad (envía ?param=/etc/passwd y, si confirma, lee php.ini). SIN --lfi
+    # no se manda ningún payload: se listan como candidato NO comprobado con el curl listo. Es el
+    # único sondeo del crawl que lanzaría un payload de explotación → opt-in, para seguir OSCP-safe.
+    _lfi_cands = js_params[:20]
+    if _lfi_cands and not LFI:
+        import urllib.parse as _up
+        _hh = ("-H " + _shq("Host: " + hostname) + " ") if hostname else ""
+        _brief = ", ".join(f"{s}?{p}=" for s, p in _lfi_cands[:5])
+        _lfi_cand_f = (f"Katana {port}: {len(_lfi_cands)} parámetro(s) en .js candidato(s) a "
+                       f"LFI/path-traversal, NO comprobado(s) (--lfi los prueba) — {_brief}")
+        res["findings"].append(("media", _lfi_cand_f))
+        _cmds = []
+        for s, p in _lfi_cands:
+            _probe = _up.urljoin(url, s) + "?" + p + "=/etc/passwd"
+            _cmds.append(f"curl -s {_hh}{_shq(_probe)}   # ¿LFI? (parámetro visto en un .js, no por el "
+                         f"crawling); si no, prueba {p}=../../../../../../etc/passwd")
+        res["next"] += _cmds
+        _attach_cmd(res, _lfi_cand_f, _cmds[:3])
+    for script, param in (_lfi_cands if LFI else []):
         if job.stopped():
             return
         hit = _lfi_probe(url, script, param, host=hostname)
@@ -17562,13 +17597,23 @@ def cc_oracle(ip, ports, deep, domain=None, pool=None):
                   note="descubrir el SID/Service Name del listener (hace falta para probar credenciales)")
             detected = list(dict.fromkeys(
                 re.findall(r"['\"]?([A-Za-z0-9_$]{1,30})['\"]?\s+is\s+a\s+valid\s+SID", out, re.I)))
+            # OSCP-safe: probar cuentas/contraseñas por defecto (odat passwordguesser, ~550 por SID)
+            # es SOLO con --odat-brute (lista entera, ruidosa/lenta); sin él queda el comando sugerido
+            # marcado como NO probado. El sidguesser de arriba (descubrir el SID) sí corre siempre.
+            _pg_note = "palantir lo lanza por --odat-brute" if ODAT_BRUTE else "NO probado (añade --odat-brute)"
             if detected:
                 _osid_f = f"Oracle {port}: SID(s) descubiertos: {', '.join(detected)}"
                 res["findings"].append(("alta", _osid_f))
+                # ÚNICA sugerencia de passwordguesser (via _attach_cmd, que también la mete en next[]):
+                # no se duplica con una línea aparte. Cuando --odat-brute, abajo corre de verdad.
                 _attach_cmd(res, _osid_f, [
-                    f"odat passwordguesser -s {ip} -p {port} -d {detected[0]}   # prueba cuentas/contraseñas por defecto de Oracle contra el SID descubierto"])
-            # 2) credenciales por defecto contra cada SID (odat trae su lista de cuentas)
-            for sid in (detected or ["XE", "ORCL", "XEXDB"])[:3]:
+                    f"odat passwordguesser -s {ip} -p {port} -d {detected[0]}   # {_pg_note}: cuentas/contraseñas por defecto de Oracle contra el SID"])
+            _sids = (detected or ["XE", "ORCL", "XEXDB"])[:3]
+            if not ODAT_BRUTE and not detected:   # sin SID confirmado: deja la sugerencia con el SID más común
+                res["next"].append(
+                    f"odat passwordguesser -s {ip} -p {port} -d {_sids[0]}   # NO probado (añade "
+                    "--odat-brute): cuentas/contraseñas por defecto de Oracle contra el SID")
+            for sid in (_sids if ODAT_BRUTE else []):
                 cmd = ["odat", "passwordguesser", "-s", ip, "-p", str(port), "-d", sid]
                 rc, out = run_capture(cmd, timeout=500)
                 creds = _parse_odat_creds(out)
@@ -17970,6 +18015,10 @@ def _arg_problems(args):
         (args.vhost_wordlist and args.no_vhost_fuzz, "--vhost-wordlist se ignora con --no-vhost-fuzz."),
         (args.local_auth and not (has_user or args.creds_file),
          "--local-auth no hace nada sin credenciales (-u/-U/--creds-file)."),
+        (args.lfi and not args.crawl,
+         "--lfi no hace nada sin --crawl: los candidatos a LFI salen de lo que katana ve en un .js."),
+        (args.odat_brute and args.no_creds,
+         "--odat-brute se ignora con --no-creds: el passwordguesser de Oracle es parte de la Fase 5c."),
     ) if on]
     if args.no_fuzz or args.default_creds:
         dead = [flag for flag, on in (("-w", args.wordlist), ("--ext", args.ext), ("--proxy", args.proxy),
@@ -18031,6 +18080,8 @@ def _active_phases(args, has_ffuf, root, has_creds):
         (footprint and args.nuclei, "nuclei"),
         (footprint and args.cms_scan, "cms-scan"),
         (footprint and args.crawl, "crawl"),
+        (footprint and args.crawl and args.lfi, "lfi"),
+        (args.odat_brute and not args.no_creds, "odat-brute"),
         (args.udp and root, "udp"),
     ) if on]
     if not args.no_fuzz and not has_ffuf:
@@ -31668,7 +31719,7 @@ def run_one(ip, name, args, folder=None):
     # --no-creds ya lo respeta sin nada más: con él, creds_check ni se llama, así que el pool
     # queda vacío y Fase 5d no arranca solo por esto (ver su guard de abajo).
     _default_cred_pool = []
-    if _reuse_prev_phase(prev_phases, "creds_default", args.no_creds):
+    if _reuse_prev_phase(prev_phases, "creds_default", args.no_creds, need_fresh=args.odat_brute):
         footprints += [_norm_fp(f) for f in prev.get("footprints", []) if f.get("phase") == "creds_default"]
         creds_default_ok = "creds_default" in prev_phases
         creds_default_partial = not creds_default_ok
@@ -32570,6 +32621,112 @@ def _load_rc_args(path=None):
     return out
 
 
+def _term_cols():
+    """Ancho de terminal para la ayuda (tope 100 para que las descripciones no se estiren)."""
+    try:
+        return max(40, min(shutil.get_terminal_size((100, 24)).columns, 100))
+    except OSError:
+        return 100
+
+
+class _PalantirHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Como RawDescriptionHelpFormatter (descripción/epílogo literales) pero con una línea en blanco
+    entre opciones y una columna de ayuda más ancha: la ayuda COMPLETA (`--help`) se lee sin agobio."""
+
+    def __init__(self, prog):
+        super().__init__(prog, max_help_position=28, width=_term_cols())
+
+    def _format_action(self, action):
+        text = super()._format_action(action)
+        if text.strip():               # separa cada opción con una línea en blanco (no las SUPPRESS)
+            text = text.rstrip("\n") + "\n\n"
+        return text
+
+
+def _help_short(text, cap=92):
+    """Primera frase (o un recorte limpio) de un help largo, para el resumen `-h`. Quita el '%%'
+    con que argparse escapa los literales '%'. Puro."""
+    t = " ".join((text or "").replace("%%", "%").split())
+    if not t:
+        return ""
+    m = re.search(r"\. (?=[A-ZÁÉÍÓÚÜÑ¿¡(])", t)
+    first = t[:m.start() + 1] if m else t
+    if len(first) <= cap:
+        return first
+    return t[:cap].rsplit(" ", 1)[0].rstrip(" ,;:—(") + "…"
+
+
+def _help_invocation(action):
+    """La parte izquierda de una opción en el resumen `-h`: '-u, --user USER', '--loot [MB]',
+    '--diff ANTERIOR NUEVO', 'target'. Puro."""
+    if not action.option_strings:
+        return action.metavar or action.dest
+    opts = ", ".join(action.option_strings)
+    if action.nargs == 0:                 # store_true/false, version, help, acciones de ayuda
+        return opts
+    mv = action.metavar
+    mv = " ".join(mv) if isinstance(mv, tuple) else (mv or action.dest.upper())
+    if action.nargs == "?":
+        return f"{opts} [{mv}]"
+    if action.nargs in ("+", "*"):
+        return f"{opts} {mv} …"
+    return f"{opts} {mv}"
+
+
+def _compact_help(parser):
+    """Texto del resumen `-h`: una línea por opción, por grupos, alineado y con aire. NADA se pierde
+    frente a `--help` (que da el detalle entero); al final remite a `--help`. Construido a partir de
+    los propios grupos/acciones del parser, así que no hay un segundo texto que se desincronice."""
+    import textwrap
+    cols = _term_cols()
+    groups = []
+    for g in parser._action_groups:
+        acts = [a for a in g._group_actions if a.help is not argparse.SUPPRESS]
+        if acts:
+            groups.append((g.title, acts))
+    invs = {id(a): _help_invocation(a) for _t, acts in groups for a in acts}
+    col = min(max((len(v) for v in invs.values()), default=0), 24)
+    out = [f"palantir {__version__} — recon guiado por Nmap (Kali)", ""]
+    if parser.usage:
+        out += ["uso: " + parser.usage, ""]
+    for title, acts in groups:
+        out.append(f"{C_BOLD}{title}{C_RESET}")
+        for a in acts:
+            inv = invs[id(a)]
+            indent = col + 4
+            lines = textwrap.wrap(_help_short(a.help), max(24, cols - indent)) or [""]
+            if len(inv) <= col:
+                out.append("  " + inv.ljust(col) + "  " + lines[0])
+            else:
+                out += ["  " + inv, " " * indent + lines[0]]
+            out += [" " * indent + extra for extra in lines[1:]]
+        out.append("")
+    out.append("Detalle completo de cada opción (y más ejemplos):  sudo palantir --help")
+    return "\n".join(out) + "\n"
+
+
+class _CompactHelpAction(argparse.Action):
+    """`-h`: imprime el resumen compacto (_compact_help) y sale."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, help=None):
+        super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser._print_message(_compact_help(parser), sys.stdout)
+        parser.exit()
+
+
+class _FullHelpAction(argparse.Action):
+    """`--help`: imprime la ayuda COMPLETA (cada opción con todo su detalle) y sale."""
+
+    def __init__(self, option_strings, dest=argparse.SUPPRESS, default=argparse.SUPPRESS, help=None):
+        super().__init__(option_strings=option_strings, dest=dest, default=default, nargs=0, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.print_help()
+        parser.exit()
+
+
 def _build_argparser():
     """Construye el ArgumentParser completo de palantir (todos los flags y grupos) — extraído de
     main() en v2.32.0 (main() tenía 563 líneas; esto solo era más de la mitad, puro código
@@ -32583,9 +32740,20 @@ def _build_argparser():
         "  sudo palantir 10.10.10.5 --resume -u user -p 'Pass1'  # reanuda el escaneo y mete una credencial válida\n"
         "  palantir 10.10.10.5 --port 80,443,8000-8100      # acota el alcance (coma y rangos estilo nmap)\n"
         "  palantir --install-missing                       # instala las herramientas que falten y sale\n")
-    ap = argparse.ArgumentParser(description="palantir — recon guiado por Nmap (Kali).",
-                                 epilog=_EJEMPLOS, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-V", "--version", action="version",
+    ap = argparse.ArgumentParser(
+        prog="palantir", add_help=False,
+        description="palantir — recon guiado por Nmap (Kali).",
+        usage="sudo palantir OBJETIVO [opciones]   (resumen: -h · ayuda completa: --help)",
+        epilog=_EJEMPLOS, formatter_class=_PalantirHelpFormatter)
+    # add_help=False + acciones propias: `-h` da el RESUMEN compacto (una línea por opción) y
+    # `--help` la ayuda COMPLETA. Antes los dos volcaban los 400+ renglones del detalle de golpe.
+    g_general = ap.add_argument_group("Ayuda y versión")
+    g_general.add_argument("-h", action=_CompactHelpAction,
+                    help="Muestra el RESUMEN de opciones (esto) y sale. Para el detalle completo de "
+                         "cada una, con ejemplos: --help.")
+    g_general.add_argument("--help", action=_FullHelpAction,
+                    help="Muestra la ayuda COMPLETA (cada opción con todo su detalle, más ejemplos) y sale.")
+    g_general.add_argument("-V", "--version", action="version",
                     version=f"palantir {__version__}",
                     help="Muestra la versión y sale.")
     g_objetivo = ap.add_argument_group("Objetivo y salida")
@@ -32856,6 +33024,23 @@ def _build_argparser():
                          "DE VERDAD (no adivina rutas como el diccionario de ffuf). Acotado (profundidad 3, "
                          "máx. 60 páginas) para no dispararse. Corre en 2.º plano (Fase 5e) al acabar ffuf, "
                          "también sobre los directorios que descubra (p. ej. /cgi-bin/). OFF por defecto — opt-in.")
+    g_lentas.add_argument("--lfi", action="store_true",
+                    help="PRUEBA de verdad los candidatos a LFI/path-traversal que --crawl encuentra "
+                         "DENTRO de un .js (p. ej. 'index.php?referer=', que katana no visita como URL por "
+                         "sí solo): envía ?param=/etc/passwd y, si lo confirma con la firma REAL de "
+                         "/etc/passwd, lee php.ini por php://filter y clasifica la rama de RCE. OFF por "
+                         "defecto: es el ÚNICO sondeo del crawl que manda un payload de EXPLOTACIÓN al "
+                         "objetivo (el resto es solo lectura), así que queda opt-in para que palantir siga "
+                         "siendo OSCP-safe. Sin --lfi, esos parámetros se listan como candidato NO "
+                         "comprobado con el curl listo para copiar. Necesita --crawl (de ahí salen los candidatos).")
+    g_lentas.add_argument("--odat-brute", dest="odat_brute", action="store_true",
+                    help="Oracle (Fase 5c): prueba las cuentas/contraseñas por defecto con 'odat "
+                         "passwordguesser' contra cada SID descubierto (la lista entera de odat, ~550 "
+                         "cuentas por SID, hasta 3 SIDs). OFF por defecto: aunque son credenciales de "
+                         "fábrica, es mucho más ruidoso y lento (hasta 500s/SID) que el resto de la Fase "
+                         "5c, así que va aparte y explícito. El DESCUBRIMIENTO del SID ('odat sidguesser') "
+                         "sí corre siempre. Sin --odat-brute queda el comando sugerido, marcado como NO "
+                         "probado. Con --resume fuerza rehacer la Fase 5c (si no, se reutilizaría de caché).")
     g_lentas.add_argument("--nuclei", action="store_true",
                     help="Lanza nuclei (ProjectDiscovery) contra cada servicio web: plantillas de la "
                          "comunidad para CVEs conocidos, exposiciones y malas configuraciones. Filtra la "
@@ -33002,7 +33187,7 @@ def main():
     # con un '~' literal (bash ya lo expande solo, pero --targets/un .palantirrc podrían no).
     args.outdir = str(Path(args.outdir).expanduser().resolve())
 
-    global RESUME, SNMP_WORDLIST, NIKTO, CMS_SCAN, CRAWL, CONNECT, NUCLEI, SPIDER, SPIDER_PATTERN, TUNNEL
+    global RESUME, SNMP_WORDLIST, NIKTO, CMS_SCAN, CRAWL, CONNECT, NUCLEI, SPIDER, SPIDER_PATTERN, TUNNEL, LFI, ODAT_BRUTE
     global USERENUM_WORDLIST, NO_USERENUM, SPRAY_PASSWORDS, SHOW_SECRETS, VERBOSE, LOOT, LOOT_MAX_MB
     global FUZZ_BUDGET_S, WEB_SEQUENTIAL
     SHOW_SECRETS = not args.hide_secrets
@@ -33027,6 +33212,8 @@ def main():
     TUNNEL = args.tunnel
     CONNECT = args.connect or args.tunnel   # por túnel/pivot, connect scan (-sT) siempre: el SYN raw no pasa fiable
     NUCLEI = args.nuclei
+    LFI = args.lfi
+    ODAT_BRUTE = args.odat_brute
     WEB_SEQUENTIAL = args.web_sequential
     SPIDER = args.spider or bool(args.pattern)   # --pattern implica --spider
     SPIDER_PATTERN = [s.strip() for s in args.pattern.split(",") if s.strip()] if args.pattern else None

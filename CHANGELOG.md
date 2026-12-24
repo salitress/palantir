@@ -6,6 +6,38 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.41.0] - 2026-12-24
+
+Pasada OSCP-safe + ayuda en dos niveles. Nada que de verdad sea solo lectura
+cambia; lo que se mueve es que los dos únicos sondeos que mandaban un payload o
+barrían la lista entera de cuentas por su cuenta ahora son opt-in explícitos.
+
+### Añadido
+- **`--lfi`**: sonda de LFI/path-traversal de los parámetros que `--crawl` ve
+  dentro de un `.js` (`index.php?referer=`…). Es el ÚNICO sondeo del crawl que
+  enviaba un payload de explotación al objetivo (`?param=/etc/passwd` y, si
+  confirma, lectura de `php.ini` por `php://filter`). Ahora va **apagado por
+  defecto**: sin `--lfi` esos parámetros salen como **candidato NO comprobado**
+  con el `curl` listo para copiar. Necesita `--crawl`.
+- **`--odat-brute`**: prueba las cuentas/contraseñas por defecto de Oracle con
+  `odat passwordguesser` (la lista entera de odat, ~550 por SID, hasta 3 SIDs).
+  **Apagado por defecto**: el descubrimiento del SID (`odat sidguesser`) sigue
+  corriendo siempre; sin `--odat-brute` queda el comando sugerido marcado como
+  NO probado. Con `--resume` fuerza rehacer la Fase 5c (si no, se reutilizaría
+  de caché y el brute no llegaría a correr).
+
+### Cambiado
+- **`palantir -h` ahora es un RESUMEN** (una línea por opción, por grupos,
+  alineado y con aire) y **`--help` da el DETALLE completo** de cada opción con
+  ejemplos. Antes los dos volcaban los 400+ renglones de golpe. No se pierde
+  ninguna opción ni dato: un test interno verifica que todo flag visible aparece
+  en los dos niveles. La línea de `uso:` deja de listar los 20 renglones de flags.
+- Avisos nuevos (`_arg_problems`): `--lfi` sin `--crawl`, y `--odat-brute` con
+  `--no-creds`, no hacen nada y lo dicen.
+- Docs es/en al día: `--lfi`/`--odat-brute`, sección de examen y descripción
+  precisa de `brutespray` (prueba las credenciales que TÚ aportas y los pares ya
+  descubiertos — no tiene diccionario propio).
+
 ## [2.40.0] - 2026-12-24
 
 Tanda grande de correcciones de la auditoría interna 2.39.2 (10 lotes, todo
