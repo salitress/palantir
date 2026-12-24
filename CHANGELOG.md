@@ -6,6 +6,53 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.40.0] - 2026-12-24
+
+Tanda grande de correcciones de la auditoría interna 2.39.2 (10 lotes, todo
+SOLO LECTURA): menos falsos positivos (nada se da por "válido"/"Pwn3d!"/"looteado"
+sin confirmarlo), más superficie de enumeración y comandos sugeridos que de verdad
+funcionan con hash/Kerberos/contraseña vacía. Sin flags nuevos.
+
+### Corregido
+- **LDAP/AD**: `adidnsdump` con Kerberos usa el FQDN pelado del DC (no `ldap://FQDN`,
+  que pedía un SPN inexistente y reventaba el bind); comandos de impacket
+  (GetUserSPNs/GetNPUsers/secretsdump/dacledit/addcomputer/lookupsid) muestran el
+  hash real en vez de un `-hashes ***` literal que impacket no acepta; con
+  contraseña vacía se pasa el hash NT de la cadena vacía para que impacket no se
+  quede pidiendo `Password:` por teclado; `-k` añade `-dc-host` donde la herramienta
+  lo exige. Un timeout o login sin respuesta en LAPS/gMSA/MAQ/grupos/PSO/SO-obsoleto
+  ya no se lee como "limpio": se avisa de lo que NO se pudo comprobar.
+- **gMSA**: `principal_with_read` con espacios (p. ej. `Domain Computers`) ya no se
+  parte en nombres falsos (se lee el repr de lista con `ast.literal_eval`).
+- **RODC**: la propia cuenta de equipo del RODC y su `krbtgt_NNNNN` dejan de contar
+  como "credenciales cacheadas" → un RODC sano ya no sale como crítico falso.
+- **SMB**: loot con hash (`-H`) y con `--local-auth`; los fallos de loot ahora se ven
+  en el informe en vez de desaparecer; parser de NFS y de GPP (gpp_password/autologin);
+  Zerologon sin veredicto claro ya no se afirma.
+- **Kerberos**: no se hereda un `KRB5CCNAME` de la terminal (usaría un ticket ajeno);
+  dominios hijo, spray y sincronización de reloj más fiables.
+- **NetExec**: salida por módulo con nombres que llevan espacios; timeouts tolerados;
+  GPO (gpp_privileges) agrupa por privilegio y solo sube a 'alta' con un titular que
+  NO es de fábrica.
+- **Servicios**: MSSQL en puerto no estándar y con Windows auth / `sa`; `sudo -l`,
+  SNMP, DNS, FTP, SMTP; impacket-mssqlclient con el puerto correcto.
+- **Núcleo/informe**: parser de linPEAS, CVE y quick wins más robustos; objetivos
+  IPv6 (no se arman URLs web con IPv6 literal, aviso de hueco `-6`); terminal no
+  UTF-8 no tumba el run (salida con reemplazo); el reasoner de caminos AD ignora los
+  footprints NSE (su "VULNERABLE" ya no forja un camino a Domain Admin falso); JSON
+  de puertos con `state`.
+- **--resume / fusión**: no se pierden hallazgos ni credenciales entre runs.
+
+### Añadido (enumeración, solo lectura)
+- `nxc ldap -M dns-nonsecure`: zonas DNS con dynamic update sin firmar (spoofing de
+  registros sin credenciales).
+- `nxc ldap -M entra-id`: servidor de sincronización con Entra ID (Azure AD Connect),
+  objetivo de alto valor (su cuenta de servicio suele tener DCSync).
+- `nxc ldap -M tombstone`: objetos eliminados de AD (papelera de reciclaje) legibles.
+- LDAP: Pwn3d! por SID/RID aprovechado de la salida ya capturada (válido aunque el DC
+  esté en otro idioma o el grupo sea anidado); nombres DNS "ocultos" de adidnsdump
+  surfaceados para resolver a mano.
+
 ## [2.39.2] - 2026-12-24
 
 Enumeración AD por Kerberos más fiable contra DCs con NTLM restringido, y menos ruido de impacket/nxc en el informe. Sin flags nuevos.
