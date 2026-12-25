@@ -5487,6 +5487,56 @@ def _selftest_impl():
         "RDP 10.129.1.42 3389 WIN [-] None\\KioskUser:K!0sk2026# "
         "(Server refused our connection request! Reason: SSL_NOT_ALLOWED_BY_SERVER)") is True
     assert _rdp_credssp_indeterminate("smb", "SSL_NOT_ALLOWED_BY_SERVER") is False   # solo aplica a RDP
+    # NetExec 1.6.0 reescribió RDP: un '[+]' ya NO implica sesión interactiva. _nxc_ok descarta la
+    # línea RDP de contraseña VACÍA sin (Pwn3d!) (sesión nula / Administrator sin clave contra un
+    # servidor sin NLA = NO es un login válido de esa cuenta), pero mantiene '[+] user:pass'
+    # (credencial buena) y '[+] ...: (Pwn3d!)' (sesión real con clave vacía). En 1.5.1 todo '[+]'
+    # de RDP llevaba (Pwn3d!), así que este guard no cambia nada allí.
+    assert _nxc_ok("RDP 10.10.10.5 3389 WIN [+] WIN\\Administrator: ") is False
+    assert _nxc_ok("RDP 10.10.10.5 3389 WIN [+] WIN\\: ") is False
+    assert _nxc_ok("RDP 10.10.10.5 3389 WIN [+] WIN\\u:pass") is True
+    assert _nxc_ok("RDP 10.10.10.5 3389 WIN [+] WIN\\Administrator: (Pwn3d!)") is True
+    assert _nxc_ok("SMB 10.10.10.5 445 WIN [+] WIN\\u:pass") is True   # no es RDP → sin cambios
+    # _rdp_valid_no_session: '[+] user:pass' SIN (Pwn3d!) por RDP = credencial VÁLIDA pero sin
+    # sesión RDP (sin derecho de acceso remoto o restricted admin) → no ofrecer xfreerdp.
+    assert _rdp_valid_no_session("rdp", "RDP x 3389 W [+] W\\u:pass") is True
+    assert _rdp_valid_no_session("rdp", "RDP x 3389 W [+] W\\u:pass (Pwn3d!)") is False
+    assert _rdp_valid_no_session("rdp", "RDP x 3389 W [+] W\\Administrator: ") is False   # vacía: ni válida
+    assert _rdp_valid_no_session("smb", "SMB x 445 W [+] W\\u:pass") is False             # solo RDP
+    # -H contra servidor SIN CredSSP (1.6.0): el hash no se llega a enviar (aardwolf lo manda como
+    # autologon-password) → indeterminado, no un rechazo real de la credencial.
+    assert _rdp_credssp_indeterminate(
+        "rdp", "RDP x 3389 W [-] W\\u:<hash> (no CredSSP on this server, only a password can log on)") is True
+    # _vnc_reached: nxc 1.6.0 no imprime nada (ni con --verbose) si no conecta/timeout → exigir el
+    # banner 'RFB <versión>' para dar el VNC por comprobado (si no, es 'no comprobado', no 'limpio').
+    assert _vnc_reached("VNC 10.0.0.1 5901 H RFB 003.008 (No Auth:True)") is True
+    assert _vnc_reached("") is False
+    assert _vnc_reached("VNC 10.0.0.1 5901 H") is False
+    # _nxc_psql_rows: filas 'columna:valor' de 'nxc psql -q' (1.6.0); el valor puede venir como
+    # repr de bytes b'...' (BD SQL_ASCII). Ignora banner [*], login [+], separador '----' y NULL.
+    _psqlq = ("PSQL 127.0.0.1 5432 H [*] PostgreSQL (version < 18) (TLS-supported:False)\n"
+              "PSQL 127.0.0.1 5432 H [+] app:apppass  PostgreSQL b'16.15'\n"
+              "PSQL 127.0.0.1 5432 H --------------------\n"
+              "PSQL 127.0.0.1 5432 H t:b'public.usuarios'\n"
+              "PSQL 127.0.0.1 5432 H t:public.clientes")
+    assert _nxc_psql_rows(_psqlq) == ["public.usuarios", "public.clientes"], _nxc_psql_rows(_psqlq)
+    assert _nxc_psql_rows("PSQL x 5432 H [+] app:pw  PostgreSQL 16\nPSQL x 5432 H [*] Query returned no rows") == []
+    # _nxc_has_psql: 1.6.0 responde a 'nxc psql --help'; 1.5.1 da 'invalid choice: psql'. Cacheado.
+    _real_rc_psql = run_capture
+    globals()["_NXC_PSQL_SUPPORTED"].clear()
+    globals()["run_capture"] = lambda *a, **k: (0, "usage: nxc psql ...\n  -q QUERY")
+    try:
+        assert _nxc_has_psql("NXC16") is True
+    finally:
+        globals()["run_capture"] = _real_rc_psql
+    globals()["_NXC_PSQL_SUPPORTED"].clear()
+    globals()["run_capture"] = lambda *a, **k: (2, "nxc: error: argument protocol: invalid choice: 'psql'")
+    try:
+        assert _nxc_has_psql("NXC15") is False
+    finally:
+        globals()["run_capture"] = _real_rc_psql
+        globals()["_NXC_PSQL_SUPPORTED"].clear()
+    assert _nxc_has_psql("") is False
     # _ntlm_restricted_indeterminate + _nxc_kerberos_retry_cmd: STATUS_NOT_SUPPORTED en SMB/LDAP/
     # WinRM/MSSQL NO es un STATUS_LOGON_FAILURE normal. Caso real (HTB Voleur, en vivo):
     # 'ryan.naylor:HollowOct31Nyt' (CORRECTA, confirmada después) dio este error con NTLM — el DC
@@ -7581,6 +7631,33 @@ def _selftest_impl():
         assert _db_enum_postgres(_fp("postgres", "PostgreSQL", [5432]), "1.2.3.4", 5432, "postgres", "x") == ([], {})
     finally:
         globals()["have"], globals()["run_capture"] = _real_have_db, _real_rc_db
+
+    # nxc psql como ALTERNATIVA al cliente psql (NetExec 1.6.0): sin el cliente pero con el
+    # protocolo en nxc, cc_postgres y _db_enum_postgres usan 'nxc psql' (antes solo decían "falta
+    # psql"). Se simula _nxc_psql_try; (Pwn3d!) = superusuario.
+    _real_have_pg, _real_nxcbin_pg = globals()["have"], nxc_bin
+    _real_psqltry = globals().get("_nxc_psql_try")
+    globals()["have"] = lambda name=None, *a, **k: name != "psql"   # psql ausente, el resto presente
+    globals()["nxc_bin"] = lambda: "FAKE_NXC"
+    globals()["_NXC_PSQL_SUPPORTED"].clear()
+    globals()["_NXC_PSQL_SUPPORTED"]["FAKE_NXC"] = True
+    def _fake_psql_try(nxc, ip, port, user, pw, query=None, database=None):
+        if query and "pg_database" in query:
+            return True, True, "PSQL x 5432 H [+] postgres:labpass (Pwn3d!) PostgreSQL 16\nPSQL x 5432 H --------------------\nPSQL x 5432 H datname:tienda", "shown"
+        if query:   # tablas de la base 'tienda'
+            return True, True, "PSQL x 5432 H [+] postgres:labpass (Pwn3d!)\nPSQL x 5432 H t:public.usuarios", "shown"
+        return True, True, "PSQL x 5432 H [+] postgres:labpass (Pwn3d!) PostgreSQL 16", "shown"
+    globals()["_nxc_psql_try"] = _fake_psql_try
+    try:
+        _pgn = cc_postgres("1.2.3.4", [{"port": 5432}], False, pool=[])
+        assert any(s == "critica" and "credencial por defecto" in t and "SUPERUSER" in t
+                   for s, t in _pgn["findings"]), _pgn["findings"]
+        _pge = _db_enum_postgres(_fp("postgres", "PostgreSQL", [5432]), "1.2.3.4", 5432, "postgres", "labpass")
+        assert _pge[0] == ["tienda"] and _pge[1].get("tienda") == ["public.usuarios"], _pge
+    finally:
+        globals()["have"], globals()["nxc_bin"] = _real_have_pg, _real_nxcbin_pg
+        globals()["_nxc_psql_try"] = _real_psqltry
+        globals()["_NXC_PSQL_SUPPORTED"].clear()
 
     # #56: un spray en bloque cortado por timeout (rc=None) añade un aviso 'INCOMPLETO' — 0 hits NO
     # se lee como "sin credenciales".

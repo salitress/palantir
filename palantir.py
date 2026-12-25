@@ -4887,9 +4887,31 @@ def _creds_bin():
     return _bin_with_sudo_fallback(("creds",), home_dirs=(".local/bin",))
 
 
+# NetExec 1.6.0 reescribió el RDP: un '[+]' ya NO implica sesión interactiva. login_and_confirm()
+# solo marca (Pwn3d!) si llegó el "Save Session Info PDU" (sesión real); con una credencial VÁLIDA
+# pero sin derecho de acceso RDP / 'restricted admin' imprime '[+] DOM\\user:pass' SIN (Pwn3d!), y
+# contra un servidor SIN NLA una contraseña VACÍA (sesión nula o 'Administrator' sin clave) sale
+# como '[+] DOM\\Administrator: ' (secreto vacío, sin Pwn3d) — y eso NO es un login válido de esa
+# cuenta. En 1.5.1 TODO '[+]' de RDP llevaba (Pwn3d!) (admin_privs=True fijo nada más conectar), así
+# que este guard no cambia el comportamiento allí: solo descarta la línea RDP de secreto vacío sin
+# Pwn3d. Las líneas de otros protocolos empiezan por SMB/LDAP/… y nunca casan este patrón.
+_RDP_EMPTY_NOSESSION_RE = re.compile(r"(?m)^\s*RDP\s.*\[\+\]\s+[^:\n]*:\s*$")
+
+
 def _nxc_ok(out):
-    """¿nxc marcó un login válido? '[+]' sí, salvo que sea un fallo de logon."""
-    return bool(re.search(r"\[\+\]", out)) and "STATUS_LOGON_FAILURE" not in out
+    """¿nxc marcó un login válido? '[+]' sí, salvo que sea un fallo de logon (STATUS_LOGON_FAILURE)
+    o una línea RDP de contraseña vacía SIN sesión (NetExec 1.6.0, ver _RDP_EMPTY_NOSESSION_RE)."""
+    if "STATUS_LOGON_FAILURE" in out or not re.search(r"\[\+\]", out):
+        return False
+    return not _RDP_EMPTY_NOSESSION_RE.search(out)
+
+
+def _rdp_valid_no_session(np, out):
+    """RDP 1.6.0: '[+] DOM\\user:pass' SIN (Pwn3d!) = credencial VÁLIDA pero SIN sesión RDP (no
+    tiene el derecho 'Allow log on through Remote Desktop' o el logon lo rechazó 'restricted
+    admin'). No es acceso interactivo: no ofrezcas xfreerdp como confirmado, úsala por SMB/WinRM.
+    En 1.5.1 todo '[+]' de RDP llevaba (Pwn3d!), así que esto nunca se dispara allí. Puro."""
+    return np == "rdp" and _nxc_ok(out) and not re.search(r"\(Pwn3d!\)", out)
 
 
 def _nxc_login_ok(out):
@@ -4914,8 +4936,14 @@ def _nxc_login_ok(out):
 # tras el aviso previo 'Probably old, doesn't not support HYBRID or HYBRID_EX (nla:False)' — mismo
 # origen (aardwolf no negocia bien contra un servidor que exige seguridad RDP "clásica", sin
 # TLS/CredSSP, en vez de rechazar la credencial).
+# NetExec 1.6.0 añade un caso más de "no concluyente" propio del hash: contra un servidor SIN
+# CredSSP, aardwolf manda el secreto como contraseña de autologon, así que un hash/clave/ccache no
+# puede ni enviarse — nxc imprime '[-] DOM\\user:<hash> (no CredSSP on this server, only a password
+# can log on)'. Es un rechazo del TRANSPORTE, no de la credencial: el hash NO se llegó a probar por
+# RDP (pruébalo por SMB/WinRM). No existe en 1.5.1.
 _RDP_CREDSSP_FAIL_RX = re.compile(
-    r"CredSSP\b.*[Ss]erver verification failed|SSL_NOT_ALLOWED_BY_SERVER", re.I)
+    r"CredSSP\b.*[Ss]erver verification failed|SSL_NOT_ALLOWED_BY_SERVER|"
+    r"no CredSSP on this server", re.I)
 
 
 def _rdp_credssp_indeterminate(np, out):
@@ -9377,16 +9405,28 @@ def fp_rdp(ip, ports, services, host, deep):
     dominio). Un (Pwn3d!) sería acceso gráfico directo."""
     res = _fp("rdp", "RDP", [p["port"] for p in ports])
     res["findings"].append(("info",
-        "RDP: PRECAUCIÓN — nxc marca (Pwn3d!) en CUALQUIER login RDP válido (al revés que en SMB/WMI, "
-        "no comprueba admin: pone admin_privs=True nada más conectar): confirma ACCESO interactivo, NO "
-        "que seas admin → verifícalo dentro con 'whoami /groups'. Evita el spraying de muchas contraseñas "
-        "por RDP (puede bloquear cuentas); y los scripts nmap 'rdp-*' dejan la cookie mstshash=nmap "
-        "que un EDR detecta."))
+        "RDP: PRECAUCIÓN — en NetExec 1.5.1 (Pwn3d!) aparece en CUALQUIER login RDP válido "
+        "(admin_privs=True fijo nada más conectar); desde NetExec 1.6.0 (Pwn3d!) solo sale si se ABRE "
+        "sesión interactiva real, y un '[+]' SIN (Pwn3d!) es credencial válida pero SIN sesión (sin el "
+        "derecho de acceso remoto o 'restricted admin'). En ninguna versión (Pwn3d!) implica ser admin "
+        "→ verifícalo dentro con 'whoami /groups'. Evita el spraying de muchas contraseñas por RDP "
+        "(puede bloquear cuentas); y los scripts nmap 'rdp-*' dejan la cookie mstshash=nmap que un EDR "
+        "detecta."))
     nxc = nxc_bin()
     _rport = _pick_port(ports, 3389)
     _rv = f"{ip}:{_rport}" if _rport != 3389 else ip
     if nxc:
         nxc_auth(nxc, "rdp", ip, res, port=_rport)     # fallback null → guest → Administrator
+        # NLA desactivada: el propio banner de nxc lo dice ('(nla:False)') — amplía la superficie
+        # (la pantalla de login se puede ver sin autenticar) y abre el camino a --nla-screenshot.
+        # Dato ya capturado en la salida de nxc_auth, no se vuelve a lanzar nada.
+        if any("(nla:False)" in (s.get("output") or "") for s in res["steps"]):
+            _nla_f = ("RDP: NLA (Network Level Authentication) DESACTIVADA — la pantalla de login se "
+                      "presenta sin autenticar antes, lo que amplía la superficie al preauth del "
+                      "servicio y permite capturar el prompt de login.")
+            if _nla_f not in [t for _s, t in res["findings"]]:
+                res["findings"].append(("info", _nla_f))
+            res["next"].append(f"nxc rdp {_rv} --nla-screenshot   # captura la pantalla de login (solo si NLA está off)")
     else:
         res["missing"].append("nxc/netexec")
     for lbl, txt in _nse_for(services, host, ("rdp",)):
@@ -9412,10 +9452,15 @@ def fp_vnc(ip, ports, services, host, deep):
         for p in ports:
             cmd = [nxc, "vnc", ip, "--port", str(p["port"])]
             rc, out = run_capture(cmd, timeout=40)
-            _step(res, shlex.join(cmd), rc == 0, out,
+            reached = _vnc_reached(out)
+            _step(res, shlex.join(cmd), reached, out,
                   note="¿el VNC acepta conexión sin autenticación? (nxc)")
             if re.search(r"\(Pwn3d!\)|No Auth:\s*True", out, re.I):
                 res["findings"].append(("critica", f"VNC {p['port']}: posible acceso remoto gráfico SIN autenticación"))
+            elif not reached:
+                _add_gap(res, f"VNC {p['port']} no comprobado: nxc no recibió el banner RFB (servidor "
+                              f"caído, lento o no RFB) — repite a mano, p. ej. 'nxc vnc {ip} --port "
+                              f"{p['port']} --vnc-timeout 10' (--vnc-timeout solo en NetExec 1.6.0)")
     else:
         res["missing"].append("nxc/netexec")
     res["next"] += [f"vncviewer {ip}::{p['port']}   # conectar" for p in ports]
@@ -16076,7 +16121,7 @@ def footprint_services(ip, services, host, extra_domain, deep, webs_fp, base=Non
                 out.append(r)
             elif proto == "postgres":
                 out.append(fp_generic("postgres", "PostgreSQL", ip, ports, services, host, (), [
-                    _psql_cmd(ip, "postgres", ports[0]["port"]) + "   # probar 'postgres' sin contraseña o postgres/postgres (nxc NO tiene protocolo postgres: la vía es psql)",
+                    _psql_cmd(ip, "postgres", ports[0]["port"]) + "   # probar 'postgres' sin contraseña o postgres/postgres (vía principal: cliente psql; si falta, 'nxc psql' desde NetExec 1.6.0)",
                     f"nmap -p{ports[0]['port']} --script pgsql-brute {ip}",
                     _psql_cmd(ip, "postgres", ports[0]["port"]) + " -c \"DROP TABLE IF EXISTS x; CREATE TABLE x(o text); COPY x FROM PROGRAM 'id'; SELECT * FROM x;\"   # RCE si eres superusuario (COPY FROM PROGRAM)",
                 ]))
@@ -16251,6 +16296,86 @@ def _psql_ok(rc, out):
     return rc == 0 and "1" in out
 
 
+_NXC_PSQL_SUPPORTED: dict = {}   # nxc_bin → bool (cache de si esa versión trae el protocolo psql)
+
+
+def _nxc_has_psql(nxc):
+    """¿La versión de NetExec instalada trae el protocolo 'psql'? (1.6.0 sí; 1.5.1 no, responde
+    'invalid choice: psql'). Sirve como ALTERNATIVA al cliente psql (postgresql-client) cuando no
+    está instalado. Se comprueba una vez con 'nxc psql --help' (local, sin tocar la red) y se
+    cachea por binario. Puro salvo por la llamada local a nxc."""
+    if not nxc:
+        return False
+    if nxc not in _NXC_PSQL_SUPPORTED:
+        rc, out = run_capture([nxc, "psql", "--help"], timeout=20, quiet=True)
+        _NXC_PSQL_SUPPORTED[nxc] = rc == 0 and "invalid choice" not in (out or "")
+    return _NXC_PSQL_SUPPORTED[nxc]
+
+
+def _nxc_psql_try(nxc, ip, port, user, pw, query=None, database=None):
+    """Un ÚNICO login PostgreSQL por 'nxc psql' (alternativa al cliente psql). Contraseña por
+    fichero 0600 (nunca en argv). Opcionalmente ejecuta `query` (contra `database`, por defecto
+    'postgres'). Devuelve (ok, superuser, salida_enmascarada, comando_mostrado). superuser sale de
+    (Pwn3d!): nxc psql marca admin_privs = (rolsuper del rol actual)."""
+    import tempfile
+    pwf = tempfile.NamedTemporaryFile("w", delete=False, suffix=".pw")
+    pwf.write((pw or "") + "\n")
+    pwf.close()
+    os.chmod(pwf.name, 0o600)
+    try:
+        cmd = [nxc, "psql", ip, "-u", user, "-p", pwf.name]
+        if port and port != 5432:
+            cmd += ["--port", str(port)]
+        if database:
+            cmd += ["--database", database]
+        if query:
+            cmd += ["-q", query]
+        rc, out = run_capture(cmd, timeout=30, quiet=True,
+                              mask=((pw,) if (pw and not SHOW_SECRETS) else ()))
+    finally:
+        try:
+            os.unlink(pwf.name)
+        except OSError as _swallowed:
+            _dbg('no pude borrar un temporal con credenciales', _swallowed)
+    out = out or ""
+    shown = f"{nxc} psql {ip} -u {shlex.quote(user)} -p {_sec_disp(pw)}"
+    if port and port != 5432:
+        shown += f" --port {port}"
+    if database:
+        shown += f" --database {shlex.quote(database)}"
+    if query:
+        shown += f" -q {shlex.quote(query)}"
+    return _nxc_ok(out), bool(re.search(r"\(Pwn3d!\)", out)), _mask_out(out, pw), shown
+
+
+def _nxc_psql_rows(out):
+    """Valores de una consulta 'nxc psql ... -q' (1.6.0). Cada fila sale como 'columna:valor' tras
+    la línea de login [+]; el valor puede venir como repr de bytes (b'...') cuando la BD es
+    SQL_ASCII. Las consultas de palantir piden UNA columna, así que se devuelve el valor (lo que
+    hay tras el primer ':'). Ignora banner [*], login [+], separadores '----', 'Query returned no
+    rows' y NULL. Puro → testeable sin red."""
+    rows = []
+    for payload in _nxc_payload_lines(out):   # ya quita el prefijo 'PSQL ip port host' y las líneas [x]
+        if not payload or set(payload) <= {"-"} or ":" not in payload:
+            continue
+        val = payload.split(":", 1)[1].strip()
+        m = re.fullmatch(r"b'(.*)'", val) or re.fullmatch(r'b"(.*)"', val)
+        if m:
+            val = m.group(1)
+        if val and val != "NULL":
+            rows.append(val)
+    return rows
+
+
+def _vnc_reached(out):
+    """¿'nxc vnc' llegó a hablar RFB con el servidor? Solo imprime 'RFB <versión>' cuando el
+    handshake RFB respondió. NetExec 1.6.0 dejó de escribir nada (ni con --verbose) cuando no
+    conecta o salta el timeout (create_conn_obj devuelve False en silencio), así que rc==0 con
+    salida vacía NO significa 'comprobado sin acceso': significa 'no se pudo comprobar'. En 1.5.1
+    sí había líneas INFO, pero exigir el banner RFB vale para las dos versiones. Puro."""
+    return "RFB " in (out or "")
+
+
 def _snmp_ok(out):
     """snmpwalk/get con datos reales: hay un varbind ('=') y no es timeout/denegado."""
     low = out.lower()
@@ -16311,8 +16436,9 @@ def _http_get_auth(url, u, p, timeout=8):
 
 
 # Protocolos donde el (Pwn3d!) de nxc significa ADMIN/ejecución REAL (crítica). En RDP y VNC NO:
-# nxc marca (Pwn3d!) en CUALQUIER login válido (rdp.py pone admin_privs=True nada más conectar, sin
-# comprobar admin) → ahí Pwn3d solo confirma ACCESO, no privilegios (verifícalo con whoami /groups).
+# ahí (Pwn3d!) confirma ACCESO interactivo, no privilegios — en NetExec 1.5.1 nxc lo marca en
+# CUALQUIER login RDP válido (admin_privs=True fijo), y desde 1.6.0 solo si abre sesión real; en
+# ninguna versión implica admin (verifícalo con whoami /groups).
 _PWN_IS_ADMIN = {"smb", "winrm", "wmi", "mssql", "ldap"}
 
 
@@ -17058,8 +17184,8 @@ def cc_vnc(ip, ports, deep, domain=None, pool=None):
         for p in ports:
             cmd = [nxc, "vnc", ip, "--port", str(p["port"])]
             rc, out = run_capture(cmd, timeout=40)
-            ok = _nxc_ok(out)
-            _step(res, shlex.join(cmd), ok, out,
+            reached = _vnc_reached(out)   # exige el banner RFB (NetExec 1.6.0 calla si no conecta)
+            _step(res, shlex.join(cmd), reached, out,
                   note="¿VNC acepta conexión sin autenticación o con contraseña por defecto?")
             # Tokens REALES de nxc vnc (verificado en nxc/protocols/vnc.py): el banner marca
             # ' (No Auth:True)' cuando el security-type es 1 (sin auth), y un login sin credencial
@@ -17067,6 +17193,9 @@ def cc_vnc(ip, ports, deep, domain=None, pool=None):
             # salida de nxc, así que la detección por banner estaba MUERTA (bug #48).
             if re.search(r"\(Pwn3d!\)|No Auth:\s*True", out, re.I):
                 res["findings"].append(("critica", f"VNC {p['port']}: acceso gráfico SIN autenticación"))
+            elif not reached:
+                _add_gap(res, f"VNC {p['port']} no comprobado: nxc no recibió el banner RFB (servidor "
+                              f"caído, lento o no RFB) — repite a mano con '--vnc-timeout 10' (NetExec 1.6.0)")
     else:
         res["missing"].append("nxc/netexec")
     return res
@@ -17106,9 +17235,43 @@ def cc_mysql(ip, ports, deep, domain=None, pool=None):
     return res
 
 
+def _cc_postgres_nxc(res, nxc, ip, ports, pool):
+    """Credenciales por defecto de PostgreSQL por 'nxc psql' (alternativa a cc_postgres cuando NO
+    está el cliente psql; protocolo disponible desde NetExec 1.6.0). Mismo criterio que el camino
+    con cliente: 1 intento por par, confirmado por el login de nxc; (Pwn3d!) = superusuario →
+    COPY ... FROM PROGRAM = RCE directo. SOLO LECTURA (no ejecuta la RCE, la deja como paso)."""
+    for p in ports:
+        port = p["port"]
+        for u, pw, lbl in DEFAULT_CREDS["postgres"]:
+            ok, pwn, out, shown = _nxc_psql_try(nxc, ip, port, u, pw)
+            _step(res, shown, ok, out, note=f"probar {lbl} por nxc psql (1 intento, no es fuerza bruta)")
+            if ok:
+                _pgdc_f = (f"PostgreSQL {port}: acceso con credencial por defecto {lbl}"
+                           + (" — es SUPERUSER (COPY ... FROM PROGRAM = RCE directo)" if pwn else "")
+                           + " (confirmado con nxc psql)")
+                res["findings"].append(("critica", _pgdc_f))
+                _nxc_q = (f"{nxc} psql {ip}" + (f" --port {port}" if port != 5432 else "")
+                          + f" -u {u} -p {shlex.quote(pw)} -q 'SELECT datname FROM pg_database WHERE NOT datistemplate'"
+                          + "   # lista las bases con nxc psql (sin cliente psql)")
+                _pgdc_cmd = _psql_cmd(ip, u, port) + "   # con el cliente psql: \\l lista bases, \\du busca un rol 'Superuser'"
+                res["next"] += [_nxc_q, _pgdc_cmd]
+                _attach_cmd(res, _pgdc_f, [_nxc_q, _pgdc_cmd])
+                if pool is not None:
+                    _pool_add(pool, u, pw, False)
+                _db_enum(res, "postgres", ip, port, u, pw, None)   # usa nxc psql también para listar BBDD/tablas
+                break
+    return res
+
+
 def cc_postgres(ip, ports, deep, domain=None, pool=None):
     res = _cc_res("postgres", "PostgreSQL", [p["port"] for p in ports])
     if not have("psql"):
+        # Sin el cliente psql, NetExec 1.6.0 trae el protocolo 'psql' y sirve de alternativa real
+        # (antes esto quedaba solo como 'falta psql' + sugerencia nmap). 1.5.1 no lo tiene.
+        nxc = nxc_bin()
+        if nxc and _nxc_has_psql(nxc):
+            info("PostgreSQL: sin cliente psql; uso 'nxc psql' (NetExec 1.6.0) para las credenciales por defecto.")
+            return _cc_postgres_nxc(res, nxc, ip, ports, pool)
         res["missing"].append("psql (postgresql-client)")
         res["next"].append(f"nmap -p{_pick_port(ports, 5432)} --script pgsql-brute {ip}")
         return res
@@ -17238,8 +17401,42 @@ def _db_enum_mysql(res, ip, port, user, password):
     return dbs, tables
 
 
+def _db_enum_postgres_nxc(res, nxc, ip, port, user, password):
+    """Lista bases y tablas por 'nxc psql ... -q' (alternativa a _db_enum_postgres cuando NO está
+    el cliente psql; NetExec 1.6.0). El rol superusuario se marca por (Pwn3d!) del login. Solo
+    lectura: la RCE por COPY se deja como paso manual, no se ejecuta."""
+    ok, pwn, out, shown = _nxc_psql_try(nxc, ip, port, user, password,
+                                        query="SELECT datname FROM pg_database WHERE NOT datistemplate")
+    _step(res, shown, ok, out, note="listar las bases de datos (nxc psql)")
+    if not ok:
+        return [], {}
+    if pwn:
+        _pgsu_f = f"POSTGRES (cred {user}): es SUPERUSER — COPY ... FROM PROGRAM da RCE directo (confirmado con nxc psql)"
+        if ("alta", _pgsu_f) not in res["findings"]:
+            res["findings"].append(("alta", _pgsu_f))
+            _attach_cmd(res, _pgsu_f, [
+                f"{nxc} psql {ip}" + (f" --port {port}" if port != 5432 else "")
+                + f" -u {user} -p {shlex.quote(password)} -q \"COPY (SELECT '') TO PROGRAM 'id'\""
+                "   # SUPERUSER: ejecución de comando del SO (RCE) como el usuario de postgres"])
+    dbs = _nxc_psql_rows(out)
+    tables = {}
+    for d in dbs:
+        if d.lower() in _DB_SYSTEM["postgres"]:
+            continue
+        _ok2, _pwn2, out2, _shown2 = _nxc_psql_try(
+            nxc, ip, port, user, password, database=d,
+            query="SELECT table_schema||'.'||table_name FROM information_schema.tables "
+                  "WHERE table_schema NOT IN ('pg_catalog','information_schema')")
+        tables[d] = _nxc_psql_rows(out2)
+    return dbs, tables
+
+
 def _db_enum_postgres(res, ip, port, user, password):
     if not have("psql"):
+        # Sin cliente psql, nxc psql (NetExec 1.6.0) lista bases y tablas igual (solo lectura).
+        nxc = nxc_bin()
+        if nxc and _nxc_has_psql(nxc):
+            return _db_enum_postgres_nxc(res, nxc, ip, port, user, password)
         res["missing"].append("psql (postgresql-client)")
         return [], {}
     env = {"PGPASSWORD": password, "PGCONNECT_TIMEOUT": "5"}
@@ -17399,11 +17596,12 @@ def _db_cred_test(np, ip, port, u, p):
     """Fase 5d: prueba una credencial APORTADA contra MySQL/PostgreSQL con la MISMA operación
     mínima de verificación que la Fase 5c (cc_mysql/cc_postgres: SELECT 1, no basta con
     conectar), pero con el usuario/contraseña del operador en vez de la lista de credenciales
-    por defecto. A diferencia de SMB/LDAP/MSSQL, mysql/postgres NO son protocolos de `nxc`
-    (no tiene módulo para ellos) — por eso no pueden pasar por el mismo bucle basado en nxc del
-    resto de la Fase 5d, y necesitan este camino aparte con el cliente CLI real (mysql/psql).
-    Devuelve (ok, comando_mostrado, output): `ok` es None si el cliente no está instalado
-    (distinto de credencial inválida, que es False)."""
+    por defecto. A diferencia de SMB/LDAP/MSSQL, estas dos van por el cliente CLI real (mysql/psql)
+    y no por el bucle basado en nxc del resto de la Fase 5d: MySQL no es protocolo de nxc; PostgreSQL
+    sí lo es desde NetExec 1.6.0, pero palantir usa el cliente psql como vía principal y solo cae a
+    'nxc psql' cuando el cliente no está instalado (ver _nxc_has_psql). Devuelve (ok, comando_mostrado,
+    output): `ok` es None si no hay ni cliente ni alternativa nxc (distinto de credencial inválida,
+    que es False)."""
     if np == "mysql":
         if not have("mysql"):
             return None, None, None
@@ -17415,6 +17613,11 @@ def _db_cred_test(np, ip, port, u, p):
         return _mysql_ok(rc, out), shown, out
     if np == "postgres":
         if not have("psql"):
+            # Sin cliente psql, nxc psql (NetExec 1.6.0) prueba la credencial aportada igual.
+            nxc = nxc_bin()
+            if nxc and _nxc_has_psql(nxc):
+                ok, _pwn, out, shown = _nxc_psql_try(nxc, ip, port, u, p)
+                return ok, shown, out
             return None, None, None
         cmd = ["psql", "-h", ip, "-p", str(port), "-U", u, "-w", "-t", "-A", "-c", "SELECT 1", "postgres"]
         rc, out = run_capture(cmd, timeout=20, env={"PGPASSWORD": p or "", "PGCONNECT_TIMEOUT": "5"})
@@ -25125,10 +25328,19 @@ def _reuse_chain(ip, buckets, proto_meta, res_by_proto, cred_pool, tried, enrich
                                  local_auth=local_auth, is_hash=ch, pool=cred_pool, domain=domain,
                                  use_krb=use_krb, dc_host=dc_host)
                 else:
-                    _reusecred_f = f"{np.upper()}: credencial reutilizada VÁLIDA — «{cred_disp}»"
-                    res["findings"].append(("alta", _reusecred_f))
-                    _attach_cmd(res, _reusecred_f, [_cred_use_cmd(np, ip, u, secret, is_hash=ch, port=port, use_krb=use_krb, local_auth=local_auth,
-                                                                   domain=domain, dc_host=dc_host)])
+                    if _rdp_valid_no_session(np, safe_out):
+                        # RDP 1.6.0: credencial buena SIN sesión RDP (ver provided_creds_check): no
+                        # adjuntar xfreerdp. Se reprueba igual por el resto de servicios (pool).
+                        res["findings"].append(("alta",
+                            f"RDP: credencial reutilizada VÁLIDA pero SIN sesión RDP — «{cred_disp}»: "
+                            "nxc 1.6.0 confirmó la credencial pero no abrió sesión interactiva ([+] sin "
+                            "(Pwn3d!) = sin derecho de acceso remoto o 'restricted admin'). Úsala por "
+                            "SMB/WinRM."))
+                    else:
+                        _reusecred_f = f"{np.upper()}: credencial reutilizada VÁLIDA — «{cred_disp}»"
+                        res["findings"].append(("alta", _reusecred_f))
+                        _attach_cmd(res, _reusecred_f, [_cred_use_cmd(np, ip, u, secret, is_hash=ch, port=port, use_krb=use_krb, local_auth=local_auth,
+                                                                       domain=domain, dc_host=dc_host)])
                 _after_valid_login(res, nxc, np, ip, u, secret, ch, local_auth, is_dc, port, dp, base, ad_seen, domain,
                                    enriched, cred_pool, use_krb=use_krb, dc_host=dc_host, sql_auth=sql_auth)
         if not progressed:
@@ -25214,9 +25426,10 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
     buckets = {}
     for p in services:
         c = classify(p)
-        # mysql/postgres NO son protocolos de nxc (sin módulo para ellos, a diferencia de
-        # mssql) — se añaden aquí aparte para que SÍ entren en la Fase 5d, pero el bucle de
-        # abajo los desvía a _db_cred_test (cliente CLI real) en vez del camino basado en nxc.
+        # mysql/postgres van por el cliente CLI real (mysql/psql), no por el camino basado en nxc
+        # del resto: mysql no es protocolo de nxc; postgres sí desde NetExec 1.6.0, pero se usa el
+        # cliente psql como vía principal (nxc psql solo si falta, dentro de _db_cred_test). Se
+        # añaden aquí aparte para que SÍ entren en la Fase 5d — el bucle de abajo los desvía.
         np = _NXC_PROTO_OF.get(c) or (c if c in ("mysql", "postgres") else None)
         if np:
             buckets.setdefault(np, []).append(p)
@@ -25578,10 +25791,20 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                              local_auth=local_auth, is_hash=h, pool=cred_pool, domain=cred_dom,
                              use_krb=use_krb, dc_host=dc_host)
             elif ok:
-                _provcred_f = f"{np.upper()}: credencial aportada válida — «{masked}»"
-                res["findings"].append(("alta", _provcred_f))
-                _attach_cmd(res, _provcred_f, [_cred_use_cmd(np, ip, u, p, is_hash=h, port=port, use_krb=use_krb,
-                                                              domain=enum_dom, dc_host=dc_host, local_auth=local_auth)])
+                if _rdp_valid_no_session(np, safe_out):
+                    # RDP 1.6.0: '[+] user:pass' sin (Pwn3d!) = credencial buena pero SIN sesión RDP
+                    # (sin derecho de acceso remoto o 'restricted admin'). No adjuntar xfreerdp como
+                    # acceso confirmado: no abriría sesión. Se reutiliza igual por SMB/WinRM (abajo).
+                    res["findings"].append(("alta",
+                        f"RDP: credencial aportada VÁLIDA pero SIN sesión RDP — «{masked}»: nxc 1.6.0 "
+                        "confirmó la credencial pero no abrió sesión interactiva ([+] sin (Pwn3d!) = la "
+                        "cuenta no tiene 'Allow log on through Remote Desktop' o el logon lo rechazó "
+                        "'restricted admin'). Úsala por SMB/WinRM; para RDP necesitaría ese derecho."))
+                else:
+                    _provcred_f = f"{np.upper()}: credencial aportada válida — «{masked}»"
+                    res["findings"].append(("alta", _provcred_f))
+                    _attach_cmd(res, _provcred_f, [_cred_use_cmd(np, ip, u, p, is_hash=h, port=port, use_krb=use_krb,
+                                                                  domain=enum_dom, dc_host=dc_host, local_auth=local_auth)])
             # Credencial VÁLIDA → enumeración de SOLO LECTURA CON ella, con CADA cuenta distinta
             if ok or pwn:
                 _after_valid_login(res, nxc, np, ip, u, p, h, local_auth, is_dc, port, dp, base, ad_seen, enum_dom,
