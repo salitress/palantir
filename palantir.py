@@ -16619,20 +16619,30 @@ def _nxc_psql_try(nxc, ip, port, user, pw, query=None, database=None):
     return _nxc_ok(out), bool(re.search(r"\(Pwn3d!\)", out)), _mask_out(out, pw), shown
 
 
+# Solo las líneas de salida REAL de nxc psql ('PSQL ip puerto host  <payload>'); así se descartan
+# las líneas INFO/DEBUG de --verbose (p. ej. 'INFO Query to run: SELECT ...  psql.py:181'), que NO
+# llevan ese prefijo y, si no, se colaban como filas (bug visto en vivo).
+_PSQL_LINE_RE = re.compile(r"^\s*PSQL\s+\S+\s+\d+\s+\S+\s+(.*)$")
+
+
 def _nxc_psql_rows(out):
     """Valores de una consulta 'nxc psql ... -q' (1.6.0). Cada fila sale como 'columna:valor' tras
     la línea de login [+]; el valor puede venir como repr de bytes (b'...') cuando la BD es
     SQL_ASCII. Las consultas de palantir piden UNA columna, así que se devuelve el valor (lo que
-    hay tras el primer ':'). Ignora banner [*], login [+], separadores '----', 'Query returned no
-    rows' y NULL. Puro → testeable sin red."""
+    hay tras el primer ':'). Solo mira las líneas con prefijo 'PSQL ip puerto host' (descarta las
+    INFO/DEBUG de --verbose); ignora banner [*], login [+], separadores '----' y NULL. Puro."""
     rows = []
-    for payload in _nxc_payload_lines(out):   # ya quita el prefijo 'PSQL ip port host' y las líneas [x]
-        if not payload or set(payload) <= {"-"} or ":" not in payload:
+    for line in (out or "").splitlines():
+        m = _PSQL_LINE_RE.match(line)
+        if not m:
+            continue
+        payload = m.group(1).rstrip()
+        if not payload or payload.startswith("[") or set(payload) <= {"-"} or ":" not in payload:
             continue
         val = payload.split(":", 1)[1].strip()
-        m = re.fullmatch(r"b'(.*)'", val) or re.fullmatch(r'b"(.*)"', val)
-        if m:
-            val = m.group(1)
+        mb = re.fullmatch(r"b'(.*)'", val) or re.fullmatch(r'b"(.*)"', val)
+        if mb:
+            val = mb.group(1)
         if val and val != "NULL":
             rows.append(val)
     return rows
