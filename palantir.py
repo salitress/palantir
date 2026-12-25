@@ -799,6 +799,37 @@ def _ensure_nxc_verbose(cmd):
     return cmd + ["--verbose"]
 
 
+# NetExec 1.6.0 añade '--ldap-timeout' con solo 3 s por defecto: por una VPN lenta el connect falla
+# y la salida queda vacía. 1.5.1 no tiene la opción (argparse abortaría): se pregunta una vez.
+_NXC_LDAP_TIMEOUT: dict = {}
+
+
+def _nxc_has_ldap_timeout(nxc):
+    """¿'nxc ldap --help' anuncia --ldap-timeout? Cacheado por binario; si no se puede saber, False."""
+    if nxc not in _NXC_LDAP_TIMEOUT:
+        try:
+            r = subprocess.run([nxc, "ldap", "--help"], capture_output=True, text=True, errors="replace",
+                               stdin=subprocess.DEVNULL, timeout=30)
+            _NXC_LDAP_TIMEOUT[nxc] = "--ldap-timeout" in (r.stdout or "") + (r.stderr or "")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            _NXC_LDAP_TIMEOUT[nxc] = False
+    return _NXC_LDAP_TIMEOUT[nxc]
+
+
+def _ensure_nxc_ldap_timeout(cmd):
+    """Añade '--ldap-timeout 10' a las invocaciones 'nxc ldap' si el NetExec instalado lo admite.
+    Lista NUEVA (no muta `cmd`)."""
+    if (not _is_nxc_cmd(cmd) or len(cmd) < 3 or cmd[1] != "ldap" or "--ldap-timeout" in cmd
+            or not _nxc_has_ldap_timeout(cmd[0])):
+        return cmd
+    return cmd + ["--ldap-timeout", "10"]
+
+
+def _nxc_ldap_unreachable(out):
+    """nxc ldap no llegó a conectar ('Error connecting to …') y no hay banner: no se comprobó nada."""
+    return "Error connecting to" in (out or "") and not re.search(r"(?m)^LDAPS?\s.*\[\*\]", out)
+
+
 def _log_nxc_output(cmd, out):
     """Si `cmd` es una invocación de nxc, vuelca su salida CRUDA (ya con --verbose forzado por
     _ensure_nxc_verbose) a commands.log — NUNCA a pantalla (eso es cosa de VERBOSE, la opción
@@ -924,7 +955,7 @@ def run_capture(cmd, timeout=None, input_text=None, env=None, quiet=False, mask=
     `mask`: cadenas (secretos que van en el argv, p. ej. el 'pass' de 'smbclient -U user%pass') que se
     sustituyen por '***' en la línea que se IMPRIME y se escribe en commands.log (--hide-secrets)."""
     _check_abort()
-    cmd = _ensure_nxc_verbose(cmd)
+    cmd = _ensure_nxc_ldap_timeout(_ensure_nxc_verbose(cmd))
     mask = _effective_mask(mask)   # añade los secretos en vuelo si --hide-secrets (ver _effective_mask)
     line = shlex.join(cmd)
     for _m in mask:
@@ -1097,7 +1128,7 @@ def _run_capture_progressive(cmd, timeout=1800, stall_timeout=300, poll_interval
     --users/--rid-brute son justo los comandos largos/silenciosos donde más cuesta saber si
     de verdad no hay nada o si nxc se quedó mudo a medio camino."""
     _check_abort()
-    cmd = _ensure_nxc_verbose(cmd)
+    cmd = _ensure_nxc_ldap_timeout(_ensure_nxc_verbose(cmd))
     mask = _effective_mask(mask)   # añade los secretos en vuelo si --hide-secrets (ver _effective_mask)
     line = shlex.join(cmd)
     for _m in mask:   # enmascara el secreto del argv en pantalla y en commands.log (--hide-secrets)
@@ -4240,6 +4271,11 @@ def _strip_nxc_noise(cmd, output):
 
 
 def _step(res, cmd, ok, output, note=""):
+    words = (cmd or "").split()
+    if (len(words) > 1 and words[1] == "ldap" and Path(words[0]).name in _NXC_BASENAMES
+            and _nxc_ldap_unreachable(output)):
+        _add_gap(res, "LDAP NO comprobado: nxc no llegó a conectar ('Error connecting to', sin banner) — "
+                      "no es un 'no hay nada'; repite a mano")
     output = _strip_nxc_noise(cmd, output)
     # el hueco va también en el footprint: así sobrevive a un --resume que reutilice este bloque
     _db = _nxc_db_blocked(output)
@@ -5627,7 +5663,7 @@ def _run_nxc_mods(res, base_cmd, mods, timeout, runner=None):
     alguno. nxc valida -M con argparse: UN solo módulo desconocido aborta el comando ENTERO
     ("invalid choice: 'x'") y el lote completo salía vacío — con la release v1.5.1 (la de Kali)
     pasaba con 'enum_cve' (se llevaba por delante los otros 10 chequeos de postura) y con
-    'mssql_cbt' (los otros 3 de MSSQL), que solo existen en la rama de desarrollo de NetExec. Aquí
+    'mssql_cbt' (los otros 3 de MSSQL), disponibles desde NetExec 1.6.0. Aquí
     se quita el módulo rechazado y se repite, hasta que el lote entra. Devuelve (rc, salida,
     módulos_que_faltan) y deja un paso en `res` nombrando los que faltan. Testeable sin red."""
     runner = runner or run_capture
@@ -5685,18 +5721,20 @@ def _parse_nxc_tombstone(out):
                 cur["id"] = val
             elif key == "lastKnownParent":
                 cur["parent"] = val
+    # 1.6.0 sin permiso de lectura: UN objeto con TODOS los campos vacíos y 'Found 1 deleted objects'
+    blank = any(not any(o.values()) for o in objs) and re.search(r"Found \d+ deleted objects", out)
     objs = [o for o in objs if o["id"] or o["dn"]]
     # Sin el módulo, nxc responde según versión: 'Module not found: tombstone' o, en las releases
     # (argparse valida -M contra la lista), "argument -M/--module: invalid choice: 'tombstone'"
-    # — visto en vivo con la release instalada en Kali. A fecha de v1.5.1 el módulo SOLO está en
-    # la rama main de NetExec, en ninguna release: por eso existe el fallback por ldapsearch.
+    # — visto en vivo con la release instalada en Kali. El módulo está disponible desde NetExec
+    # 1.6.0; para las anteriores (v1.5.1) existe el fallback por ldapsearch.
     if "Module not found" in out or re.search(r"invalid choice: '?tombstone", out):
         status = "nomodule"
     elif objs:
         status = "found"
     elif "No objects are in a tombstone state" in out:
         status = "empty"
-    elif "Could not find the Deleted Objects container" in out:
+    elif "Could not find the Deleted Objects container" in out or blank:
         status = "hidden"
     else:
         status = "unknown"
@@ -5780,15 +5818,112 @@ def _parse_maq(out):
     return int(m.group(1)) if m else None
 
 
-def _maq_finding(maq, prefix="AD"):
+_MAQ_BROAD_SIDS = ("S-1-5-11", "S-1-1-0", "S-1-5-32-545")
+_MAQ_BROAD_NAMES = ("authenticated users", "everyone", "users", "domain users")
+
+
+def _maq_broad_holder(holder):
+    """¿Este titular de SeMachineAccountPrivilege incluye a cualquier cuenta de dominio?"""
+    m = re.match(r'^"?(.*?)"?(?:\s+\((S-[\d-]+)\))?(?:\s+\(unresolved\))?$', holder.strip())
+    name, sid = (m.group(1), m.group(2) or "") if m else (holder, "")
+    sid = sid or (name if name.startswith("S-1-") else "")
+    return (sid in _MAQ_BROAD_SIDS or bool(re.match(r"S-1-5-21-[\d-]+-513$", sid))
+            or re.split(r"\\", name)[-1].lower() in _MAQ_BROAD_NAMES)
+
+
+def _parse_maq_extra(out, cut=False):
+    """Lo que 'maq' añade desde NetExec 1.6.0 (nxc/modules/maq.py): titulares de
+    SeMachineAccountPrivilege del primer bloque '(GPO)' (el de mayor precedencia) y contenedores
+    donde ESTA credencial puede crear equipos. {} con la salida de 1.5.1. `cut`: cortado por
+    timeout. holders=None = no se sabe; priv_unchecked = motivo por el que no se pudo comprobar."""
+    out = _strip_nxc_noise("nxc", out or "")
+    if not any(k in out for k in ("Getting SeMachineAccountPrivilege", "Getting containers where computer",
+                                  "(GPO)", "Unable to connect to SYSVOL", "Unable to read GPO links")):
+        return {}
+    holders, gpo, containers, mode = None, "", [], ""
+    for payload in _nxc_payload_lines(out, keep_marked=True):
+        m = re.match(r'^\[\+\]\s*\(GPO\)\s*"(.*)"\s*\[DN:', payload)
+        item = re.match(r"^\s*-\s+(.+?)\s*$", payload)
+        if m:
+            mode = "priv" if holders is None else ""
+            if mode:
+                holders, gpo = [], m.group(1)
+        elif re.match(r"^\[\+\]\s*Computer accounts can be created in", payload):
+            mode = "cont"
+        elif item and mode == "priv":
+            holders.append(item.group(1))
+        elif item and mode == "cont":
+            containers.append(item.group(1))
+        else:
+            mode = ""
+    before = out.split("[+] (GPO)", 1)[0]
+    why = ""
+    if "Unable to connect to SYSVOL" in out:
+        why = "sin acceso a SYSVOL por SMB"
+    elif "result may be incomplete" in before or "Unable to read " in before:
+        why = "una GPO de mayor precedencia no se pudo leer"
+    elif holders is None and (cut or "Getting SeMachineAccountPrivilege" not in out):
+        why = "el módulo no llegó a leer SYSVOL" + (" (timeout)" if cut else "")
+    return {"holders": None if why else holders, "gpo": gpo, "containers": containers,
+            "containers_ok": "No container grants CreateChild" in out or bool(containers),
+            "priv_unchecked": why}
+
+
+def _maq_restricted(extra):
+    holders = (extra or {}).get("holders")
+    return holders is not None and not any(_maq_broad_holder(h) for h in holders)
+
+
+def _maq_via_container(maq, extra):
+    """¿La vía para crear equipos es un CreateChild delegado y no la cuota?"""
+    return bool((extra or {}).get("containers")) and (maq == 0 or _maq_restricted(extra))
+
+
+def _maq_step_result(res, out, rc, prefix):
+    """(hallazgo, maq, extra) de un '-M maq', anotando como hueco lo que 1.6.0 no llegó a mirar."""
+    maq, extra = _parse_maq(out), _parse_maq_extra(out, cut=rc is None)
+    if maq is not None and extra:
+        if maq > 0 and extra["priv_unchecked"]:
+            _add_gap(res, f"{prefix}: titulares de SeMachineAccountPrivilege NO comprobados "
+                          f"({extra['priv_unchecked']})")
+        if not extra["containers_ok"]:
+            _add_gap(res, f"{prefix}: contenedores donde crear equipos (CreateChild) NO comprobados")
+    return _maq_finding(maq, prefix=prefix, extra=extra), maq, extra
+
+
+def _maq_finding(maq, prefix="AD", extra=None):
     """Hallazgo a partir de MachineAccountQuota (ver _parse_maq). MAQ>0 significa que
     CUALQUIER cuenta de dominio (Authenticated Users) puede unir hasta MAQ equipo(s) nuevos al
     dominio — precondición de noPac/RBCD/Shadow Credentials (todos necesitan poder crear una
     cuenta de máquina propia). El valor por defecto de Microsoft es 10; MAQ=0 es el
     endurecimiento recomendado (nadie sin delegación explícita puede unir equipos). None si
-    `maq` es None (no hay dato). Puro → testeable sin red."""
+    `maq` es None (no hay dato). `extra` (ver _parse_maq_extra, NetExec 1.6.0) corrige ambos
+    casos. Puro → testeable sin red."""
     if maq is None:
         return None
+    extra = extra or {}
+    conts = extra.get("containers") or []
+    where = (f"esta credencial SÍ puede crear cuentas de equipo en {len(conts)} contenedor(es) "
+             "(CreateChild): " + "; ".join(conts[:5]) + (" …" if len(conts) > 5 else "")
+             + " — precondición de RBCD/Shadow Credentials") if conts else ""
+    if maq > 0 and _maq_restricted(extra):
+        who = ", ".join(extra["holders"][:5]) or "nadie"
+        head = (f"{prefix}: MachineAccountQuota = {maq}, pero SeMachineAccountPrivilege está asignado a: "
+                f"{who} (GPO «{extra.get('gpo', '')}», la de mayor precedencia)")
+        if conts:
+            return ("alta", f"{head}; aun así {where}")
+        return ("info", f"{head} — no vale cualquier cuenta de dominio: solo esos titulares "
+                        "(comprueba si controlas uno)"
+                        + ("" if extra.get("containers_ok") else "; CreateChild delegado NO comprobado"))
+    if maq > 0 and extra.get("priv_unchecked"):
+        return ("alta", f"{prefix}: MachineAccountQuota = {maq} — por defecto cualquier cuenta de dominio "
+                        f"puede crear hasta {maq} cuenta(s) de equipo, pero quién tiene "
+                        "SeMachineAccountPrivilege NO se ha comprobado: precondición de noPac/RBCD/Shadow Credentials")
+    if maq == 0 and conts:
+        return ("alta", f"{prefix}: MachineAccountQuota = 0, pero {where}")
+    if maq == 0 and extra and not extra.get("containers_ok"):
+        return ("info", f"{prefix}: MachineAccountQuota = 0 — creación por cuota bloqueada; si esta credencial "
+                        "tiene CreateChild delegado en algún contenedor NO se ha comprobado")
     if maq > 0:
         return ("alta", f"{prefix}: MachineAccountQuota = {maq} — cualquier cuenta de dominio puede "
                          f"crear hasta {maq} cuenta(s) de equipo: precondición de noPac/RBCD/Shadow Credentials")
@@ -6150,25 +6285,34 @@ def nxc_auth(nxc, proto, ip, res, port=None):
                 ldap_signing_done = True
                 res["findings"].append(("info",
                     "LDAP: signing/channel binding NO comprobable (NTLM desactivado en el DC: nxc los "
-                    "mide con un bind NTLM, así que 'signing:None'/'channel binding:Never' del banner "
-                    "son valores por defecto, no un resultado)"))
+                    "mide con un bind NTLM, así que lo que muestre el banner —'None', 'Never' o "
+                    "'Unknown'— no es un resultado)"))
             if proto == "ldap" and not ldap_signing_done:
                 signing = _parse_nxc_ldap_signing(out)
                 cbt = _parse_nxc_ldap_cbt(out)
-                if signing is not None or cbt is not None:
+                if signing is not None or cbt not in (None, "Unknown"):
                     ldap_signing_done = True
+                    # NetExec 1.6.0 puede dar 'Unknown' en uno de los dos: eso es NO comprobado
+                    if signing is None:
+                        res["findings"].append(("info", "LDAP: signing NO comprobado (nxc no lo pudo medir)"))
+                        _add_gap(res, "LDAP signing NO comprobado")
+                    if cbt == "Unknown":
+                        res["findings"].append(("info",
+                            "LDAPS: channel binding NO comprobado (nxc no lo pudo medir)"))
+                        _add_gap(res, "LDAPS channel binding NO comprobado")
                     if signing is False:
                         res["findings"].append(("media",
                             "LDAP: signing NO requerido — superficie de NTLM relay hacia LDAP/LDAPS "
                             "(p.ej. AD CS ESC8 con 'ntlmrelayx.py --adcs'/'certipy relay' si hay CA con "
-                            "web enrollment)" + (f"; LDAPS channel binding: {cbt}" if cbt else "")))
+                            "web enrollment)" + (f"; LDAPS channel binding: {cbt}" if cbt not in (None, "Unknown") else "")))
                         res["_ldap_signing_disabled"] = True
                     elif cbt == "Never":
                         # LDAP signing forzado no protege LDAPS si el channel binding está en "Never":
                         # un relay contra LDAPS (en vez de LDAP en claro) sigue siendo viable — riesgo
                         # aparte, antes solo se informaba si TAMBIÉN fallaba el signing de LDAP.
                         res["findings"].append(("media",
-                            "LDAPS: channel binding en 'Never' (aunque LDAP signing esté forzado) — "
+                            "LDAPS: channel binding en 'Never'"
+                            + (" (aunque LDAP signing esté forzado)" if signing is True else "") + " — "
                             "relay NTLM contra LDAPS sigue siendo viable (p.ej. AD CS ESC8)"))
             if re.search(r"\(Pwn3d!\)", out):
                 res["findings"].append(("critica", f"{proto.upper()}: acceso de administrador vía {lbl} (Pwn3d!)"))
@@ -9305,13 +9449,17 @@ def fp_ldap(ip, ports, services, host, deep, base=None):
                     _gmembers = _parse_nxc_group_members(gout)
                     _step(res, f"{nxc} ldap {ip} -u '{user}' -p '' --groups \"{_hvg}\"", bool(_gmembers), gout,
                           note=f"membresía de '{_hvg}' por LDAP anónimo (quién manda en el dominio sin credenciales)")
+                    if not _gmembers and "Exception while calling proto_flow" in (gout or ""):
+                        _add_gap(res, f"Miembros de '{_hvg}' NO comprobados (anónimo): nxc abortó con una excepción.")
                     if _gmembers:
                         _hvg_f = (f"AD (anónimo): miembros de '{_hvg}' legibles sin credenciales — "
                                                 + ", ".join(_gmembers[:15]) + (" …" if len(_gmembers) > 15 else ""))
                         res["findings"].append(("alta", _hvg_f))
-                        _attach_cmd(res, _hvg_f, [
-                            f"{_impacket_suggest_bin('GetNPUsers')} <DOMINIO>/{shlex.quote(_gmembers[0])} -no-pass -dc-ip {ip}"
-                            f"   # objetivo de alto valor (miembro de {_hvg}): AS-REP roast si no pide preauth; si no, password spraying con --safe"])
+                        _acct = next((m for m in _gmembers if _is_account_name(m)), None)
+                        if _acct:
+                            _attach_cmd(res, _hvg_f, [
+                                f"{_impacket_suggest_bin('GetNPUsers')} <DOMINIO>/{shlex.quote(_acct)} -no-pass -dc-ip {ip}"
+                                f"   # objetivo de alto valor (miembro de {_hvg}): AS-REP roast si no pide preauth; si no, password spraying con --safe"])
                 # get-desc-users: módulo nxc dedicado a buscar contraseñas en el campo
                 # "description" de las cuentas (fallo de higiene clásico en AD: alguien
                 # apunta ahí la contraseña inicial/temporal). Antes solo quedaba como
@@ -9334,8 +9482,8 @@ def fp_ldap(ip, ports, services, host, deep, base=None):
                 # MachineAccountQuota: atributo del dominio, normalmente legible por cualquier
                 # cuenta autenticada (y a veces por bind anónimo si el DC es laxo) — barato de
                 # comprobar ya que el anónimo demostró poder leer (--users trajo datos arriba).
-                rc, out = run_capture([nxc, "ldap", ip, "-u", user, "-p", "", "-M", "maq"], timeout=30)
-                maq_f = _maq_finding(_parse_maq(out), prefix="AD")
+                rc, out = run_capture([nxc, "ldap", ip, "-u", user, "-p", "", "-M", "maq"], timeout=60)
+                maq_f = _maq_step_result(res, out, rc, "AD")[0]
                 _step(res, f"{nxc} ldap {ip} -u '{user}' -p '' -M maq", maq_f is not None, out,
                       note="MachineAccountQuota: ¿cuántas cuentas de equipo puede unir al dominio una cuenta CUALQUIERA? (precondición de noPac/RBCD/Shadow Credentials)")
                 if maq_f:
@@ -9810,7 +9958,7 @@ def fp_mssql(ip, ports, services, host, deep):
                 _attach_cmd(res, _mi_txt, [
                     f"nxc mssql {ip}{_ppt} -u {shlex.quote(_m_auth)} -p ''{_mlat} -M mssql_priv -o ACTION=enum_priv   # paso MANUAL: enum_priv (la acción por defecto) solo ENUMERA la ruta de impersonación/db_owner hasta sysadmin; ACTION=privesc SÍ intenta convertirte en sysadmin — NUNCA se encadena solo"])
             # Channel Binding: si NO está activo, los logins NTLM son relayables
-            # (mssql_cbt solo existe en la rama de desarrollo de nxc; ver _parse_mssql_cbt)
+            # (mssql_cbt disponible desde NetExec 1.6.0; ver _parse_mssql_cbt)
             if _parse_mssql_cbt(_mper["mssql_cbt"]) is True:
                 _mhit = True
                 res["findings"].append(("media",
@@ -20027,7 +20175,10 @@ def _parse_spooler(out):
 
 def _parse_printnightmare(out):
     """'Vulnerable, next step https://github.com/ly4k/PrintNightmare' — confirmado en
-    nxc/modules/printnightmare.py."""
+    nxc/modules/printnightmare.py. Con 'Unexpected error' el módulo imprime 'Vulnerable' igualmente
+    (cualquier error que no sea acceso denegado): eso no confirma nada."""
+    if "Unexpected error" in (out or ""):
+        return False
     return any("Vulnerable" in p and "PrintNightmare" in p for p in _nxc_payload_lines(out))
 
 
@@ -20039,17 +20190,73 @@ def _parse_remove_mic(out):
 
 def _parse_enum_cve(out):
     """nxc/modules/enum_cve.py imprime para cada CVE aplicable:
-    'CVE-xxxx - alias - message' (y, línea aparte, 'Exploitation details: …'). Devuelve
+    'CVE-xxxx - alias - message' (o 'KBnnnnnnn - …' si no tiene CVE; y, línea aparte,
+    'Exploitation details: …'). Devuelve
     [(cve, message)]. Split por ' - ' (3 car.) en vez de regex con [^-]+? porque los alias
     reales traen guiones (p.ej. 'PetitPotam-like')."""
     cves = []
     for payload in _nxc_payload_lines(out):
-        m = re.match(r"^(CVE-\d{4}-\d+)\s*-\s*(.+)$", payload)
+        m = re.match(r"^(CVE-\d{4}-\d+|KB\d{6,})\s*-\s*(.+)$", payload)
         if m:
             parts = m.group(2).split(" - ", 1)   # 'alias - message' partido solo en el PRIMER ' - '
             msg = parts[1].strip() if len(parts) == 2 else parts[0].strip()
             cves.append((m.group(1), msg))
     return cves
+
+
+def _nxc_flat_log(out):
+    """Salida de nxc en una sola línea, sin los sufijos 'fichero.py:NN': los mensajes INFO llegan
+    partidos en varias líneas por el formateador."""
+    return " ".join(" ".join(re.sub(r"\s\S+\.py:\d+\s*$", "", ln) for ln in (out or "").splitlines()).split())
+
+
+def _enum_cve_unchecked(out, sub_out):
+    """Motivo por el que enum_cve NO llegó a comparar el build ('' si comparó). `out` es la salida
+    completa (los 'Not vulnerable…' son INFO sin prefijo de módulo); `sub_out`, la del módulo."""
+    flat = _nxc_flat_log(out)
+    if re.search(r"\[-\]\s*(?:DCERPC (?:transport )?error|Unexpected error)", sub_out or ""):
+        return "error al leer el registro remoto"
+    if "is not listed in any check" in flat:
+        return "el build no está en la lista del módulo"
+    if "RemoteRegistry is probably deactivated" in flat or "Could not determine OS version from registry" in flat:
+        return "no pudo leer la versión en el registro"
+    if not (sub_out or "").strip() and "Not vulnerable to " not in flat:
+        return "sin salida del módulo"
+    return ""
+
+
+def _enum_cve_findings(res, ip, cves):
+    """Hallazgos de enum_cve: MISMO texto desde la postura con y sin admin, para no duplicarlos."""
+    for cve, msg in cves:
+        if cve == "CVE-2025-33073":
+            sev, text = "critica", ("SMB: CVE-2025-33073 (reflexión NTLM) — VULNERABLE según el UBR del "
+                                    f"registro (enum_cve): {msg}")
+        else:
+            sev, text = "alta", f"{cve}: {msg} — confirmar si aplica a este build de Windows"
+        if (sev, text) in res["findings"]:
+            continue
+        res["findings"].append((sev, text))
+        if cve.startswith("KB"):   # searchsploit no busca por KB
+            cmd = (f"nxc smb {ip} -u USER -p PASS -M enum_cve -o CVE={cve} EXPLOITATION=true"
+                   "   # referencia de explotación (no tiene CVE)")
+        else:
+            cmd = (f"searchsploit --cve {cve}   # ¿hay PoC local para esta CVE? confirma la versión/build "
+                   "EXACTA de Windows (systeminfo / nxc --os) antes de lanzar nada")
+        _attach_cmd(res, text, [cmd])
+
+
+def _dedup_enum_cve_findings(footprints):
+    """La postura sin admin y la de admin pueden dar el mismo CVE: en el informe del host, una vez."""
+    seen = set()
+    for f in footprints:
+        keep = []
+        for sev, text in f.get("findings", []):
+            if str(text).endswith("confirmar si aplica a este build de Windows") or "registro (enum_cve)" in str(text):
+                if str(text) in seen:
+                    continue
+                seen.add(str(text))
+            keep.append((sev, text))
+        f["findings"] = keep
 
 
 def _parse_enum_av(out):
@@ -20340,7 +20547,7 @@ def _parse_enum_links(out):
 
 
 def _parse_mssql_cbt(out):
-    """nxc/modules/mssql_cbt.py (SOLO en la rama de desarrollo; no está en v1.5.1): highlight
+    """nxc/modules/mssql_cbt.py (disponible desde NetExec 1.6.0; no está en v1.5.1): highlight
     'TLS not required: Channel Binding Token NOT REQUIRED' / 'Connection successful: Channel
     Binding Token NOT REQUIRED' (→ relayable), 'Connection failed: Channel Binding Token
     REQUIRED' (→ protegido) o 'Local auth: CANNOT check Channel Binding Token configuration'.
@@ -20740,6 +20947,11 @@ def _dump_creds_batch1(res, base_cmd, shown_base, ip, p, pool):
         _attach_cmd(res, _rd_f, [_loot_reuse_cmd(user, pw, server or ip, note="credencial guardada en RDCMan")])
         if pool is not None:
             _pool_add(pool, user, pw, False)
+    # NetExec 1.6.0: log_secret recibe self.context.log y el módulo nunca asigna self.context → el
+    # AttributeError se traga en debug y no sale ninguna credencial (1.5.1 escribe 'Got N … Looting')
+    if not rcreds and re.search(r"\[\+\]\s+Looting RDCMan secrets", per5["rdcman"]):
+        _add_gap(res, "RDCMan NO comprobado: el módulo rdcman de NetExec 1.6.0 falla por dentro y no imprime "
+                      "credenciales; baja RDCMan.settings y los .rdg y descífralos a mano (p. ej. dploot rdg)")
     # winscp
     wcreds = _parse_winscp(per5["winscp"])
     for sess, host_, user, pw in wcreds:
@@ -20835,7 +21047,7 @@ def _dump_posture_batch2(res, base_cmd, shown_base, ip, u, p, is_hash):
     # seguridad y precondiciones para pasos MANUALES. Batched igual que el lote 1.
     _det_mods = ("runasppl", "bitlocker", "uac", "install_elevated", "ntlmv1", "spooler",
                  "printnightmare", "remove-mic", "enum_cve", "enum_av", "msol")
-    rc6, out6, _ = _run_nxc_mods(res, base_cmd, _det_mods, 240)
+    rc6, out6, _missing6 = _run_nxc_mods(res, base_cmd, _det_mods, 240)
     out6 = out6 or ""
     safe_out6 = _mask_out(out6, p)
     per6 = _nxc_split_by_module(out6, _det_mods)
@@ -20950,6 +21162,9 @@ def _dump_posture_batch2(res, base_cmd, shown_base, ip, u, p, is_hash):
         res["next"].append(
             f"nxc smb {ip} -u <cuenta_dominio_SIN_privilegios> -p <pass> -M printnightmare   # repite SIN admin: "
             "es la ÚNICA forma de que 'Vulnerable'/'Not vulnerable' confirme o descarte el CVE de verdad")
+    elif "Unexpected error" in per6["printnightmare"]:
+        _add_gap(res, "PrintNightmare (-M printnightmare) NO comprobado: el módulo falló con un error "
+                      "inesperado (aun así imprime 'Vulnerable'; no lo confirma)")
     # CVE-2019-1040 (NTLM MIC removal)
     if _parse_remove_mic(per6["remove-mic"]):
         _det_hit = True
@@ -20961,12 +21176,13 @@ def _dump_posture_batch2(res, base_cmd, shown_base, ip, u, p, is_hash):
             f"# CVE-2019-1040: coacciona a {ip} (PetitPotam/PrinterBug) y relaya a LDAP para RBCD → toma del equipo (paso MANUAL)"])
     # enum_cve
     cves = _parse_enum_cve(per6["enum_cve"])
-    for cve, msg in cves:
+    if cves:
         _det_hit = True
-        _ecve_f = f"{cve}: {msg} — confirmar si aplica a este build de Windows"
-        res["findings"].append(("alta", _ecve_f))
-        _attach_cmd(res, _ecve_f, [
-            f"searchsploit --cve {cve}   # ¿hay PoC local para esta CVE? confirma la versión/build EXACTA de Windows (systeminfo / nxc --os) antes de lanzar nada"])
+    _enum_cve_findings(res, ip, cves)
+    if "enum_cve" not in _missing6 and rc6 is not None:
+        _ec_why = _enum_cve_unchecked(out6, per6["enum_cve"])
+        if _ec_why:
+            _add_gap(res, f"enum_cve (CVE por build) NO comprobado: {_ec_why}")
     # enum_av
     avs = _parse_enum_av(per6["enum_av"])
     if avs:
@@ -21922,6 +22138,11 @@ def _parse_nxc_group_members(out):
     return list(dict.fromkeys(members))
 
 
+def _is_account_name(member):
+    """¿Vale este miembro como nombre de cuenta? NetExec 1.6.0 puede dar un SID o un DN completo."""
+    return not re.match(r"(?i)S-1-\d|(?:CN|OU)=.*,DC=", member)
+
+
 _LOGGEDON_RE = re.compile(r"([^\s\\]+)\\(\S.*?)[ \t]+logon_server:", re.I)
 
 
@@ -22064,6 +22285,14 @@ def _parse_laps_hits(out):
 _GMSA_HIT_RE = re.compile(r"Account:\s*(\S+)\s+NTLM:\s*(?:[0-9a-fA-F]{32}:)?([0-9a-fA-F]{32})", re.I)
 
 
+_GMSA_AES256_RE = re.compile(r"Account:\s*(\S+)\s+aes256-cts-hmac-sha1-96:\s*([0-9a-fA-F]{64})\b")
+
+
+def _parse_gmsa_aes256(out):
+    """{cuenta: clave AES256} (NetExec 1.6.0; {} con 1.5.1)."""
+    return dict(_GMSA_AES256_RE.findall(out or ""))
+
+
 def _parse_gmsa_hits(out):
     """(cuenta, hash_NT) por cada gMSA legible en la salida de `nxc ldap --gmsa`. Formato
     confirmado en nxc (protocols/ldap.py: 'Account:<cuenta>  NTLM:<hash>'). Tolera el prefijo LM
@@ -22197,12 +22426,13 @@ def _smb_lowpriv_posture(res, nxc, ip, u, seen, A, shown_auth, mask):
     que entra): en anónimo suelen no poder correr y antes solo se repetían tras Pwn3d!."""
     if seen is not None and "postura SMB sin admin" in seen:
         return
-    mods = ("webdav", "enum_av", "ntlm_reflection")
+    # ntlm_reflection (1.5.1) pasó a enum_cve en 1.6.0; _run_nxc_mods quita el que no exista
+    mods = ("webdav", "enum_av", "ntlm_reflection", "enum_cve")
     rc, out, missing = _run_nxc_mods(res, [nxc, "smb", ip] + A(), mods, 120)
     ran = [m for m in mods if m not in missing]
     per = _nxc_split_by_module(out or "", mods)
     _step(res, f"{nxc} smb {ip} {shown_auth} " + " ".join(f"-M {m}" for m in ran), _nxc_ok(out or ""),
-          mask(out), note="WebClient, antivirus/EDR y CVE-2025-33073 (lee el registro) — SOLO LECTURA")
+          mask(out), note="WebClient, antivirus/EDR y CVE por build, incl. CVE-2025-33073 (lee el registro) — SOLO LECTURA")
     if not _smb_module_ran(rc, out):
         _add_gap(res, f"SMB (cred {u}): {', '.join(ran)} NO comprobados (timeout o sin sesión).")
         return
@@ -22215,12 +22445,26 @@ def _smb_lowpriv_posture(res, nxc, ip, u, seen, A, shown_auth, mask):
     if av:
         res["findings"].append(("info", "SMB: productos de seguridad detectados — "
                                 + "; ".join(p.removeprefix("Found ") for p in av[:6])))
+    cves = _parse_enum_cve(per["enum_cve"])
+    why = _enum_cve_unchecked(out, per["enum_cve"]) if "enum_cve" in ran else ""
+    listed = any(c == "CVE-2025-33073" for c, _m in cves)
     if "VULNERABLE" in per["ntlm_reflection"]:
         res["findings"].append(("critica", "SMB: CVE-2025-33073 (reflexión NTLM) — VULNERABLE según el UBR del "
                                 "registro (ntlm_reflection)"))
-    elif "ntlm_reflection" in ran:
+        cves = [c for c in cves if c[0] != "CVE-2025-33073"]
+    elif "enum_cve" in ran and not listed:
+        if not why and "Not vulnerable to NTLM reflection" in _nxc_flat_log(out):
+            res["findings"].append(("info", "SMB: CVE-2025-33073 no vulnerable según el UBR del registro (enum_cve)"))
+        else:
+            _nv = why or "no dio resultado para ese CVE"
+            res["findings"].append(("info", f"SMB: CVE-2025-33073 sin veredicto según enum_cve: {_nv}"))
+            _add_gap(res, f"SMB (cred {u}): CVE-2025-33073 NO comprobado ({_nv}).")
+    elif "enum_cve" not in ran and "ntlm_reflection" in ran:
         res["findings"].append(("info", "SMB: CVE-2025-33073 sin veredicto — ntlm_reflection calla tanto si está "
                                 "parcheado como si no pudo leer el registro"))
+    _enum_cve_findings(res, ip, cves)
+    if why:
+        _add_gap(res, f"SMB (cred {u}): enum_cve (CVE por build) NO comprobado: {why}.")
 
 
 def _creds_enum_smb(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, domain, use_krb, base, _scope, A, shown_auth, mask, pool=None):
@@ -22388,8 +22632,20 @@ def _creds_enum_smb(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, doma
         # Formato real (nxc/modules/gpp_privileges.py): '[+] Privileges extracted from <ruta>:'
         # y por privilegio highlight '<Privilegio>: <trustee1>, <trustee2>'.
         rc, out = _run_capture_retry([nxc, "smb", ip] + A() + ["-M", "gpp_privileges"], timeout=120, quiet=True)
+        _gp_opt = []
+        # 1.6.0 aborta sin imprimir nada si falla el bind LDAP; con NO_LDAP=true los SIDs salen sin resolver
+        if "LDAP connection failed" in (out or "") and "Privileges extracted from" not in out:
+            _step(res, f"{nxc} smb {ip} {shown_auth} -M gpp_privileges", False, mask(out),
+                  note="falló el bind LDAP del módulo → se repite con NO_LDAP=true")
+            _gp_opt = ["-o", "NO_LDAP=true"]
+            rc, out = _run_capture_retry([nxc, "smb", ip] + A() + ["-M", "gpp_privileges"] + _gp_opt,
+                                         timeout=120, quiet=True)
         _gp_hit = _gpp_priv_findings(res, u, _nxc_split_by_module(out or "", ("gpp_privileges",))["gpp_privileges"], seen)
-        _step(res, f"{nxc} smb {ip} {shown_auth} -M gpp_privileges", _gp_hit, mask(out),
+        if ((_gp_opt and "Privileges extracted from" not in (out or ""))
+                or (not _gp_opt and "LDAP connection failed" in (out or ""))):
+            _add_gap(res, f"gpp_privileges NO comprobado (del todo) con la cred {u}: falló el bind LDAP del módulo.")
+        _step(res, f"{nxc} smb {ip} {shown_auth} -M gpp_privileges" + "".join(" " + x for x in _gp_opt),
+              _gp_hit, mask(out),
               note="GPO: privilegios de usuario asignados por GptTmpl.inf en SYSVOL (SeDebug, SeBackup…), "
                    "SIDs resueltos — SOLO LECTURA de SYSVOL")
         # noPac / "Sam the Admin" (CVE-2021-42278 + CVE-2021-42287): con CUALQUIER cuenta
@@ -22525,7 +22781,11 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                 # "Group not found" (p. ej. Enterprise Admins en un dominio hijo) es normal y
                 # sigue en silencio (login sí entró, _nxc_login_ok lo distingue de un timeout
                 # o un login realmente fallido — ver _ld_mark).
-                _ld_mark(f"grupo '{grp}'", rc, out)
+                if "Exception while calling proto_flow" in (out or ""):   # el login entró, el listado no
+                    _ld_notchecked.append((f"grupo '{grp}'", "nxc abortó con una excepción"))
+                    _add_gap(res, f"Miembros de '{grp}' NO comprobados (cred {u}): nxc abortó con una excepción.")
+                else:
+                    _ld_mark(f"grupo '{grp}'", rc, out)
                 continue
             # Solo el Administrator integrado en DA/EA es lo de fábrica: no es un hallazgo.
             _stock = grp in ("Domain Admins", "Enterprise Admins") and [m.lower() for m in members] == ["administrator"]
@@ -22652,8 +22912,8 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # usuario)? MAQ>0 es la precondición de noPac/RBCD/Shadow Credentials — todos
         # necesitan poder crear una cuenta de máquina propia. Repetido aquí (fp_ldap ya
         # lo intenta por bind anónimo) por si el anónimo estaba deshabilitado.
-        rc, out = _run_capture_retry([nxc, "ldap", ip] + A() + ["-M", "maq"], timeout=60, quiet=True)
-        maq_f = _maq_finding(_parse_maq(out), prefix=f"AD (cred {u})")
+        rc, out = _run_capture_retry([nxc, "ldap", ip] + A() + ["-M", "maq"], timeout=120, quiet=True)
+        maq_f, maq_n, maq_x = _maq_step_result(res, out, rc, f"AD (cred {u})")
         _step(res, f"{nxc} ldap {ip} {shown_auth} -M maq", maq_f is not None, mask(out),
               note="MachineAccountQuota: ¿cuántas cuentas de equipo puede unir al dominio una cuenta cualquiera? (precondición de noPac/RBCD/Shadow Credentials)")
         if maq_f is None:
@@ -22675,10 +22935,16 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                 # — con NTLM desactivado (el caso que hace falta Kerberos) eso falla también.
                 hs = ((f"-hashes {_sec_disp(secret, True)} " if is_hash else "")
                       + (f"-k -dc-host {dc_host} " if (use_krb and dc_host) else ("-k " if use_krb else "")))
+                if _maq_via_container(maq_n, maq_x):
+                    _cc_dn, _cc_opt = maq_x["containers"][0], "-method LDAPS -computer-group "
+                    _cc_why = "CreateChild delegado (arriba): crea la cuenta de equipo en ese contenedor"
+                    _cc_opt += shlex.quote(_cc_dn) + " "
+                else:
+                    _cc_opt, _cc_why = "", "MachineAccountQuota>0 confirmado arriba: crea una cuenta de equipo propia"
                 res["next"].append(
                     f"{_impacket_suggest_bin('addcomputer')} -computer-name 'EVIL$' -computer-pass 'Passw0rd123!' "
-                    f"-dc-ip {ip} {hs}{ident}   # MachineAccountQuota>0 confirmado arriba: crea una "
-                    "cuenta de equipo propia (paso MANUAL, 1er paso de RBCD/noPac/Shadow Credentials)")
+                    f"{_cc_opt}-dc-ip {ip} {hs}{ident}   # {_cc_why} "
+                    "(paso MANUAL, 1er paso de RBCD/noPac/Shadow Credentials)")
                 res["next"].append(
                     f"{_impacket_suggest_bin('rbcd')} -delegate-to 'EQUIPO_OBJETIVO$' -delegate-from 'EVIL$' -action write "
                     f"{hs}{ident} -dc-ip {ip}   # RBCD: con la cuenta de equipo de arriba ya creada, "
@@ -22693,10 +22959,11 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         _tomb = _parse_nxc_tombstone(out)
         _tomb_via_ldapsearch = False
         if _tomb["status"] == "nomodule" and domain and ldap_pw and have("ldapsearch"):
-            # El nxc instalado no trae 'tombstone' (ninguna release hasta v1.5.1 lo trae): la MISMA
+            # El nxc instalado no trae 'tombstone' (disponible desde NetExec 1.6.0): la MISMA
             # consulta de solo lectura con ldapsearch y el control Show Deleted.
             _step(res, f"{nxc} ldap {ip} {shown_auth} -M tombstone", False, mask(out),
-                  note="este NetExec no trae el módulo 'tombstone' → se consulta con ldapsearch")
+                  note="este NetExec no trae el módulo 'tombstone' (disponible desde NetExec 1.6.0) → "
+                       "se consulta con ldapsearch")
             _tomb_base = "CN=Deleted Objects," + ",".join(f"DC={p}" for p in domain.split("."))
             rc, out = _run_capture_retry(
                 ["ldapsearch", "-x", "-o", "ldif-wrap=no", "-H", f"ldap://{ip}", "-D", f"{u}@{domain}", "-y", ldap_pw,
@@ -22709,7 +22976,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             "empty": "contenedor 'Deleted Objects' legible y sin objetos eliminados — solo lectura",
             "hidden": "'Deleted Objects' NO es legible con esta credencial (lo normal sin privilegios) "
                       "— esto NO significa que no haya objetos eliminados",
-            "nomodule": "este NetExec no trae el módulo 'tombstone' (solo está en su versión de desarrollo) y no "
+            "nomodule": "este NetExec no trae el módulo 'tombstone' (disponible desde NetExec 1.6.0) y no "
                         "había ldapsearch + contraseña en claro para consultarlo de otro modo — no se pudo comprobar",
             "unknown": "objetos eliminados de AD: sin respuesta interpretable — no se pudo comprobar",
         }[_tomb["status"]]
@@ -22746,7 +23013,8 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                 f"ldapsearch -x -H ldap://{ip} -D {shlex.quote(u + '@' + domain)} -W -E '!1.2.840.113556.1.4.417' "
                 f"-b {shlex.quote('CN=Deleted Objects,' + ','.join('DC=' + p for p in domain.split('.')))} "
                 "'(isDeleted=TRUE)' sAMAccountName description lastKnownParent   # objetos eliminados de AD a "
-                "mano (control Show Deleted): este NetExec no trae el módulo 'tombstone'")
+                "mano (control Show Deleted): este NetExec no trae el módulo 'tombstone' "
+                "(disponible desde NetExec 1.6.0)")
         # Trusts de dominio/bosque: con una credencial YA validada (bind simple sobre
         # LDAP, no SASL) se lee donde el anónimo de fp_ldap casi nunca llega. nxc NO
         # tiene un flag '--trusts' (confirmado leyendo su código fuente: el método que
@@ -23444,9 +23712,11 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                   "password — pueden leerla: " + (", ".join(_gprinc[:10]) if _gprinc else "(no resuelto)")
                   + " (ruta de ataque: controla uno de esos principals)",
                   f"gmsa-noread {_gacct}", seen)
+    gmsa_aes = _parse_gmsa_aes256(out)
     for _gacct, _gnt in gmsa_hits:
+        _gaes = gmsa_aes.get(_gacct, "")
         _gmsa_f = (f"LDAP (cred {u}): gMSA legible — «{_gacct}» → hash NT {_gnt} "
-                   f"(pass-the-hash directo, sin crackear)")
+                   f"(pass-the-hash directo, sin crackear)" + (f"; clave AES256 {_gaes}" if _gaes else ""))
         res["findings"].append(("critica", _gmsa_f))
         # El managed password de una gMSA es una credencial de DOMINIO (no local de una máquina
         # concreta, a diferencia de LAPS) — vale contra cualquier host del mismo dominio, así que
@@ -23456,7 +23726,12 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # La cuenta acaba en '$' (gMSA = cuenta de máquina/servicio): evil-winrm casi siempre
         # falla ahí (no suelen tener WinRM), así que el paso honesto es pass-the-hash con nxc
         # smb para ver DÓNDE es admin. Si manda '-d DOMINIO' (es cuenta de dominio, no local).
-        _attach_cmd(res, _gmsa_f, [_loot_reuse_cmd(_gacct, _gnt, ip, is_hash=True, note="hash NT de gMSA")])
+        _gcmds = [_loot_reuse_cmd(_gacct, _gnt, ip, is_hash=True, note="hash NT de gMSA")]
+        if _gaes:
+            _gkey = shlex.quote(_gaes) if SHOW_SECRETS else "***"
+            _gcmds.append(f"{_impacket_suggest_bin('getTGT')} {domain or 'DOMINIO'}/{shlex.quote(_gacct)} "
+                          f"-aesKey {_gkey} -dc-ip {ip}   # TGT de la gMSA con su clave AES256 (sin RC4/NTLM)")
+        _attach_cmd(res, _gmsa_f, _gcmds)
     # LDAP-11: un solo hallazgo info con TODO lo que falló de verdad (timeout o login sin '[+]')
     # en LAPS/gMSA/MAQ/grupos privilegiados/PSO/obsolete — antes esos módulos no dejaban ningún
     # rastro y se leían igual que "esta credencial no ve nada" (falso limpio). Uno solo, no uno
@@ -24035,7 +24310,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # un cert de la plantilla POR DEFECTO 'Machine' (el SAN lleva ese dNSHostName); en un DC SIN el
         # parche de may-2022 el cert autentica COMO el DC → DCSync. Solo si MAQ>0 (alta) y hay CA; es
         # condicional (DC sin parche) → se etiqueta como OPCIONAL para no meter ruido. Cadena MANUAL.
-        if _certipy_has_ca(out) and maq_f and maq_f[0] == "alta":
+        if _certipy_has_ca(out) and maq_f and maq_f[0] == "alta" and not _maq_via_container(maq_n, maq_x):
             _certf_dc = dc_host or f"dc01.{domain}"
             _certf_pfx = _certf_dc.split(".")[0]
             res["next"].append(
@@ -30965,8 +31240,10 @@ def _combine_relay_opportunity(footprints, ip):
             "sin firma. Reenviarla a él mismo (reflexivo) solo vale si le falta el parche de CVE-2025-33073")
         smb_fp["findings"].append(("media", _relay_txt))
         _attach_cmd(smb_fp, _relay_txt, [
+            f"nxc smb {ip} -u USER -p PASS -M enum_cve -o CVE=CVE-2025-33073 || "
             f"nxc smb {ip} -u USER -p PASS -M ntlm_reflection   # ¿vulnerable al relay reflexivo "
-            "(CVE-2025-33073)? Si no responde (registro remoto), queda sin comprobar",
+            "(CVE-2025-33073)? enum_cve desde NetExec 1.6.0; en 1.5.1 el 1.º falla y corre el 2.º. Si no "
+            "responde (registro remoto), queda sin comprobar",
             f"ntlmrelayx.py -t smb://OTRO_EQUIPO_SIN_FIRMA -smb2support   # EN PARALELO: coercer coerce -u USER "
             f"-p PASS -d DOMINIO --target-ip {ip} --listener-ip TU_IP ({coerce_via} confirmado arriba)"])
 
@@ -32441,6 +32718,7 @@ def run_one(ip, name, args, folder=None):
     # Después del spray (y de su retroalimentación): fp_kerberos, el reintento de credenciales y el
     # propio spray pueden sincronizar el reloj cada uno — en el informe ese aviso va una sola vez.
     _dedup_clock_finding(footprints)
+    _dedup_enum_cve_findings(footprints)
     if spray_hits:   # lo que confirmó el spray también rellena los siguientes pasos
         _fill_cred_placeholder(footprints)
     _fill_ssh_key_steps(footprints, services, base)

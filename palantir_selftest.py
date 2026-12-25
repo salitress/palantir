@@ -1306,6 +1306,32 @@ def _selftest_aud_smb():
     assert {"user": "svc_x", "secret": "Inventada1", "is_hash": False} in pool, pool
     assert any("contraseña Inventada1" in t for t in _texts(res)), _texts(res)
 
+    # gpp_privileges 1.6.0 aborta si falla el bind LDAP → se repite con NO_LDAP=true
+    _gp_fail = "SMB 10.0.0.5 445 DC [+] ok\nGPP_PRIV... 10.0.0.5 445 DC [-] LDAP connection failed: invalidCredentials\n"
+    _gp_ok = ("GPP_PRIV... 10.0.0.5 445 DC [+] Privileges extracted from GPO-A/GptTmpl.inf:\n"
+              "GPP_PRIV... 10.0.0.5 445 DC SeDebugPrivilege: S-1-5-21-1-2-3-1105\n")
+    for _second, _gap in ((_gp_ok, False), (_gp_fail, True)):
+        _gp_seen = []
+
+        def _gp_run(cmd, timeout=None, _second=_second, _gp_seen=_gp_seen, **kw):
+            if "gpp_privileges" in cmd:
+                _gp_seen.append(cmd)
+                return 0, _second if "NO_LDAP=true" in cmd else _gp_fail
+            return 0, "SMB 10.0.0.5 445 DC [+] ok\n"
+        res = _cred(_gp_run, is_dc=True)
+        assert len(_gp_seen) == 2 and "NO_LDAP=true" in _gp_seen[1], _gp_seen
+        assert any("gpp_privileges NO comprobado" in g for g in res["gaps"]) is _gap, res["gaps"]
+        assert any("SeDebugPrivilege" in t for t in _texts(res)) is not _gap, _texts(res)
+    _gp_seen = []
+
+    def _gp_run151(cmd, timeout=None, **kw):
+        if "gpp_privileges" in cmd:
+            _gp_seen.append(cmd)
+            return 0, "GPP_PRIV... 10.0.0.5 445 DC [-] LDAPS connection failed: x\n" + _gp_ok
+        return 0, "SMB 10.0.0.5 445 DC [+] ok\n"
+    res = _cred(_gp_run151, is_dc=True)
+    assert len(_gp_seen) == 1 and not any("gpp_privileges" in g for g in res.get("gaps", [])), _gp_seen
+
     # NXC-19: listas de gpp_autologin con '\' y comilla simple
     got = _parse_gpp_autologin("GPP_AUTO... 10.0.0.5 445 DC Usernames: ['LAB\\\\auto']\n"
                                "GPP_AUTO... 10.0.0.5 445 DC Passwords: [\"pa'ss\"]\n")
@@ -2081,6 +2107,21 @@ def _selftest_aud_acl():
             _creds_enum_ldap(res, "nxc", ip, who, "x", False, False, None, seen, "", False, Path(td), None,
                              lambda w=who: ["-u", w], "***", "-u x", [], lambda o: o)
     assert sum("descripción de algún usuario" in t for _s, t in res["findings"]) == 1, res["findings"]
+
+    # 1.6.0: un DN con paréntesis aborta --groups tras el login → grupo NO comprobado, no vacío
+    def _abort(cmd, **kw):
+        if "--groups" in cmd and cmd[-1] == "Enterprise Admins":
+            return 0, ("LDAP 10.9.0.1 389 DC01 [+] lab.test\\ana:x\n"
+                       "[16:10:48] ERROR    Exception while calling proto_flow() on    connection.py:187\n"
+                       "                    target 10.9.0.1: unexpected token: '('\n")
+        return 0, "LDAP 10.9.0.1 389 DC01 [+] lab.test\\ana:x\n"
+    res = _fp("reuse-ldap", "x", [389])
+    with tempfile.TemporaryDirectory() as td, _patched(_run_capture_retry=_abort,
+                                                       _run_capture_progressive=_abort):
+        _creds_enum_ldap(res, "nxc", ip, "ana", "x", False, True, None, set(), "", False, Path(td), None,
+                         lambda: ["-u", "ana"], "***", "-u ana", [], lambda o: o)
+    assert any("'Enterprise Admins' NO comprobados" in g for g in res["gaps"]), res["gaps"]
+    assert not any("'Domain Admins' NO comprobados" in g for g in res["gaps"]), res["gaps"]
 
     # NUC-13 y NUC-16 (Kerberos) por run_one: lo que halla --spray entra en el camino y en los comandos.
     def _smb_fps(*a, **k):
@@ -4978,6 +5019,27 @@ def _selftest_impl():
     assert _parse_gmsa_hits("Getting GMSA Passwords") == []
     assert _parse_gmsa_hits("") == []
     assert _parse_gmsa_hits("[-] No GMSA accounts found or no read permission") == []
+    _g160 = ("LDAP 10.0.0.1 389 DC01 Account: svc_app$             NTLM: aabbccddeeff00112233445566778899     PrincipalsAllowedToReadPassword: admins\n"
+             "LDAP 10.0.0.1 389 DC01 Account: svc_app$             aes128-cts-hmac-sha1-96: " + "1" * 32 + "\n"
+             "LDAP 10.0.0.1 389 DC01 Account: svc_app$             aes256-cts-hmac-sha1-96: " + "2" * 64)
+    assert _parse_gmsa_hits(_g160) == [("svc_app$", "aabbccddeeff00112233445566778899")]
+    assert _parse_gmsa_aes256(_g160) == {"svc_app$": "2" * 64}
+    assert _parse_gmsa_aes256(_g160.split("\n")[0]) == {}                                   # 1.5.1
+    _gm_saved = globals()["run_capture"], globals()["have"], globals()["SHOW_SECRETS"], globals().get("certipy_bin")
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, _g160 if "--gmsa" in cmd else "")
+    globals()["have"], globals()["certipy_bin"] = lambda n: False, lambda: None
+    try:
+        for _show in (True, False):
+            globals()["SHOW_SECRETS"] = _show
+            _gmr = _fp("reuse-ldap", "x", [389])
+            _creds_enum(_gmr, "FAKE_NXC", "ldap", "10.0.0.1", "jon", "Welcome1", False, False, True, 389, 389, None,
+                        domain="lab.test")
+            assert any("clave AES256 " + "2" * 64 in t for _s, t in _gmr["findings"]), _gmr["findings"]
+            _gmc = next(c for c in _gmr["next"] if "-aesKey" in c)
+            assert ("2" * 64 in _gmc) is _show and "lab.test/'svc_app$'" in _gmc, _gmc
+    finally:
+        (globals()["run_capture"], globals()["have"], globals()["SHOW_SECRETS"],
+         globals()["certipy_bin"]) = _gm_saved
 
     # ── Auditoría de ACLs abusables (mini-BloodHound) — parsers puros ──
     # _parse_daclread_rights: formato REAL de nxc -M daclread (ACE[i] info + '\tAccess mask : ...'),
@@ -7252,6 +7314,10 @@ def _selftest_impl():
     assert _parse_nxc_group_members(_grp_out) == ["administrator", "lab_adm"]
     assert _parse_nxc_group_members("LDAP 10.0.0.1 389 DC01 [-] Group 'X' not found\n") == []
     assert _parse_nxc_group_members("") == []
+    _gm160 = "\n".join(f"LDAP        10.9.9.10       389    DC               {m}" for m in (
+        "S-1-5-21-1-2-3-1105", "CN=Ana,CN=Users,DC=hijo,DC=lab,DC=test", "Administrator"))
+    assert [m for m in _parse_nxc_group_members(_gm160) if _is_account_name(m)] == ["Administrator"]
+    assert _is_account_name("amy.lee")   # 1.5.1: solo nombres de cuenta
 
     # _parse_loggedon_users: 'DOMINIO\\usuario' de `nxc smb --loggedon-users` (relleno a 25 +
     # 'logon_server: SERVIDOR'); el error de bajo privilegio no casa (no hay usuarios).
@@ -7938,6 +8004,28 @@ def _selftest_impl():
         globals()["run_capture"] = _real_la_rc
     assert any(s == "info" and "NO comprobado" in t for s, t in _lares4["findings"]), _lares4["findings"]
 
+    def _banner(signing, cbt, ntlm=""):
+        line = (f"LDAP        10.9.9.10       389    DC               [*] None (name:DC) (domain:lab.test) "
+                f"(signing:{signing}) (channel binding:{cbt}){ntlm}")
+        globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, line)
+        try:
+            _r = _fp("ldap", "LDAP", [389])
+            nxc_auth("FAKE_NXC", "ldap", "10.9.9.10", _r)
+        finally:
+            globals()["run_capture"] = _real_la_rc
+        return _r, " | ".join(t for _s, t in _r["findings"])
+    _bu, _bt = _banner("Unknown", "Unknown")                          # 1.6.0
+    assert "NO comprobado" in _bt and "forzado)" not in _bt and "_ldap_signing_disabled" not in _bu, _bt
+    _bu, _bt = _banner("Unknown", "Never")
+    assert "signing NO comprobado" in _bt and "channel binding en 'Never'" in _bt and "aunque" not in _bt, _bt
+    assert "LDAP signing NO comprobado" in _bu["gaps"]
+    _bu, _bt = _banner("Enforced", "Unknown")
+    assert "channel binding NO comprobado" in _bt and "LDAPS channel binding NO comprobado" in _bu["gaps"], _bt
+    _bu, _bt = _banner("None", "Unknown")
+    assert "signing NO requerido" in _bt and "binding: Unknown" not in _bt, _bt
+    _bu, _bt = _banner("None", "Never", " (NTLM:False)")              # banner real, igual en 1.5.1 y 1.6.0
+    assert "NTLM desactivado" in _bt and "signing NO requerido" not in _bt, _bt
+
     # nxc_auth: una sesión válida anónima (null/guest) por WMI o LDAP es 'media' (bajo valor),
     # no 'alta' — pedido en vivo ("WMI null es más media que alta"). Por SMB sí es 'alta'.
     def _fake_anon_ok(cmd, timeout=None, **kw):
@@ -8082,6 +8170,48 @@ def _selftest_impl():
     _maq0 = _maq_finding(0, prefix="AD")
     assert _maq0[0] == "info" and "MachineAccountQuota = 0" in _maq0[1]
     assert _maq_finding(None) is None
+    _mq = "MAQ                      10.9.9.10       389    DC               "
+    _mq10 = _mq + "MachineAccountQuota: 10"
+    assert _parse_maq_extra(_mq + "[*] Getting the MachineAccountQuota\n" + _mq10) == {}   # 1.5.1 (salida real)
+    _mq_real = "\n".join(_mq + x for x in (                                               # 1.6.0 (salida real)
+        "[*] Getting the MachineAccountQuota", "MachineAccountQuota: 10", "[*] Getting SeMachineAccountPrivilege",
+        "[*] Getting containers where computer accounts can be created", "No container grants CreateChild on computer objects"))
+    _mx = _parse_maq_extra(_mq_real)
+    assert _mx["holders"] is None and _mx["containers_ok"] and not _mx["priv_unchecked"], _mx
+    assert _maq_finding(10, prefix="AD", extra=_mx) == _maq10
+
+    def _mq_gpo(holder_lines, conts=()):
+        return "\n".join([_mq10, _mq + "[*] Getting SeMachineAccountPrivilege",
+                          _mq + '[+] (GPO) "Default Domain Controllers Policy" [DN: OU=Domain Controllers,DC=lab,DC=test] [Link order: 1]',
+                          "           INFO     SeMachineAccountPrivilege = *S-1-5-32-544     maq.py:110",
+                          *[_mq + h for h in holder_lines],
+                          _mq + '[+] (GPO) "Default Domain Policy" [DN: DC=lab,DC=test] [Link order: 1]',
+                          _mq + '\t\t - "Authenticated Users" (S-1-5-11)',
+                          _mq + "[*] Getting containers where computer accounts can be created",
+                          *([_mq + f"[+] Computer accounts can be created in {len(conts)} container(s)"] if conts
+                            else [_mq + "No container grants CreateChild on computer objects"]),
+                          *[_mq + f"\t - {c}" for c in conts]])
+    _mx = _parse_maq_extra(_mq_gpo(['\t\t - "Administrators" (S-1-5-32-544)']))
+    assert _mx["holders"] == ['"Administrators" (S-1-5-32-544)'], _mx
+    _mf = _maq_finding(10, extra=_mx)
+    assert _mf[0] == "info" and "Administrators" in _mf[1] and "cualquier cuenta de dominio puede" not in _mf[1], _mf
+    _mf = _maq_finding(10, extra=_parse_maq_extra(_mq_gpo(["SeMachineAccountPrivilege explicitly assigned to nobody"])))
+    assert _mf[0] == "info" and "nadie" in _mf[1], _mf
+    for _hl in ('\t\t - "Authenticated Users" (S-1-5-11)', '\t\t - "Usuarios del dominio" (S-1-5-21-1-2-3-513)', '\t\t - "Everyone"'):
+        assert _maq_finding(10, extra=_parse_maq_extra(_mq_gpo([_hl]))) == _maq_finding(10), _hl
+    _mx = _parse_maq_extra(_mq_gpo([], ["OU=Lab,DC=lab,DC=test"]))
+    assert _mx["containers"] == ["OU=Lab,DC=lab,DC=test"], _mx
+    _mf = _maq_finding(0, extra=_mx)
+    assert _mf[0] == "alta" and "OU=Lab" in _mf[1] and "endurecido" not in _mf[1] and _maq_via_container(0, _mx), _mf
+    _mq_nosmb = "\n".join([_mq10, _mq + "[-] Unable to connect to SYSVOL through SMB: timed out",
+                           _mq + "[*] Getting containers where computer accounts can be created",
+                           _mq + "No container grants CreateChild on computer objects"])
+    _mr = _fp("ldap", "LDAP", [389])
+    _mf = _maq_step_result(_mr, _mq_nosmb, 0, "AD")[0]
+    assert "NO se ha comprobado" in _mf[1] and any("SeMachineAccountPrivilege NO comprobados" in g for g in _mr["gaps"]), (_mf, _mr)
+    _mr = _fp("ldap", "LDAP", [389])
+    _mf = _maq_step_result(_mr, _mq + "MachineAccountQuota: 0\n" + _mq + "[*] Getting SeMachineAccountPrivilege", None, "AD")[0]
+    assert "endurecido" not in _mf[1] and any("CreateChild" in g for g in _mr["gaps"]), (_mf, _mr)
 
     # _parse_nxc_tombstone / _tombstone_finding: objetos ELIMINADOS de AD vía 'nxc ldap -M tombstone'.
     # Fixtures con el formato real del módulo (claves rellenadas a 20 columnas, bloque por objeto,
@@ -8127,6 +8257,13 @@ def _selftest_impl():
     assert "j.doe (antes en OU=Soporte,DC=corp,DC=local; «Soporte de segunda línea»)" in _tomb_f[1], _tomb_f
     assert _tombstone_finding(_tomb["objects"][1:], "svc_restore")[0] == "media"
     assert _tombstone_finding([], "svc_restore") is None
+    # 1.6.0 sin permiso de lectura (salida real): un objeto con todo vacío + 'Found 1' → 'hidden'
+    _tomb_blank = "\n".join(_tomb_pfx + x for x in (
+        "", "sAMAccountName      : ", "description         : ", "dn                  : ", "ID                  : ",
+        "isDeleted           : ", "lastKnownParent     : ", "", "Found 1 deleted objects"))
+    assert _parse_nxc_tombstone(_tomb_blank) == {"status": "hidden", "objects": []}
+    # 1.5.1 (salida real): el módulo no existe
+    assert _parse_nxc_tombstone("nxc: error: argument -M/--module: invalid choice: 'tombstone' (choose from 'adcs')")["status"] == "nomodule"
 
     # _run_nxc_mods: un módulo que el nxc instalado no trae abortaba el LOTE ENTERO (argparse:
     # "invalid choice"); con la release v1.5.1 'enum_cve' tumbaba los 11 chequeos de postura y
@@ -15201,6 +15338,17 @@ def _selftest_impl():
         _nxl("rdcman", "[alice][cred2] svc_other:Pw2")])
     assert _parse_rdcman(_rdc_out) == [("svc_rdp", "P@ss:w0rd!", "srv-rdp.corp.local"), ("svc_other", "Pw2", "")]
     assert _parse_rdcman(_nxl("rdcman", "Server: S")) == []   # el formato inventado de antes ya no casa
+    for _looting, _gap in (("[+] Looting RDCMan secrets", True),                                  # 1.6.0
+                           ("[+] Got 2 decrypted masterkeys. Looting RDCMan secrets", False)):  # 1.5.1
+        _rdsaved = globals()["_run_nxc_mods"]
+        globals()["_run_nxc_mods"] = lambda res, base, mods, timeout, runner=None, _l=_looting: (
+            0, _nxl("rdcman", _l) if "rdcman" in mods else "", [])
+        try:
+            _rdr = _fp("smb", "SMB", [445])
+            _dump_creds_batch1(_rdr, ["nxc", "smb", "10.0.0.5"], "nxc smb 10.0.0.5", "10.0.0.5", "b", None)
+        finally:
+            globals()["_run_nxc_mods"] = _rdsaved
+        assert any("RDCMan NO comprobado" in g for g in _rdr.get("gaps", [])) is _gap, (_looting, _rdr.get("gaps"))
 
     # veeam (v1.5.1): TABLA 'Username Password Description' + separador + filas f"{u:<40} {p:<40} {d}"
     _veeam_out = "\n".join([
@@ -15245,6 +15393,19 @@ def _selftest_impl():
     assert _parse_install_elevated(_nxl("install_elevated", "AlwaysInstallElevated Status: 0 (Disabled)")) == 0
     assert _parse_spooler(_nxl("spooler", "Spooler service enabled")) is True
     assert _parse_printnightmare(_nxl("printnightmare", "Vulnerable, next step https://github.com/ly4k/PrintNightmare")) is True
+    # Salida real (igual en 1.5.1 y 1.6.0): 'Unexpected error' seguido de 'Vulnerable' no confirma nada
+    _pn_bad = (_nxl("printnightmare", "[-] Unexpected error: RPRN SessionError: code: 0x7c - ERROR_INVALID_LEVEL - The system call level is not correct.")
+               + "\n" + _nxl("printnightmare", "Vulnerable, next step https://github.com/ly4k/PrintNightmare"))
+    assert _parse_printnightmare(_pn_bad) is False
+    _pn_saved = globals()["run_capture"]
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (0, "SMB 10.0.0.5 445 DC [+] ok\n" + _pn_bad)
+    try:
+        _pnr = _fp("smb", "SMB", [445])
+        _dump_posture_batch2(_pnr, ["nxc", "smb", "10.0.0.5"], "nxc smb 10.0.0.5", "10.0.0.5", "a", "b", False)
+    finally:
+        globals()["run_capture"] = _pn_saved
+    assert not any("PrintNightmare" in t for _s, t in _pnr["findings"]), _pnr["findings"]
+    assert any("PrintNightmare" in g and "NO comprobado" in g for g in _pnr["gaps"]), _pnr["gaps"]
     assert _parse_remove_mic(_nxl("remove-mic", "Potentially vulnerable to CVE-2019-1040, next step: ...")) is True
     # ntlmv1 (ntlmv1.py v1.5.1): SOLO imprime con nivel 0-2 → 'NTLMv1 allowed on: <host> - LmCompatibilityLevel = N'
     assert _parse_ntlmv1(_nxl("ntlmv1", "NTLMv1 allowed on: 10.10.11.222 - LmCompatibilityLevel = 2")) is True
@@ -15511,6 +15672,54 @@ def _selftest_impl():
     _cves = _parse_enum_cve(_cve_out)
     assert ("CVE-2021-34527", "Vulnerable") in _cves and ("CVE-2022-26925", "Vulnerable") in _cves
 
+    # KB sin CVE (enum_cve 1.6.0): se lee y no se sugiere 'searchsploit --cve KB…'
+    _kbl = _nxl("enum_cve", "KB5126646 - LDAP Signing Bypass - SMB-to-LDAP NTLM relay is possible even when LDAP signature is required")
+    assert _parse_enum_cve(_kbl) == [("KB5126646", "SMB-to-LDAP NTLM relay is possible even when LDAP signature is required")]
+    _kbr = _fp("smb", "SMB", [445])
+    _enum_cve_findings(_kbr, "10.0.0.5", _parse_enum_cve(_kbl))
+    assert any("CVE=KB5126646 EXPLOITATION=true" in c for c in _kbr["next"]) \
+        and not any("searchsploit" in c for c in _kbr["next"]), _kbr["next"]
+
+    # Postura SMB sin admin: 1.6.0 retira ntlm_reflection y el veredicto sale de enum_cve.
+    def _low(out160=None, out151=None):
+        def _rc(cmd, timeout=None, **kw):
+            if out151 is not None and "enum_cve" in cmd:
+                return 2, "nxc: error: argument -M/--module: invalid choice: 'enum_cve' (choose from 'uac')"
+            return 0, "SMB 10.0.0.5 445 DC [+] lab.test\\ana:x\n" + (out151 if out151 is not None else out160)
+        _saved = globals()["run_capture"]
+        globals()["run_capture"] = _rc
+        try:
+            _r = _fp("smb", "SMB", [445])
+            _smb_lowpriv_posture(_r, "nxc", "10.0.0.5", "ana", set(), lambda: ["-u", "ana"], "-u ana", lambda o: o)
+        finally:
+            globals()["run_capture"] = _saved
+        return _r
+    _removed = "NTLM_REF... 10.0.0.5 445 DC [-] [REMOVED] This module has been integrated into the enum_cve module.\n"
+    _vuln = ("ENUM_CVE 10.0.0.5 445 DC CVE-2025-33073 - NTLM reflection - can relay SMB to other protocols except SMB\n"
+             "ENUM_CVE 10.0.0.5 445 DC CVE-2026-27912 - ResetNightmare - Password reset of any account possible\n")
+    _r160 = _low(_removed + _vuln)
+    assert sum(sv == "critica" and "CVE-2025-33073" in t for sv, t in _r160["findings"]) == 1, _r160["findings"]
+    assert any(sv == "alta" and "CVE-2026-27912" in t for sv, t in _r160["findings"]), _r160["findings"]
+    _enum_cve_findings(_r160, "10.0.0.5", _parse_enum_cve(_vuln))   # el lote con admin no duplica
+    assert sum("CVE-2025-33073" in t for _s, t in _r160["findings"]) == 1
+    _dd = [_r160, {"findings": list(_r160["findings"])}]
+    _dedup_enum_cve_findings(_dd)
+    assert _dd[1]["findings"] == [], _dd[1]
+    for _bad in ("ENUM_CVE 10.0.0.5 445 DC [-] DCERPC error: RRP SessionError: code: 0x2 - ERROR_FILE_NOT_FOUND\n",
+                 "           INFO     Build 10.0.99999 is not listed in any    enum_cve.py:92\n"
+                 "                    check, cannot determine vulnerability\n", ""):
+        _rb = _low(_removed + _bad)
+        assert any("CVE-2025-33073 sin veredicto según enum_cve" in t for _s, t in _rb["findings"]), (_bad, _rb["findings"])
+        assert any("CVE-2025-33073 NO comprobado" in g for g in _rb.get("gaps", [])), _rb.get("gaps")
+    _rok = _low(_removed + "           INFO     Not vulnerable to NTLM reflection (UBR   enum_cve.py:104\n"
+                           "                    9000 >= 8148)\n")
+    assert any("no vulnerable según el UBR" in t for _s, t in _rok["findings"]) and not _rok.get("gaps"), _rok
+    _r151 = _low(out151="NTLM_REF... 10.0.0.5 445 DC VULNERABLE (can relay SMB to any protocol on DC)\n")
+    assert any(sv == "critica" and "(ntlm_reflection)" in t for sv, t in _r151["findings"]) and not _r151.get("gaps"), _r151
+    _r151s = _low(out151="")
+    assert any("ntlm_reflection calla" in t for _s, t in _r151s["findings"]) and not _r151s.get("gaps"), _r151s
+
+
     # dump-computers / get-info-users / get-userPassword / subnets
     # dump-computers (v1.5.1): f"{dNSHostName} ({operatingSystem})" — sin IP
     assert _parse_dump_computers(_nxl("dump-computers", "[+] Found the following computers:", "389") + "\n"
@@ -15632,6 +15841,36 @@ def _selftest_impl():
     assert _ensure_nxc_verbose(["nxc", "smb", "x", "--verbose"]) == ["nxc", "smb", "x", "--verbose"]   # no lo duplica
     assert _ensure_nxc_verbose(["nxc", "smb", "x", "--debug"]) == ["nxc", "smb", "x", "--debug"]        # respeta --debug explícito
     assert _ensure_nxc_verbose(["dig", "NS", "x"]) == ["dig", "NS", "x"]   # no-nxc: intacto
+    # --ldap-timeout: solo si 'nxc ldap --help' lo anuncia (1.6.0 sí, 1.5.1 no); se pregunta una vez
+    _lt_sp, _lt_cache, _lt_calls = subprocess.run, dict(_NXC_LDAP_TIMEOUT), []
+
+    def _lt_help(cmd, **kw):
+        _lt_calls.append(cmd)
+        if cmd[0] == "/x/roto/nxc":
+            raise OSError("no")
+        _h = "usage: nxc ldap [-h] [--port PORT]" + (" [--ldap-timeout LDAP_TIMEOUT]" if "160" in cmd[0] else "")
+        return subprocess.CompletedProcess(cmd, 0, _h, "")
+    subprocess.run = _lt_help
+    try:
+        for _ in range(2):
+            assert _ensure_nxc_ldap_timeout(["/x/160/nxc", "ldap", "h", "--users"])[-2:] == ["--ldap-timeout", "10"]
+            assert _ensure_nxc_ldap_timeout(["/x/151/nxc", "ldap", "h", "--users"])[-1] == "--users"
+        assert _ensure_nxc_ldap_timeout(["/x/roto/nxc", "ldap", "h"]) == ["/x/roto/nxc", "ldap", "h"]
+        assert _ensure_nxc_ldap_timeout(["/x/160/nxc", "smb", "h"]) == ["/x/160/nxc", "smb", "h"]
+        assert len(_lt_calls) == 3, _lt_calls
+    finally:
+        subprocess.run = _lt_sp
+        _NXC_LDAP_TIMEOUT.clear()
+        _NXC_LDAP_TIMEOUT.update(_lt_cache)
+    # sin banner y 'Error connecting to' (1.6.0 con timeout; 1.5.1 lo dice igual) → LDAP no comprobado
+    _lt_err = "           INFO     Error connecting to 10.9.9.10:          ldap.py:129\n"
+    _lt_res = {"steps": [], "findings": []}
+    _step(_lt_res, "nxc ldap 10.9.9.10 -u a -p b", False, _lt_err)
+    assert any("LDAP NO comprobado" in g for g in _lt_res["gaps"]), _lt_res
+    _lt_res = {"steps": [], "findings": []}
+    _step(_lt_res, "nxc ldap 10.9.9.10 -u a -p b", False,
+          _lt_err + "LDAP        10.9.9.10       389    DC               [*] None (name:DC) (domain:lab.test)")
+    assert not _lt_res.get("gaps"), _lt_res
 
     # _strip_nxc_noise / _step: el --verbose forzado de arriba también saca el log INTERNO de
     # impacket (operador, run real: "sobre todo te he pasado el error de nxc" — el mismo bloque
