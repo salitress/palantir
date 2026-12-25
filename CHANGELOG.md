@@ -6,6 +6,64 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.42.0] - 2026-12-25
+
+Compatibilidad con **NetExec 1.6.0** sin dejar de funcionar con 1.5.1 (la que
+trae Kali hoy). 1.6.0 reescribió varios protocolos y cambió qué imprime en
+casos límite; palantir ya no se cree esos cambios como accesos reales, y
+aprovecha lo nuevo de solo lectura. Todo sigue siendo OSCP-safe (ni explota ni
+escribe en el objetivo). Nada de flags nuevos.
+
+### Añadido
+- **`nxc psql` como alternativa a PostgreSQL**: NetExec 1.6.0 añadió el
+  protocolo `psql`. Si no está el cliente `psql` (postgresql-client), palantir
+  usa `nxc psql` para las credenciales por defecto (5c), las aportadas (5d) y el
+  listado de bases/tablas; el superusuario se detecta por `(Pwn3d!)`. El cliente
+  `psql` sigue siendo la vía principal cuando está. 1.5.1 no lo trae y se ignora.
+- **RDP `nla:False`**: cuando NLA está desactivada, hallazgo informativo y
+  sugerencia `nxc rdp --nla-screenshot` (el flag existe en 1.5.1 y 1.6.0).
+
+### Corregido (menos falsos positivos con 1.6.0)
+- **RDP**: en 1.6.0 un `[+]` ya **no** implica sesión. Una contraseña vacía
+  (sesión nula / `Administrator` sin clave) contra un servidor sin NLA salía
+  como `[+]` sin `(Pwn3d!)` y palantir la daba por "sesión válida" — ya no. Una
+  credencial válida sin `(Pwn3d!)` se reporta como "válida pero SIN sesión RDP"
+  (sin derecho de acceso remoto o *restricted admin*) y no adjunta `xfreerdp`
+  como acceso confirmado. Un `-H` (hash) contra un servidor sin CredSSP queda
+  como "no probado", no como rechazo.
+- **VNC**: 1.6.0 no imprime nada (ni con `--verbose`) si no conecta o salta el
+  timeout; `rc=0` con salida vacía se leía como "comprobado, sin acceso". Ahora
+  se exige el banner `RFB`: si no llega, el VNC queda como **no comprobado**
+  (hueco de cobertura), no como limpio.
+- **Base de datos de `~/.nxc` incompatible**: si la creó la otra versión de nxc,
+  `nxc` sale con `Schema mismatch` sin probar nada (SMB/WinRM/MSSQL/WMI/NFS; LDAP
+  sí funciona). Antes se leía como "credencial inválida"; ahora se detecta, se
+  marca el protocolo como **no ejecutado** y se muestran una vez las líneas
+  `cp`/`rm` que sugiere nxc (palantir nunca borra la BD).
+- **`--shares`**: 1.6.0 calcula `WRITE` por ACL (sin escribir en disco) y añade
+  la columna `Type`; los escribibles se reportan como "WRITE según la ACL, no
+  probado" (severidad media), y se reconocen `WRITE (ACL)` y `WRITE (SUBDIR)`.
+- **`printnightmare`**: si la salida trae `Unexpected error`, ya no se da por
+  vulnerable (ambas versiones imprimían `Vulnerable` tras el error contra Samba).
+- **`enum_cve` reemplaza a `ntlm_reflection`** en la postura sin admin (1.6.0 lo
+  retiró); se informan los CVE que liste y `DCERPC error`/sin salida = no
+  comprobado. `_parse_enum_cve` acepta identificadores `KB`.
+- **`tombstone`** (ya en 1.6.0): un objeto con todos los campos vacíos = "oculto"
+  (sin permiso de lectura), no "desconocido"; textos "solo en la rama de
+  desarrollo" → "disponible desde NetExec 1.6.0"; se mantiene el fallback con
+  `ldapsearch`.
+- **LDAP**: `signing`/`channel binding` `Unknown` (1.6.0) = no comprobado;
+  `--ldap-timeout 10` se añade a `nxc ldap` solo si el `--help` lo anuncia.
+- **`maq`**: se leen los titulares de `SeMachineAccountPrivilege` y los
+  contenedores donde la cuenta puede crear equipos (incluido `MAQ=0` con
+  `CreateChild`); errores de SYSVOL = no comprobado.
+- **Otros**: DPAPI de `--lsa` con y sin prefijo `0x`; nombre de host del banner
+  que es una IP/`None` se salta; `Target X refused the connection` se reconoce;
+  `nxc smb --computers/--groups` (retirados en ambas) ya no se lanzan; share
+  `RemoteInstall` (WDS); la cola `Linux - Shell access!` ya no se cuela en la
+  contraseña del spray SSH; export NFS `-wx` escribible; `gpp_privileges`
+  reintenta con `NO_LDAP=true`; `gMSA` añade la clave AES256.
+
 ## [2.41.0] - 2026-12-24
 
 Pasada OSCP-safe + ayuda en dos niveles. Nada que de verdad sea solo lectura

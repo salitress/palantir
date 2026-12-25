@@ -96,7 +96,7 @@ For **any other product `whatweb` recognizes with its own signature** (Jenkins, 
 
 ## MySQL / PostgreSQL / Oracle / IPMI / Redis / rsync
 
-Consolidates NSE + next steps (`LOAD_FILE`/`INTO OUTFILE`, `COPY ... FROM PROGRAM`, `oracle-sid-brute`, `ipmi_dumphashes`, unauthenticated Redis, rsync modules).
+Consolidates NSE + next steps (`LOAD_FILE`/`INTO OUTFILE`, `COPY ... FROM PROGRAM`, `oracle-sid-brute`, `ipmi_dumphashes`, unauthenticated Redis, rsync modules). PostgreSQL uses the `psql` client; if it isn't installed and NetExec ships the `psql` protocol (1.6.0+), `nxc psql` is used as a fallback (login, superuser via `(Pwn3d!)`, and database/table listing).
 
 ## Elasticsearch (9200) / CouchDB (5984) / Memcached (11211)
 

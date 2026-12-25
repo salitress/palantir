@@ -92,7 +92,7 @@ Si `whatweb` detectó **WordPress**, **Joomla** o **Drupal**, `--cms-scan` (opt-
 
 ## MySQL / PostgreSQL / Oracle / IPMI / Redis / rsync
 
-Consolida NSE + siguientes pasos (`LOAD_FILE`/`INTO OUTFILE`, `COPY … FROM PROGRAM`, `oracle-sid-brute`, `ipmi_dumphashes`, Redis sin auth, módulos rsync).
+Consolida NSE + siguientes pasos (`LOAD_FILE`/`INTO OUTFILE`, `COPY … FROM PROGRAM`, `oracle-sid-brute`, `ipmi_dumphashes`, Redis sin auth, módulos rsync). PostgreSQL usa el cliente `psql`; si no está instalado y NetExec trae el protocolo `psql` (1.6.0+), se usa `nxc psql` como alternativa (login, superusuario por `(Pwn3d!)` y listado de bases/tablas).
 
 ## Elasticsearch (9200) / CouchDB (5984) / Memcached (11211)
 
