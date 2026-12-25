@@ -729,9 +729,10 @@ def _tls_inherit(fn):
     commands.log y la etiqueta «[ip]» del hilo que la creó: ambas son thread-local y un hilo hijo no
     las hereda (sus comandos no quedaban en commands.log y sus líneas salían sin etiqueta)."""
     _cl, _tg = _commands_log(), getattr(_TLS, "tag", "")
+    _db = _TLS.__dict__.setdefault("nxc_db", {})   # protocolos de nxc que no llegaron a ejecutarse
 
     def _w(*a, **kw):
-        _TLS.commands_log, _TLS.tag = _cl, _tg
+        _TLS.commands_log, _TLS.tag, _TLS.nxc_db = _cl, _tg, _db
         return fn(*a, **kw)
     return _w
 
@@ -857,6 +858,53 @@ def run(cmd, timeout=None, outfile=None, quiet_stdout=False):
         err(f"no se encuentra '{cmd[0]}' en el PATH."); return None
 
 
+# nxc con una ~/.nxc creada por OTRA versión (p. ej. 1.5.1 → 1.6.0 o al revés) sale con rc 0 y sin probar
+# nada ('[-] Schema mismatch detected for table 'shares' in protocol 'SMB''): leído tal cual era
+# «credencial no válida» o «sin sesión anónima». Afecta a smb, winrm, mssql, wmi y nfs.
+_NXC_DB_RE = re.compile(r"Schema mismatch detected for table '[^']*' in protocol '(\w+)'")
+_NXC_DB_BLOCK_RE = re.compile(r"\[palantir\] nxc (\w+) NO se ejecutó")
+
+
+def _nxc_db_blocked(out):
+    """Protocolo (en mayúsculas) si `out` es la salida de un nxc que no llegó a ejecutarse por el
+    esquema de su base de datos (ver _nxc_db_guard); None si no. Puro → testeable sin red."""
+    m = _NXC_DB_BLOCK_RE.search(out or "")
+    return m.group(1) if m else None
+
+
+def _nxc_db_gap(proto, cp, rm):
+    return (f"nxc {proto} NO llegó a ejecutarse (su base de datos de ~/.nxc es de otra versión de NetExec): "
+            f"nada de lo que depende de «nxc {proto.lower()}» está comprobado. palantir no la toca: cópiala "
+            f"({cp}), bórrala ({rm}) y repite.")
+
+
+def _nxc_db_guard(cmd, rc, out):
+    """(rc, salida) de un comando ya ejecutado. Si es un nxc parado por el esquema de su BD, devuelve
+    rc=None («no se ejecutó») y un texto sin marcas [+]/[-]/[*] para que ningún parser lo lea como un
+    resultado; avisa UNA vez por protocolo y objetivo y lo anota para la cobertura (_TLS.nxc_db).
+    Los comandos cp/rm son los que imprime nxc: palantir NUNCA borra ni mueve la base."""
+    m = _NXC_DB_RE.search(out or "") if _is_nxc_cmd(cmd) else None
+    if not m:
+        return rc, out
+    proto = m.group(1).upper()
+
+    def _line(prefix):
+        found = re.search(r"`(" + prefix + r" [^`]+)`", out)
+        return found.group(1).strip() if found else f"(mira el comando {prefix.split()[0]} en commands.log)"
+    cp, rm = _line("cp"), _line("rm")
+    seen = _TLS.__dict__.setdefault("nxc_db", {})
+    if proto not in seen:
+        seen[proto] = (cp, rm)
+        err(f"nxc {proto} NO se ejecutó: su base de datos en ~/.nxc es de otra versión de NetExec (Schema "
+            "mismatch). Nada de ese protocolo se está comprobando. palantir no la toca; hazlo tú y repite:")
+        err(f"    {cp}")
+        err(f"    {rm}")
+    return None, (f"[palantir] nxc {proto} NO se ejecutó: la base de datos de ~/.nxc es de otra versión de "
+                  "NetExec (Schema mismatch). Nada de este comando se comprobó.\n"
+                  "[palantir] palantir no toca la base; cópiala y bórrala tú, y repite:\n"
+                  f"[palantir]   {cp}\n[palantir]   {rm}")
+
+
 def run_capture(cmd, timeout=None, input_text=None, env=None, quiet=False, mask=()):
     """Como run(), pero CAPTURA stdout+stderr para meterlo en el informe.
     Devuelve (rc, texto). rc=None si el binario no existe o salta el timeout
@@ -921,7 +969,7 @@ def run_capture(cmd, timeout=None, input_text=None, env=None, quiet=False, mask=
     _log_nxc_output(cmd, out_log)
     if VERBOSE:
         print(f"{C_GREY}    » {out_log or '(sin salida)'}{C_RESET}", flush=True)
-    return rc, out
+    return _nxc_db_guard(cmd, rc, out)
 
 
 _CMD_LABEL_PROTOS = ("ldap", "smb", "winrm", "rdp", "mssql", "wmi", "ssh", "ftp")
@@ -1123,7 +1171,7 @@ def _run_capture_progressive(cmd, timeout=1800, stall_timeout=300, poll_interval
     _log_nxc_output(cmd, out_log)
     if VERBOSE:
         print(f"{C_GREY}    » {out_log or '(sin salida)'}{C_RESET}", flush=True)
-    return proc.returncode, out
+    return _nxc_db_guard(cmd, proc.returncode, out)
 
 
 @functools.lru_cache(maxsize=None)
@@ -1433,6 +1481,10 @@ def _coverage_from_run(args, services, footprints, domains=(), vulns=None, udp_o
         # de este run o heredado con --resume: un escáner web a medias no cuenta como «comprobado»
         extra += [("media", t) for _s, t in f.get("findings", []) if f.get("proto") == "web" and _WEB_GAP_RE.match(str(t))]
     extra += [("media", g) for g in dict.fromkeys(g for f in footprints for g in f.get("gaps", []))]
+    # también lo que nxc no ejecutó en llamadas que no dejan paso (una vez por protocolo y objetivo)
+    for proto, cmds in getattr(_TLS, "nxc_db", {}).items():
+        if ("media", _nxc_db_gap(proto, *cmds)) not in extra:
+            extra.append(("media", _nxc_db_gap(proto, *cmds)))
     # una sola línea agregada: 'missing' trae también auxiliares y una por footprint sería ruido
     lacking = [f for f in footprints if f.get("missing")]
     if lacking:
@@ -3762,6 +3814,17 @@ _NXC_NAME_RE = re.compile(r"\(name:([^)]+)\)")
 _NXC_DOMAIN_RE = re.compile(r"\(domain:([^)]+)\)")
 
 
+def _nxc_no_name(value):
+    """Cuando nxc no consigue el nombre imprime la IP (o None) en (name:…)/(domain:…)."""
+    if value in ("", "None"):
+        return True
+    try:
+        ipaddress.ip_address(value.split("%")[0])
+        return True
+    except ValueError:
+        return False
+
+
 def _nxc_identity_from_footprints(footprints):
     """(netbios_name, dominio_AD) sacados de la salida de nxc ya guardada en los pasos del
     footprint. El banner de nxc (SMB/LDAP/WMI) SIEMPRE imprime '(name:HOST) (domain:DOM)' al
@@ -3773,15 +3836,18 @@ def _nxc_identity_from_footprints(footprints):
     un host en WORKGROUP muestra '(domain:HOSTNAME)' igual al name, que NO es un dominio. Puro →
     testeable sin red."""
     blob = "\n".join(st.get("output", "") for f in footprints for st in f.get("steps", []))
-    nm = _NXC_NAME_RE.search(blob)
-    name = nm.group(1).strip().rstrip("\x00") if nm else None
-    dom = None
+    name = dom = None
+    for m in _NXC_NAME_RE.finditer(blob):
+        cand = m.group(1).strip().rstrip("\x00")
+        if not _nxc_no_name(cand):
+            name = cand
+            break
     for m in _NXC_DOMAIN_RE.finditer(blob):
         cand = m.group(1).strip().rstrip("\x00")
-        if "." in cand and not cand.replace(".", "").isdigit():   # FQDN de verdad, no una IP ni un workgroup
+        if "." in cand and not cand.replace(".", "").isdigit() and not _nxc_no_name(cand):   # FQDN de verdad
             dom = cand.lower()
             break
-    return (name or None), dom
+    return name, dom
 
 
 # ccTLDs con 2º nivel (p. ej. "hostgator.com.br": el dominio registrable NO son las
@@ -4175,6 +4241,10 @@ def _strip_nxc_noise(cmd, output):
 
 def _step(res, cmd, ok, output, note=""):
     output = _strip_nxc_noise(cmd, output)
+    # el hueco va también en el footprint: así sobrevive a un --resume que reutilice este bloque
+    _db = _nxc_db_blocked(output)
+    if _db and _db in getattr(_TLS, "nxc_db", {}):
+        _add_gap(res, _nxc_db_gap(_db, *_TLS.nxc_db[_db]))
     res["steps"].append({"cmd": cmd, "ok": bool(ok),
                          "output": sanitize(output or "")[:8000], "note": note})
 
@@ -6209,7 +6279,7 @@ def _smb_ad_enum(res, nxc, ip, auth_user=None, anon_readable=False, base=None, p
     `anon_readable`: True si el sondeo de --shares ya demostró lectura anónima real
     (algún share READ/WRITE o Null Auth). Sirve de compuerta: si NI el RID cycling NI
     los shares devolvieron nada, la sesión está aceptada pero no autorizada (DC moderno
-    con RestrictAnonymous) → --users/--computers/--pass-pol por SAMR con esa misma
+    con RestrictAnonymous) → --users/--pass-pol por SAMR con esa misma
     identidad tampoco devolverán nada, así que no se lanzan (era puro ruido/tiempo).
 
     `base`: si el RID cycling saca usuarios, se vuelcan a <base>/ad_users.txt (igual que
@@ -6260,15 +6330,14 @@ def _smb_ad_enum(res, nxc, ip, auth_user=None, anon_readable=False, base=None, p
                                 + ", ".join(_groups[:15]) + (" …" if len(_groups) > 15 else "")))
     # ¿Esta identidad anónima/invitado puede LEER algo de verdad? El RID cycling (arriba) o el
     # listado de shares (anon_readable) son la prueba. Si NINGUNO devolvió nada, el DC acepta la
-    # sesión pero deniega la lectura anónima (RestrictAnonymous): --users/--computers/--pass-pol
+    # sesión pero deniega la lectura anónima (RestrictAnonymous): --users/--pass-pol
     # por SAMR con la MISMA identidad devolverán lo mismo (nada), así que no los lanzamos.
-    # --groups NO: nxc 1.5.1 lo movió al protocolo ldap (responde '[-] [REMOVED]'); los grupos
-    # salen por fp_ldap (--groups anónimo) cuando el bind lo permite.
+    # --groups/--computers NO: nxc los movió al protocolo ldap (responde '[-] [REMOVED]'); los grupos
+    # salen por fp_ldap (--groups anónimo) cuando el bind lo permite, y los equipos ya por RID cycling.
     if anon_readable or _nxc_has_data(out):
         for mod, note in (("--users", "lista los usuarios del dominio (base para kerberoasting/spraying posterior, manual)"),
-                          ("--computers", "lista los equipos del dominio (mapa de la red interna de Windows)"),
                           ("--pass-pol", "política de contraseñas: longitud mínima y, sobre todo, si hay bloqueo de cuentas")):
-            # --users/--computers escalan con el tamaño del dominio — ver la misma nota en
+            # --users escala con el tamaño del dominio — ver la misma nota en
             # _creds_enum (donde se encontró el fallo en vivo): progresivo en vez de timeout fijo.
             rc, out = _run_capture_progressive([nxc, "smb", ip] + list(port_args) + ["-u", user, "-p", "", mod],
                                                timeout=1800, stall_timeout=300)
@@ -6293,7 +6362,7 @@ def _smb_ad_enum(res, nxc, ip, auth_user=None, anon_readable=False, base=None, p
     else:
         res["findings"].append(("info",
             f"SMB: {ident} aceptada pero sin lectura anónima (RID cycling y shares denegados) → "
-            "--users/--computers/--pass-pol por SAMR necesitan credenciales (saltados: devolverían lo mismo)"))
+            "--users/--pass-pol por SAMR necesitan credenciales (saltados: devolverían lo mismo)"))
     # Roasting con impacket (no flags de nxc), pedido explícito del operador — ver el bloque
     # equivalente en fp_ldap. Placeholders DOMINIO/USER:PASS: se rellenan solos si se confirman.
     res["next"].append(f"{_impacket_suggest_bin('GetNPUsers')} DOMINIO/USER:PASS -request -dc-ip {ip} -outputfile asrep.txt   # AS-REP roast (con credenciales válidas)")
@@ -6315,9 +6384,14 @@ _SMB_LOOT_RE = re.compile(
 # '{name:<15} {perms:<22} {remark}' (confirmado en nxc/protocols/smb.py, método shares()).
 # El NOMBRE del share puede llevar ESPACIOS ('Department Shares') y NO se trunca, así que el
 # nombre es TODO lo que hay entre el prefijo y la columna de permisos (READ/WRITE, unidos por
-# comas sin espacios). perms = ",".join(access) → "READ" | "WRITE" | "READ,WRITE".
+# comas sin espacios). perms = ",".join(access) → "READ" | "WRITE" | "READ,WRITE". nxc 1.6.0 deduce la
+# escritura de la ACL (sin escribir nada), añade la columna Type y puede decir además 'WRITE (SUBDIR)'
+# (solo crear subcarpetas) y 'WRITE (ACL)' (WRITE_DAC/WRITE_OWNER: cambiar la ACL), que NO son WRITE.
+_NXC_PERM = r"(?:READ|WRITE(?: \((?:SUBDIR|ACL)\))?)"
 _NXC_SHARE_RE = re.compile(
-    r"^SMB\s+\S+\s+\d+\s+\S+\s+(?P<name>\S+(?: \S+)*?)\s+(?P<perm>(?:READ|WRITE)(?:,(?:READ|WRITE))*)(?:\s|$)")
+    r"^SMB\s+\S+\s+\d+\s+\S+\s+(?P<name>\S+(?: \S+)*?)\s+(?P<perm>" + _NXC_PERM + r"(?:," + _NXC_PERM + r")*)(?:\s|$)")
+_NXC_SHARE_ACL_HDR_RE = re.compile(r"^SMB\s.*\sShare\s+Permissions\s+Type\s+Remark", re.M)
+_WRITE_BY_ACL = "WRITE según la ACL, no probado con una escritura real"
 
 
 _ADMIN_SHARES = {"ADMIN$", "C$", "IPC$", "print$"}
@@ -6353,8 +6427,41 @@ def _smb_readable_shares(out):
 
 
 def _smb_writable_shares(out):
-    """Shares con permiso WRITE, los administrativos (ADMIN$/C$: ya eres admin) al final."""
-    return sorted((n for n, perm in _smb_share_perms(out) if "WRITE" in perm), key=lambda n: n in _ADMIN_SHARES)
+    """Shares con permiso WRITE (no 'WRITE (SUBDIR)'/'WRITE (ACL)', ver _smb_shares_with), los
+    administrativos (ADMIN$/C$: ya eres admin) al final."""
+    return sorted(_smb_shares_with(out, "WRITE"), key=lambda n: n in _ADMIN_SHARES)
+
+
+def _smb_shares_with(out, label):
+    """Shares cuya columna de permisos trae exactamente `label`."""
+    return [n for n, perm in _smb_share_perms(out) if label in perm.split(",")]
+
+
+def _smb_write_label(out):
+    """(severidad, coletilla) de un share escribible: con la columna Type (nxc 1.6.0) es lo que dice la
+    ACL, no una escritura probada."""
+    return ("media", _WRITE_BY_ACL) if _NXC_SHARE_ACL_HDR_RE.search(out or "") else ("alta", "WRITE")
+
+
+# permiso parcial → (texto del hallazgo, orden de smbclient/smbcacls para verlo)
+_PARTIAL_WRITE = {
+    "WRITE (ACL)": "donde puedes cambiar la ACL (WRITE_DAC/WRITE_OWNER según la ACL, no probado), no escribir directamente",
+    "WRITE (SUBDIR)": "donde solo puedes crear subcarpetas, no ficheros en la raíz (según la ACL, no probado)",
+}
+
+
+def _smb_partial_write_findings(res, shares_by_label, who, ip, sauth):
+    """Hallazgos de 'WRITE (ACL)' / 'WRITE (SUBDIR)': cada uno con su significado y su comando."""
+    for label, names in shares_by_label.items():
+        if not names:
+            continue
+        text = (f"SMB{who}: share(s) {_PARTIAL_WRITE[label]}: " + ", ".join(names[:8])
+                + (" …" if len(names) > 8 else ""))
+        res["findings"].append(("media", text))
+        unc = f"//{ip}/{shlex.quote(names[0])}"
+        _attach_cmd(res, text, [
+            f"smbcacls {unc} / {sauth}   # lee la ACL; cambiarla es un paso ACTIVO y manual" if label == "WRITE (ACL)"
+            else f"smbclient {sauth} {unc} -c 'mkdir prueba_w; rmdir prueba_w'   # prueba real: crea y borra una carpeta"])
 
 
 # Shares de despliegue (WDS / MDT / SCCM): guardan credenciales de unión al dominio en claro o en
@@ -6363,7 +6470,7 @@ def _smb_writable_shares(out):
 # Nombres canónicos: REMINST (WDS), DeploymentShare$/MDTBuildLab$/MDTProduction$ (MDT),
 # SCCMContentLib$/SMSPKG$/SMSSIG$ (SCCM/ConfigMgr). Confirmado contra despliegues reales.
 _DEPLOY_SHARE_RE = re.compile(
-    r"REMINST|Deployment(?:Share)?|MDTBuildLab|MDTProduction|\bMDT\b|SCCMContentLib|SMSPKG|SMSSIG|OSDCloud",
+    r"REMINST|RemoteInstall|Deployment(?:Share)?|MDTBuildLab|MDTProduction|\bMDT\b|SCCMContentLib|SMSPKG|SMSSIG|OSDCloud",
     re.I)
 
 
@@ -7382,7 +7489,10 @@ def fp_smb(ip, ports, services, host, deep, base=None):
         anon_readable = False   # ¿alguna identidad anónima/invitado leyó algo real (share/Null Auth)?
         _spider_ids = []   # [(identidad, [shares legibles reales])]: TODAS las que leen algo (no solo la 1ª)
         _probe_inconclusive = False   # ¿alguna identidad NO llegó a dar respuesta de nxc (timeout/vacío)?
+        _db_blocked = False           # nxc no llegó a ejecutarse (ver _nxc_db_guard)
         _read_by, _write_by = {}, {}   # share → [(identidad, etiqueta)]: un hallazgo por share, no por identidad
+        _wsev = ("alta", "WRITE")      # nxc 1.6.0: 'media' y «según la ACL» (ver _smb_write_label)
+        _partial = {label: {} for label in _PARTIAL_WRITE}   # share → None (dict = lista sin repetidos)
         _ntlm_off, _banner = False, ""
         _unchecked = []   # lo que quedó sin veredicto: UNA línea al final (y en la cobertura)
         signing = None   # SMB signing requerido: lo imprime el banner de nxc SIEMPRE, incluso si
@@ -7395,6 +7505,7 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                   note=f"listar comparticiones y permisos como {lbl} (muchos SMB dejan abierta la sesión nula/invitado)")
             if rc is None or not re.search(r"\[[-+*]\]", out or ""):
                 _probe_inconclusive = True
+            _db_blocked = _db_blocked or bool(_nxc_db_blocked(out))
             _ntlm_off = _ntlm_off or "(NTLM:False)" in (out or "")
             if "(name:" in (out or ""):
                 _banner = out
@@ -7426,6 +7537,10 @@ def fp_smb(ip, ports, services, host, deep, base=None):
             # dejaba sin recorrer los shares legibles de las identidades siguientes (auditoría SMB 1.4/1.9).
             _rshares = _smb_readable_shares(out)
             _wshares = [sh for sh in _smb_writable_shares(out) if sh not in _ADMIN_SHARES]
+            if _wshares:
+                _wsev = _smb_write_label(out)
+            for label, found in _partial.items():
+                found.update(dict.fromkeys(sh for sh in _smb_shares_with(out, label) if sh not in _ADMIN_SHARES))
             # 'Administrator' sin contraseña desviado a Guest es el invitado otra vez, no otra identidad
             _as_guest = user.lower() not in ("", "guest") and "(Guest)" in out
             for _found, _by in ((_rshares, _read_by), (_wshares, _write_by)):
@@ -7441,7 +7556,7 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                 # OJO: 'Null Auth:True' solo significa que el DC ACEPTA un bind nulo (lo hace casi
                 # TODO DC, incluso endurecidos), NO que autorice lectura anónima. Ponía
                 # anon_readable=True y abría la compuerta de _smb_ad_enum, que entonces lanzaba
-                # --users/--computers/--pass-pol por SAMR contra un DC con RestrictAnonymous — todos
+                # --users/--pass-pol por SAMR contra un DC con RestrictAnonymous — todos
                 # devuelven STATUS_ACCESS_DENIED: puro ruido y, sobre el túnel, round-trips lentos
                 # (confirmado en vivo contra 172.16.7.3). anon_readable se reserva para lectura REAL
                 # (share READ/WRITE arriba) o datos de RID cycling (#15/#22).
@@ -7449,14 +7564,15 @@ def fp_smb(ip, ports, services, host, deep, base=None):
             if working is None and _nxc_ok(out):
                 working = user
         _read_findings = []   # (texto, shares): para anotar lo que el botín no llegue a revisar
-        for _by, _what in ((_read_by, "legible (READ)"), (_write_by, "escribible (WRITE)")):
+        for _by, _what, _sev in ((_read_by, "legible (READ)", "alta"),
+                                 (_write_by, f"escribible ({_wsev[1]})", _wsev[0])):
             _groups = {}
             for _sh, _ids in _by.items():
                 _groups.setdefault(tuple(_ids), []).append(_sh)
             for _ids, _names in _groups.items():
                 _share_f = (f"SMB: al menos un share {_what} vía {', '.join(lbl for _u, lbl in _ids)}: "
                             + ", ".join(_names[:8]) + (" …" if len(_names) > 8 else ""))
-                res["findings"].append(("alta", _share_f))
+                res["findings"].append((_sev, _share_f))
                 _who = _ids[0][0]
                 _sauth = pcs.lstrip() + (" " if pcs else "") + ("-N" if not _who else f"-U {shlex.quote(_who + '%')}")
                 _unc = f"//{ip}/{shlex.quote(_names[0])}"
@@ -7471,6 +7587,7 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                     _attach_cmd(res, _share_f, [
                         f"smbclient {_sauth} {_unc} -c 'put test.txt test.txt'"
                         "   # prueba de escritura real antes de plantar nada: confirma el share y si algo lo ejecuta (wwwroot/cron/script de login)"])
+        _smb_partial_write_findings(res, {k: list(v) for k, v in _partial.items()}, "", ip, pcs.lstrip() + (" " if pcs else "") + "-N")
         if signing is None and smbv1 is None:
             _unchecked.append("firma SMB y SMBv1 (nxc no mostró el banner)")
         if smbv1 is True:
@@ -7813,15 +7930,19 @@ def fp_smb(ip, ports, services, host, deep, base=None):
                                         "comprobar así y la enum AD necesita credenciales por Kerberos"))
                 _n, _d = re.search(r"\(name:([^)]+)\)", _banner), re.search(r"\(domain:([^)]+)\)", _banner)
                 _fqdn = f"{_n.group(1)}.{_d.group(1)}" if _n and _d else "FQDN_DEL_DC"
-                res["next"].append(f"nxc smb {_fqdn}{pa} -u USER -p PASS -k --users --groups --pass-pol --rid-brute"
+                res["next"].append(f"nxc smb {_fqdn}{pa} -u USER -p PASS -k --users --pass-pol --rid-brute"
                                    "   # NTLM desactivado: Kerberos y el FQDN del DC")
+                res["next"].append(f"nxc ldap {_fqdn} -u USER -p PASS -k --groups --computers   # grupos y equipos (van por LDAP)")
             else:
-                if _probe_inconclusive:
+                if _db_blocked:
+                    res["findings"].append(("info", "DC detectado; no se pudo comprobar la sesión anónima: nxc no llegó a ejecutarse (base de datos de ~/.nxc de otra versión de NetExec)"))
+                elif _probe_inconclusive:
                     # alguna identidad no respondió (timeout/salida vacía): NO se puede afirmar que no entren
                     res["findings"].append(("info", "DC detectado; no se pudo comprobar la sesión anónima (nxc no respondió a algún sondeo --shares: timeout o salida vacía) → repítelo a mano; la enum AD necesita sesión o credenciales"))
                 else:
                     res["findings"].append(("info", "DC detectado pero SIN sesión anónima (null/guest no entran) → la enum AD necesita credenciales"))
-                res["next"].append(f"nxc smb {ip}{pa} -u USER -p PASS --users --groups --pass-pol --rid-brute   # enum AD con credenciales (o pásaselas a palantir con -u/-p para la Fase 5d)")
+                res["next"].append(f"nxc smb {ip}{pa} -u USER -p PASS --users --pass-pol --rid-brute   # enum AD con credenciales (o pásaselas a palantir con -u/-p para la Fase 5d)")
+                res["next"].append(f"nxc ldap {ip} -u USER -p PASS --groups --computers   # grupos y equipos del dominio (van por LDAP)")
         # Fuera de un DC, la sesión nula pura no tenía ni enum ni sugerencia (con invitado ya se sugiere)
         elif working == "":
             _smb_local_enum(res, nxc, ip, base, pargs)
@@ -7889,8 +8010,10 @@ def fp_nfs(ip, ports, services, host, deep):
             _resc_cmd = f"{nxc} nfs {ip} --ls /   # lista la raíz del servidor a través del 'root escape' (solo lectura); sigue con --ls /etc, --get-file"
             res["next"].append(_resc_cmd)
             _attach_cmd(res, _resc_f, [_resc_cmd])
+        if re.search(r"root escape:\s*None", out, re.I):   # 1.6.0 sin NFSv3: no llegó a probarlo
+            _add_gap(res, "NFS: 'root escape' NO comprobado (nxc no pudo probarlo: sin NFSv3 o falló la conexión).")
         # exports escribibles: nxc imprime 'rwx' si ACCESS3_EXECUTE también es cierto, no solo 'rw-'
-        for perms, share in re.findall(r"\b([r-][w-][x-])\s+\S+\s+(/\S+)", out):
+        for perms, share in re.findall(r"(?<=\s)([r-][w-][x-])\s+\S+\s+(/\S+)", out):
             if perms[1] == "w":
                 res["findings"].append(("alta", f"NFS export ESCRIBIBLE ({perms}): {share}"))
     _rpc_nse_all = []
@@ -10598,7 +10721,7 @@ def _confidence_for(sev, text):
     autor gana sobre una de observación; sin ninguna de las dos, el default honesto es 'inferido'
     (lo más común: palantir detecta una condición y deduce la consecuencia, sin re-confirmarla)."""
     t = text or ""
-    if _CONF_DEDUCED_RX.search(t):
+    if _CONF_DEDUCED_RX.search(t) or "según la ACL" in t:   # leído de la ACL, no probado
         return "inferido"
     if _CONF_HEUR_RX.search(t):
         return "heuristico"
@@ -18457,6 +18580,11 @@ def parse_provided_creds(args, windows=False):
     return out
 
 
+# Cola de la línea de éxito SSH (nxc ssh.py): «[(Pwn3d!)] [with UAC - ]SO[ - Shell access!]»
+_NXC_SSH_TAIL_RE = re.compile(
+    r"\s+(?:\(Pwn3d!\)\s+)?(?:with UAC - )?(?:Linux|Windows|Network Devices)(?:\s+-\s+Shell access!)?\s*$")
+
+
 def _parse_nxc_bulk_successes(out):
     """Extrae cada línea de éxito ('[+] ...') de una salida de nxc en modo bulk (-u/-p de
     fichero: puede haber VARIAS líneas de éxito, una por combinación válida) — formato
@@ -18503,7 +18631,10 @@ def _parse_nxc_bulk_successes(out):
         m = re.search(r"\[\+\]\s+(?:[^\s\\]+\\)?([^:]+?):(.*)$", line)
         pw = None
         if m:
-            pw = re.sub(r"\s*\((?:Pwn3d!|Guest)\)\s*$", "", m.group(2)).rstrip() or None
+            pw = m.group(2)
+            if line.lstrip().startswith("SSH"):   # '… (Pwn3d!) with UAC - Windows - Shell access!'
+                pw = _NXC_SSH_TAIL_RE.sub("", pw)
+            pw = re.sub(r"\s*\((?:Pwn3d!|Guest)\)\s*$", "", pw).rstrip() or None
         hits.append({"user": m.group(1).strip() if m else None,
                      "password": pw,
                      "pwn3d": bool(re.search(r"\(Pwn3d!\)", line))})
@@ -18602,9 +18733,10 @@ def _parse_nxc_lsa(out):
         # 'dominio\\user:secreto STATUS_LOGON_FAILURE' real.
         if not payload or payload.startswith("["):
             continue
-        dm = re.match(r"^(dpapi_\w+):(0x[0-9a-fA-F]+)$", payload)
+        # nxc 1.6.0 imprime las claves sin '0x' (40 hex): se guardan igual que las de 1.5.1
+        dm = re.match(r"^(dpapi_\w+):(?:0x([0-9a-fA-F]+)|([0-9a-fA-F]{40}))$", payload)
         if dm:
-            dpapi.append((dm.group(1), dm.group(2)))
+            dpapi.append((dm.group(1), "0x" + (dm.group(2) or dm.group(3))))
             continue
         nm = re.match(r"^(NL\$KM):([0-9a-fA-F]+)$", payload)
         if nm:
@@ -18761,6 +18893,15 @@ def _nxc_modname_trunc(n):
     imprime además en MAYÚSCULAS ('module_name': module.name.upper() en connection.py y
     moduleloader.py, igual de v1.2.0 a main) — quien compare debe ignorar mayúsculas."""
     return (n[:8] + "...") if len(n) > 11 else n
+
+
+def _nxc_batch_died(out):
+    """¿nxc murió a mitad (y con él el resto del lote de módulos)? 'Exception while calling
+    proto_flow()' o, en 1.6.0, 'Target X refused the connection' (puede venir partido en dos líneas,
+    con el 'fichero.py:NNN' del log en medio)."""
+    flat = re.sub(r"\s+\S+\.py:\d+(?=\s|$)", "", out or "")
+    return ("Exception while calling proto_flow()" in flat
+            or bool(re.search(r"refused\s+the\s+connection", flat)))
 
 
 def _nxc_split_by_module(out, module_names):
@@ -20679,7 +20820,7 @@ def _dump_creds_batch1(res, base_cmd, shown_base, ip, p, pool):
     res["steps"][-1]["ok"] = _loot_hit
     if rc5 is None:   # NXC-5: timeout del lote entero → "sin botín" NO es lo mismo que "no se vio"
         _add_gap(res, "cofres de credenciales (lote gpp_autologin/winlogon/eventlog/…) NO comprobados: timeout de 240s")
-    elif "Exception while calling proto_flow()" in out5:
+    elif _nxc_batch_died(out5):
         # NXC-5: connection.py/call_modules() (nxc v1.5.1) NO tiene try/except por módulo — una
         # excepción en CUALQUIERA de ellos aborta TODO el resto del lote (y el propio disconnect)
         # sin avisar por módulo: el informe solo vería "sin hallazgo" en los que venían después,
@@ -20844,7 +20985,7 @@ def _dump_posture_batch2(res, base_cmd, shown_base, ip, u, p, is_hash):
     res["steps"][-1]["ok"] = _det_hit
     if rc6 is None:   # NXC-5: timeout del lote entero → "sin hallazgo" NO es lo mismo que "no se vio"
         _add_gap(res, "detección de postura (lote runasppl/bitlocker/uac/…) NO comprobada: timeout de 240s")
-    elif "Exception while calling proto_flow()" in out6:   # ver nota igual en _dump_creds_batch1 (NXC-5)
+    elif _nxc_batch_died(out6):   # ver nota igual en _dump_creds_batch1 (NXC-5)
         _add_gap(res, "detección de postura (lote runasppl/bitlocker/uac/…) NO comprobada del todo: "
                       "una excepción abortó el lote a mitad (nxc no aísla módulos entre sí; ver salida cruda del paso)")
 
@@ -22095,7 +22236,8 @@ def _creds_enum_smb(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, doma
     # ADMIN$/C$ escribibles = ya eres admin (lo dice Pwn3d!): solo se nombran los demás
     writable = [sh for sh in _smb_writable_shares(out) if sh not in _ADMIN_SHARES]
     if writable:
-        res["findings"].append(("alta", f"SMB (cred {u}): share(s) ESCRIBIBLE(S) (WRITE) — {', '.join(writable[:8])}"))
+        _wsev, _wtxt = _smb_write_label(out)
+        res["findings"].append((_wsev, f"SMB (cred {u}): share(s) ESCRIBIBLE(S) ({_wtxt}) — {', '.join(writable[:8])}"))
     # la orden de auth y el puerto, para lo que va por smbclient
     _argv = A()
     sport = _argv[_argv.index("--port") + 1] if "--port" in _argv else None
@@ -22104,6 +22246,9 @@ def _creds_enum_smb(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, doma
         # cuenta LOCAL: con el dominio, smbclient probaría la cuenta de dominio del mismo nombre
         _nm = re.search(r"\(name:([^)]+)\)", out or "")
         smb_domain = _nm.group(1).strip() if _nm else "."
+    _smb_partial_write_findings(
+        res, {label: [sh for sh in _smb_shares_with(out, label) if sh not in _ADMIN_SHARES] for label in _PARTIAL_WRITE},
+        f" (cred {u})", ip, (f"-p {sport} " if sport else "") + f"-U {shlex.quote(u)}")
     # --users/--pass-pol/--rid-brute son SAMR/LSA sobre el SAM → funcionan TAMBIÉN contra un
     # SMB/Samba SUELTO (no-DC): ahí enumeran las cuentas LOCALES (el "dominio" SAMR de una
     # máquina de workgroup es su propio SAM). Por eso ya NO se capan con is_dc — en un DC dan
@@ -24464,8 +24609,13 @@ def _nxc_bulk(res, np, ip, port, dp, bulk_users, bulk_passwords, no_bf, nxc, is_
         _wmi_unchecked(res, {})
     _step(res, shown, bool(hits), safe_out,
           note=f"spray en bloque por {np.upper()} ({n} combinaciones, 1 proceso nxc)"
-               + (" — CORTADO por timeout: INCOMPLETO" if rc is None else ""))
-    if rc is None and not hits:
+               + (" — NO ejecutado" if _nxc_db_blocked(out) else
+                  " — CORTADO por timeout: INCOMPLETO" if rc is None else ""))
+    if _nxc_db_blocked(out):
+        res["findings"].append(("media",
+            f"{np.upper()}: el spray en bloque ({n} combinaciones) NO se ejecutó (base de datos de ~/.nxc de otra "
+            "versión de NetExec): ninguna combinación está probada"))
+    elif rc is None and not hits:
         # El spray superó el timeout (run_capture → rc=None) con salida parcial: 0 hits NO
         # significa "sin credenciales", significa "no terminó". Sin este aviso, un spray cortado
         # sobre el túnel se leía como un barrido completo sin resultados.
@@ -24510,6 +24660,7 @@ def _hydra_bulk(res, np, ip, port, dp, bulk_users, bulk_passwords, no_bf, nxc, l
       · SMB normal: cada acierto de hydra se CONFIRMA con nxc (para saber si es admin -Pwn3d-
         y poder encadenar el volcado SAM/LSA; hydra no lo dice)."""
     import tempfile
+    banner = ""
     if np == "smb" and nxc:
         # hydra no dice que el servidor rechaza NTLM y deja un «0 válidas» falso; la cabecera de nxc sí
         _rc, banner = run_capture([nxc, "smb", ip] + (["--port", str(port)] if port and dp and port != dp else []),
@@ -24608,7 +24759,10 @@ def _hydra_bulk(res, np, ip, port, dp, bulk_users, bulk_passwords, no_bf, nxc, l
                 "significa «sin credenciales». Reintenta (más suave, -t 1) cuando el objetivo responda: "
                 f"hydra -L <users> -P <pass> -t 1 -I {tgt}"))
     # SMB: confirmar cada acierto con nxc (ground truth + saber si es admin para el volcado)
-    if np == "smb" and hits:
+    if np == "smb" and hits and _nxc_db_blocked(banner):
+        res["findings"].append(("media",
+            "SMB: aciertos de hydra SIN confirmar con nxc (no se ejecutó): ni guest-mapping ni privilegios comprobados"))
+    elif np == "smb" and hits:
         confirmed = []
         for h in hits:
             ok, pwn3d = _nxc_confirm_smb(nxc, ip, h["user"], h["password"], port, dp, local_auth)
@@ -25645,6 +25799,8 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
                     # ese protocolo — en silencio, solo con el aviso genérico de timeout, sin
                     # decir que por eso no salió nada más. Un reintento con el triple de
                     # margen antes de darla por fallida de verdad.
+                    if _nxc_db_blocked(out):
+                        break   # nxc no probó nada: ni reintento ni veredicto
                     if rc is None and out:
                         warn(f"{np.upper()}: la credencial aportada se cortó por timeout — reintento con más margen "
                              "(120s) antes de darla por no válida.")
@@ -25692,6 +25848,14 @@ def provided_creds_check(ip, services, creds, bulk=None, local_auth=False, is_ha
             # que por defecto se deja (es tu propio input) pero puede acabar en un report que
             # compartas — de ahí --hide-secrets.
             safe_out = _mask_out(out, p)
+            if _nxc_db_blocked(out):
+                tried.add((u, p, h, np))
+                tried.add((cred[0], p, h, np))
+                _step(res, shown, False, safe_out, note=f"la credencial de «{u}» NO se probó: nxc no se ejecutó")
+                res["findings"].append(("info",
+                    f"{np.upper()}: «{masked}» NO probada: nxc no llegó a ejecutarse (base de datos de ~/.nxc de "
+                    "otra versión); no es un rechazo"))
+                continue
             # El NOTE del paso (parte del registro crudo) respeta SHOW_SECRETS/--hide-secrets;
             # el HALLAZGO siempre muestra la cred en claro (masked) pase lo que pase. Antes el
             # note llevaba 'CT059:charlie1' sin pasar por ningún flag, incluso en intentos
@@ -31218,11 +31382,22 @@ def _merge_creds_provided_footprint(old, new):
             if cmds:
                 merged["_cmd_for"].setdefault(after, cmds)
     for g in old.get("gaps") or []:
-        if not _loot_gap_done(g, new.get("_loot_ok")):
+        if not _loot_gap_done(g, new.get("_loot_ok")) and not _nxc_db_gap_done(g, new):
             _add_gap(merged, g)
     _drop_partial_user_lists([merged])
     _settle_roast([merged])
     return merged
+
+
+def _nxc_db_gap_done(gap, new):
+    """¿Este hueco «nxc PROTO NO llegó a ejecutarse» de un run anterior ya está resuelto? Sí si en el
+    bloque nuevo ese nxc se ejecutó (un paso suyo sin el aviso de esquema)."""
+    m = re.match(r"nxc (\w+) NO llegó a ejecutarse", gap)
+    if not m:
+        return False
+    proto = f" {m.group(1).lower()} "
+    return any(_is_nxc_cmd(str(st.get("cmd", "")).split()[:1]) and proto in str(st.get("cmd", ""))
+               and not _nxc_db_blocked(st.get("output", "")) for st in new.get("steps", []))
 
 
 _SSH_KEY_STEP_RE = re.compile(r"(ssh -i .+?)(?: -p \d+)? (usuario@\S+)   # úsala para autenticar.*", re.S)
@@ -31351,6 +31526,7 @@ def run_one(ip, name, args, folder=None):
     scan_gaps = []                 # lo que NO se llegó a comprobar (alimenta el ledger de cobertura)
     scan_failed = []               # escaneos que fallaron: se guardan para que --diff no dé nada por resuelto
     _TLS.failed_phases = []        # fases que reventaron (ver _phase_fail)
+    _TLS.nxc_db = {}               # protocolos de nxc parados por su BD (ver _nxc_db_guard)
     prev = _load_prev_findings(base) if args.resume else None
     for f in (prev or {}).get("footprints", []):   # de qué versión es cada bloque reutilizado
         f.setdefault("palantir_version", prev.get("palantir_version", ""))

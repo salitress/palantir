@@ -1078,6 +1078,39 @@ def _selftest_parsers():
         _sh + f"{'Docs':<15} {'READ':<22} NO WRITE aqui\n" + _sh + f"{'C$':<15} {'READ,WRITE':<22}\n"
         + _sh + f"{'Drop Box':<15} {'WRITE':<22}\n") == ["Drop Box", "C$"]
 
+    # nxc 1.6.0: columna Type y permisos deducidos de la ACL; 'WRITE (ACL)'/'WRITE (SUBDIR)' no son WRITE
+    _t151 = (_sh + "Share           Permissions     Remark\n" + _sh + "IT              READ            \n"
+             + _sh + "Data            READ,WRITE      comentario\n")
+    _t160 = (_sh + "Share           Permissions     Type       Remark\n"
+             + _sh + "IT              READ,WRITE      DISKTREE   \n"
+             + _sh + "Data            READ,WRITE (SUBDIR),WRITE (ACL) DISKTREE   comentario\n"
+             + _sh + "Solo ACL        WRITE (ACL)     DISKTREE   \n")
+    assert _smb_writable_shares(_t151) == ["Data"] and _smb_write_label(_t151) == ("alta", "WRITE")
+    assert _smb_writable_shares(_t160) == ["IT"] and _smb_write_label(_t160)[0] == "media"
+    assert _smb_readable_shares(_t160) == ["IT", "Data"]
+    assert _smb_shares_with(_t160, "WRITE (ACL)") == ["Data", "Solo ACL"]
+    assert _smb_shares_with(_t160, "WRITE (SUBDIR)") == ["Data"]
+    for _tab, _sev, _words in ((_t151, "alta", "(WRITE)"), (_t160, "media", "según la ACL, no probado")):
+        _r = _fp("smb", "SMB", [445])
+        with tempfile.TemporaryDirectory() as _td:
+            _saved = {k: globals()[k] for k in ("run_capture", "_run_capture_progressive", "have", "nxc_bin", "LOOT")}
+            globals().update(run_capture=lambda c, o=_tab, **k: (0, _sh + "[+] corp\\ana:x\n" + o),
+                             _run_capture_progressive=lambda c, **k: (0, ""), have=lambda t: False,
+                             nxc_bin=lambda: "nxc", LOOT=False)
+            try:
+                _creds_enum_smb(_r, "nxc", "10.0.0.5", "ana", "x", False, False, None, set(), "", False, Path(_td), "",
+                                lambda: ["-u", "ana", "-p", "x"], "-u ana -p x", lambda t: t)
+                _anon = fp_smb("10.0.0.5", [{"port": 445}], [{"port": 445, "proto": "tcp", "name": "microsoft-ds", "scripts": {}}], {}, False)
+            finally:
+                globals().update(_saved)
+        for _found in (_r["findings"], _anon["findings"]):
+            _w = [(v, t) for v, t in _found if "ESCRIBIBLE" in t or "share escribible" in t]
+            assert _w and all(v == _sev and _words in t for v, t in _w), _found
+            assert (_tab == _t160) == any("cambiar la ACL" in t for _v, t in _found), _found
+            assert (_tab == _t160) == any("crear subcarpetas" in t for _v, t in _found), _found
+            if _tab == _t160:
+                assert all(_confidence_for(v, t) == "inferido" for v, t in _w), _w
+
     # Nombres con espacios en PASSWD_NOTREQD, LAPS y sesiones; y entrecomillados en el comando
     assert _parse_pwd_not_required("LDAP User: John Smith Status: enabled\nLDAP User: José García   Status: disabled\n"
                                    "User: svc Status: enabled") == [
@@ -1407,6 +1440,8 @@ def _selftest_aud_smb():
 
 def _selftest_aud_nxc():
     """Regresiones de la auditoría 2.39.2: lote nxc."""
+    import contextlib
+    import io
 
     def _nxl(mod, msg, proto_port="445", host="DC01"):
         """Copia local del helper de _selftest_impl (es un cierre suyo, no llega aquí): línea con
@@ -1621,6 +1656,88 @@ def _selftest_aud_nxc():
         assert not any(c.strip().startswith("grep ") for c in _cmds14c), _cmds14c   # ya no hay grep LOCAL contra una ruta remota
     finally:
         globals()["run_capture"] = _orig_rc_n14c
+
+    # ── ~/.nxc de otra versión: nxc sale con rc 0 sin probar nada (líneas reales de las dos) ──
+    def _mismatch(proto, table, extra=""):
+        db = f"/home/u/.nxc/workspaces/default/{proto.lower()}.db"
+        return (extra + f"[-] Schema mismatch detected for table '{table}' in protocol '{proto}'\n"
+                "[-] This is probably because a newer version of nxc is being run on an old DB schema.\n"
+                f"[-] Optionally save the old DB data (`cp {db} ~/nxc_{proto.lower()}.bak`)\n"
+                f"[-] Then remove the {proto} DB (`rm -f {db}`) and run nxc to initialize the new DB")
+
+    _new160 = ("[*] Adding missing option 'display_dc' in config section 'nxc' to nxc.conf\n"
+               "[*] Initializing PSQL protocol database\n")
+    _saved_db = _TLS.__dict__.get("nxc_db", {})
+    try:
+        with tempfile.TemporaryDirectory() as _td:
+            for _ver, _proto, _table, _extra in (("151", "WMI", "credentials", ""), ("160", "SMB", "shares", _new160)):
+                _exe = Path(_td) / _ver / "nxc"
+                _exe.parent.mkdir()
+                _exe.write_text(f"#!{sys.executable}\nprint({_mismatch(_proto, _table, _extra)!r})\n")
+                _exe.chmod(0o755)
+                for _runner in (run_capture, _run_capture_progressive):
+                    _TLS.nxc_db = {}
+                    _buf = io.StringIO()
+                    with contextlib.redirect_stderr(_buf), contextlib.redirect_stdout(io.StringIO()):
+                        _rc1, _o1 = _runner([str(_exe), _proto.lower(), "10.0.0.5"], timeout=30)
+                        _rc2, _o2 = _runner([str(_exe), _proto.lower(), "10.0.0.5"], timeout=30)
+                    assert _rc1 is None and _rc2 is None and _nxc_db_blocked(_o1) == _proto, (_rc1, _o1)
+                    assert not _nxc_ok(_o1) and not re.search(r"\[[-+*]\]", _o1) and not _nxc_has_data(_o1), _o1
+                    _cp = f"cp /home/u/.nxc/workspaces/default/{_proto.lower()}.db ~/nxc_{_proto.lower()}.bak"
+                    _rm = f"rm -f /home/u/.nxc/workspaces/default/{_proto.lower()}.db"
+                    assert _buf.getvalue().count("NO se ejecutó") == 1 and _cp in _buf.getvalue() and _rm in _buf.getvalue()
+                    assert _TLS.nxc_db == {_proto: (_cp, _rm)}
+                    # el hueco va al footprint y a la cobertura UNA sola vez
+                    _r1 = _fp(_proto.lower(), _proto, [445])
+                    _step(_r1, f"nxc {_proto.lower()} 10.0.0.5", False, _o1)
+                    _step(_r1, f"nxc {_proto.lower()} 10.0.0.5", False, _o2)
+                    for _fps in ([_r1], []):
+                        _cov = _coverage_from_run(_build_argparser().parse_args(["h"]), [], _fps)["findings"]
+                        _hit = [t for s, t in _cov if f"nxc {_proto} NO llegó" in t]
+                        assert len(_hit) == 1 and _cp in _hit[0] and _rm in _hit[0], _cov
+                    # un --resume con la base ya arreglada quita el hueco viejo; si no se relanzó, se queda
+                    _okstep = {"steps": [{"cmd": f"nxc {_proto.lower()} 10.0.0.5", "output": "[*] banner"}]}
+                    assert _nxc_db_gap_done(_r1["gaps"][0], _okstep)
+                    assert not _nxc_db_gap_done(_r1["gaps"][0], {"steps": []})
+                    assert not _nxc_db_gap_done(_r1["gaps"][0], _r1)
+        # un comando que no es nxc no se toca
+        assert _nxc_db_guard(["smbclient"], 0, _mismatch("SMB", "shares")) == (0, _mismatch("SMB", "shares"))
+        # spray en bloque: «no ejecutado», no «cortado por timeout» ni «0 válidas»
+        _TLS.nxc_db = {}
+        _orig_rc_db = globals()["run_capture"]
+        globals()["run_capture"] = lambda cmd, timeout=None, **kw: _nxc_db_guard(["nxc"], 0, _mismatch("SMB", "shares"))
+        try:
+            _rb = _fp("reuse-smb", "x", [445])
+            with contextlib.redirect_stderr(io.StringIO()):
+                assert _nxc_bulk(_rb, "smb", "10.0.0.5", 445, 445, ["a"], ["b"], False, "nxc", False, False) == []
+        finally:
+            globals()["run_capture"] = _orig_rc_db
+        assert any("NO se ejecutó" in t for _s, t in _rb["findings"]), _rb["findings"]
+        assert not any("timeout" in t for _s, t in _rb["findings"]) and _rb["gaps"], _rb
+    finally:
+        _TLS.nxc_db = _saved_db
+
+    # ── lote de módulos cortado: 'proto_flow()' (1.5.1) y 'refused the connection' (1.6.0, partido) ──
+    _died = ("ERROR    Exception while calling proto_flow() on target 10.9.9.10: x",
+             "ERROR    Target 10.9.9.10 refused the connection: [Errno 111] Connection refused",
+             "           ERROR    Target 10.9.9.10 refused the          connection.py:154\n"
+             "                    connection: [Errno 111] Connection refused")
+    assert all(_nxc_batch_died(x) for x in _died)
+    assert not _nxc_batch_died("SMB 10.9.9.10 445 DC [-] Connection refused")
+    _orig_rc_bd = globals()["run_capture"]
+    try:
+        for _txt in _died:
+            for _batch in (_dump_creds_batch1, _dump_posture_batch2):
+                globals()["run_capture"] = lambda cmd, timeout=None, o=_txt, **kw: (0, o)
+                _rbd = {"findings": [], "steps": [], "next": [], "missing": [], "_cmd_for": {}}
+                _a = (_rbd, ["nxc", "smb", "10.0.0.5"], "nxc smb 10.0.0.5", "10.0.0.5")
+                if _batch is _dump_creds_batch1:
+                    _batch(*_a, "b", None)
+                else:
+                    _batch(*_a, "a", "b", None)
+                assert any("lote" in g for g in _rbd.get("gaps", [])), (_batch.__name__, _txt, _rbd.get("gaps"))
+    finally:
+        globals()["run_capture"] = _orig_rc_bd
 
     # fin del lote nxc
 
@@ -4667,6 +4784,12 @@ def _selftest_impl():
         "0000   41 3A 42                                          A:B")))["creds"]
     assert [u for u, _p in _lsal] == ["(Unknown User)", "NT AUTHORITY\\LocalService", "CORP\\svc backup"], _lsal
     assert [_lsa_loginable(u) for u, _p in _lsal] == [False, False, True]
+    # claves DPAPI: 1.5.1 con '0x', 1.6.0 sin él; nunca son credenciales en claro
+    for _x_nx16 in ("0x", ""):
+        _dp_nx16 = _parse_nxc_lsa("\n".join(f"SMB 10.9.9.10 445 DC {k}:{_x_nx16}{'ab12' * 10}" for k in
+                                       ("dpapi_machinekey", "dpapi_userkey")))
+        assert _dp_nx16["creds"] == [] and _dp_nx16["dpapi"] == [("dpapi_machinekey", "0x" + "ab12" * 10),
+                                                       ("dpapi_userkey", "0x" + "ab12" * 10)], _dp_nx16
     _ctl = _control_path(".git/HEAD")
     assert _ctl.startswith(".pz") and _ctl.endswith("/HEAD") and _control_path("web.config").endswith(".config")
     assert _ZK_REPLY_RE.search("Zookeeper version: 3.4.6") and not _ZK_REPLY_RE.search("HTTP/1.1 400 Bad Request")
@@ -5458,6 +5581,11 @@ def _selftest_impl():
     assert {"user": "john", "password": "Windows Creds", "pwn3d": False} in _sp
     assert {"user": "dave", "password": "correct horse battery", "pwn3d": True} in _sp
     assert not any(h["user"] == "simon" for h in _sp)   # (Guest) descartado
+    # SSH (mismo formato en nxc 1.5.1 y 1.6.0): la cola de SO/shell no es parte de la contraseña
+    for _tail_nx16 in (" (Pwn3d!) Linux - Shell access!", "  Linux - Shell access!", "  with UAC - Windows - Shell access!",
+                  " (Pwn3d!) with UAC - Windows - Shell access!", "  Windows", "  Network Devices"):
+        _h_nx16 = _parse_nxc_bulk_successes("SSH 10.9.9.10 22 10.9.9.10 [+] amy.lee:Autumn Lab2!" + _tail_nx16)
+        assert _h_nx16 == [{"user": "amy.lee", "password": "Autumn Lab2!", "pwn3d": "Pwn3d" in _tail_nx16}], (_tail, _h)
 
     # ── guest-mapping (map to guest = Bad User) tratado como falso positivo en TODAS las rutas ──
     _real_rc_gm = run_capture
@@ -8570,6 +8698,19 @@ def _selftest_impl():
         globals()["_run_capture_progressive"] = _real_rcp_smbad
     assert any("--rid-brute" in c for c in _gate_cmds), _gate_cmds   # el rid-brute SÍ se intenta
     assert not any(("--users" in c or "--computers" in c or "--pass-pol" in c) for c in _gate_cmds), _gate_cmds
+
+    # 'nxc smb --computers/--groups' están retirados en 1.5.1 y 1.6.0 (van por ldap): no se lanzan
+    _nc_cmds_nx16 = []
+    globals()["run_capture"] = lambda cmd, timeout=None, **kw: (_nc_cmds_nx16.append(cmd) or (0, "SMB 10.0.0.1 445 DC IPC$ READ"))
+    globals()["_run_capture_progressive"] = lambda cmd, **kw: (_nc_cmds_nx16.append(cmd) or (0, "SMB 10.0.0.1 445 DC x"))
+    try:
+        _nc_res_nx16 = _fp("smb", "x", [445])
+        _smb_ad_enum(_nc_res_nx16, "FAKE_NXC", "10.0.0.1", auth_user="", anon_readable=True)
+    finally:
+        globals()["run_capture"] = _real_rc_smbad
+        globals()["_run_capture_progressive"] = _real_rcp_smbad
+    assert any("--users" in c for c in _nc_cmds_nx16), _nc_cmds_nx16
+    assert not any("--computers" in c or "--groups" in c for c in _nc_cmds_nx16), _nc_cmds_nx16
 
     # #18: el RID cycling anónimo filtra cuentas de equipo ($) del hallazgo y de ad_users.txt
     # (igual que el camino credencializado _surface_ad_enum).
@@ -12757,6 +12898,7 @@ def _selftest_impl():
     assert _deploy_shares(["REMINST", "DeploymentShare$", "MDTBuildLab$", "SCCMContentLib$", "Users", "SYSVOL"]) == \
         ["REMINST", "DeploymentShare$", "MDTBuildLab$", "SCCMContentLib$"]   # solo los de despliegue, no los normales
     assert _deploy_shares(["Users", "NETLOGON", "Department Shares"]) == []   # ningún FP en shares corrientes
+    assert _deploy_shares(["RemoteInstall", "REMOTEINSTALL"]) == ["RemoteInstall", "REMOTEINSTALL"]   # WDS
     spider_out = (
         "  id_rsa               A  1500  Tue Feb 25 13:03:22 2020\n"
         "  readme.md            A    10  Tue Feb 25 13:03:22 2020\n"
@@ -13419,6 +13561,12 @@ def _selftest_impl():
     assert _nxc_identity_from_footprints(_nxc_wg) == ("FRONTDESK01", None)
     # sin salida de nxc con name/domain → (None, None)
     assert _nxc_identity_from_footprints([{"steps": [{"cmd": "x", "ok": True, "output": "nada"}]}]) == (None, None)
+    # sin nombre, nxc imprime la IP o None (1.5.1 y 1.6.0): se saltan y se sigue buscando
+    for _noname_nx16 in ("10.9.9.10", "None"):
+        _nn_nx16 = f"MSSQL 10.9.9.10 1433 None [*] (name:{_noname_nx16}) (domain:{_noname_nx16}) (EncryptionReq:False)"
+        _real_nx16 = "SMB 10.9.9.10 445 DC [*] Unix - Samba (name:DC) (domain:lab.test)"
+        assert _nxc_identity_from_footprints([{"steps": [{"output": _nn_nx16}, {"output": _real_nx16}]}]) == ("DC", "lab.test")
+        assert _nxc_identity_from_footprints([{"steps": [{"output": _nn_nx16}]}]) == (None, None)
 
     # _fill_netbios_placeholder: mismo patrón que _fill_domain_placeholder, pero para
     # "NETBIOS-DEL-DC" — toca 'next', nunca 'steps', y nada si el nombre no se conoce.
@@ -16547,6 +16695,21 @@ def _selftest_impl():
     assert any("root escape" in t for _, t in _t5n["findings"]) and any("nfs 10.0.0.1 --ls /" in n for n in _t5n["next"]), _t5n["next"]
     assert any("ESCRIBIBLE" in t and "/srv" in t for _, t in _t5n["findings"]), _t5n["findings"]
     assert not any("ESCRIBIBLE" in t and "/ro" in t for _, t in _t5n["findings"])
+
+    # NFS: '-wx' también es escribible; 'root escape:None' (1.6.0 sin NFSv3) es «no comprobado»
+    _nfs_rows_nx16 = ("NFS 10.0.0.1 2049 X UID        Perms  Storage Usage    Share\n"
+                 "NFS 10.0.0.1 2049 X 0          -wx    4.0KB/98GB       /srv/share   No network\n")
+    for _esc_nx16, _gap_nx16 in (("False", False), ("None", True)):
+        globals()["have"] = lambda t: False
+        globals()["nxc_bin"] = lambda: "nxc"
+        globals()["run_capture"] = lambda cmd, timeout=None, e=_esc_nx16, **kw: (
+            0, f"NFS 10.0.0.1 2049 X [*] Supported NFS versions: (4) (root escape:{e})\n" + _nfs_rows_nx16)
+        try:
+            _nf_nx16 = fp_nfs("10.0.0.1", [{"port": 2049}], [], {}, False)
+        finally:
+            globals()["have"], globals()["run_capture"], globals()["nxc_bin"] = _t5_have, _t5_real[0], _t5_real[1]
+        assert any("ESCRIBIBLE (-wx): /srv/share" in t for _s, t in _nf_nx16["findings"]), _nf_nx16["findings"]
+        assert any("root escape" in g for g in _nf_nx16.get("gaps", [])) == _gap_nx16, _nf_nx16.get("gaps")
 
     # _snmp_walk_juicy: snmpwalk con -On (OIDs numéricos) para que _parse_snmp_loot case la salida
     _t5_sw = []
