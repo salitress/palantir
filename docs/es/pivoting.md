@@ -2,7 +2,7 @@
 
 [← Volver al README](../../README.es.md)
 
-**Modo sigilo** (`--stealth`, para labs centrados en evasión) — nmap se vuelve más cauto (`-T2 -f` en vez de `-T4 --min-rate`): el ping-sweep (fase 0) corre `-T2 -f --data-length 24`, la enumeración (fase 2) usa `-T2` y `-f` **solo si eres root** (con `-sT` y sin root, `-f` haría abortar a nmap), y el UDP (fase 3) va a `-T2`. ffuf baja a 5 hilos, añade un delay de 0.5-1.5s entre peticiones y cambia su User-Agent por defecto (firma reconocible en logs/WAFs) por uno de navegador normal.
+**Modo sigilo** (`--stealth`, para labs centrados en evasión) — nmap se vuelve más cauto (`-T2` en vez de `-T4 --min-rate`): el barrido de puertos (fase 1) corre `-T2 --data-length 24` y la enumeración (fase 2) usa `-T2`, las dos con `-f` **solo si eres root** (con `-sT` y sin root, `-f` haría abortar a nmap), y el UDP (fase 3) va a `-T2`. ffuf baja a 5 hilos, añade un delay de 0.5-1.5s entre peticiones y cambia su User-Agent por defecto (firma reconocible en logs/WAFs) por uno de navegador normal.
 
 Todo deliberadamente mucho más lento. `--proxy http://host:puerto` enruta ffuf por un proxy (Burp, SOCKS…), con o sin `--stealth`.
 

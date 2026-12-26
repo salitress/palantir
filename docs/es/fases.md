@@ -18,7 +18,7 @@ Barrido rápido de todos los puertos (`-p- --min-rate --max-retries 2 --open`). 
 
 ## Fase 3 · UDP
 
-(opcional, `--udp`, requiere root) — barrido de los puertos UDP que importan (SNMP 161, TFTP 69, NTP 123, IPMI 623, DNS 53…) con `-sV --version-intensity 0`. Va aquí, justo tras la Fase 2 y antes del banner grabbing/footprinting, para que si aparece SNMP o IPMI por UDP, la Fase 5 ya los tenga disponibles.
+(activo por defecto como root; `--no-udp` lo quita) — barrido de los puertos UDP que importan (SNMP 161, TFTP 69, NTP 123, IPMI 623, DNS 53…) con `-sV --version-intensity 0`. Va aquí, justo tras la Fase 2 y antes del banner grabbing/footprinting, para que si aparece SNMP o IPMI por UDP, la Fase 5 ya los tenga disponibles.
 
 ## Fase 4 · Banner grabbing manual
 
@@ -42,7 +42,7 @@ Cada comando se imprime con su **por qué**. Los protocolos de `nxc` comparten u
 | Kerberos / Docker API | Corrobora DC + **enum de usuarios por Kerberos** (`kerbrute userenum`, no bloquea cuentas) si hay dominio y, con **`--spray PASS`**, **password spraying automático** (`kerbrute passwordspray --safe`) contra los usuarios descubiertos / API sin auth → RCE trivial si responde. |
 | SMTP | `EHLO`+`VRFY`, enum de usuarios/open relay. |
 | IMAP / POP3 / SSH | Banner/algoritmos + siguientes pasos; SSH también marca Terrapin (CVE-2023-48795) y algoritmos CBC/MAC/host-key/KEX débiles, más recomendaciones post-foothold (linpeas/pspy) tras una credencial confirmada. |
-| SNMP | `snmpwalk` + walk a OIDs jugosos; brute de community con `--aggressive`. |
+| SNMP | `snmpwalk` + walk a OIDs jugosos. Si `public` no responde, fuerza bruta de community con `onesixtyone` (activa por defecto; `--no-aggressive` la quita). |
 | Web / IIS | `whatweb`+`wafw00f`+chequeos de ficheros sensibles + cabeceras de seguridad ausentes (HSTS/CSP/X-Frame-Options/X-Content-Type-Options); `--nikto`/`--cms-scan`/`--crawl`/`--nuclei` opt-in. |
 | MySQL / PostgreSQL / Oracle / IPMI / Redis / rsync | NSE + siguientes pasos. |
 | Elasticsearch / CouchDB / Memcached | Acceso sin autenticación. |
@@ -78,11 +78,13 @@ Con `--user`/`--pass`, `--user-list`/`-U` + `--pass-list`/`-P`, o `--creds-file`
 
 Con **`--hash`/`-H`** es **pass-the-hash** (hash NTLM en vez de contraseña), aplicable al login, a la enumeración y al volcado. **`-U`/`-P` cruzan las dos listas** (todas las combinaciones usuario×contraseña) — a partir de cierto tamaño eso ya es password spraying de verdad, así que con un único objetivo palantir intenta primero ver si HAY política de bloqueo de verdad y luego pide confirmar antes de arrancar.
 
-Confirmado un combo grande, el **brute de listas lo hace `hydra`** en **SSH/FTP/SMB** (bastante más rápido que `nxc` y sin el bug de `paramiko` que `nxc` arrastra por SSH); para el resto, o si `hydra` no está instalado, cae a `nxc` en bloque. **`--no-bruteforce`** reduce el cruce de N×M a N pares emparejando línea a línea.
+**Si el DC tiene NTLM restringido**, `nxc` rechaza una credencial CORRECTA con `STATUS_NOT_SUPPORTED`. palantir reconoce ese fallo y lo arregla en el mismo run, sin preguntar: escribe `/etc/krb5.conf` en **tu** máquina (si ya tenía contenido, deja copia en `/etc/krb5.conf.palantir-bak.<fecha>-<hora>`; necesita `sudo` en caché) y reintenta la **misma** credencial con `-k`. Si autentica, el resto de la enumeración de esa credencial sigue por Kerberos. Si no puede, deja como paso manual el contenido del fichero y el comando exacto.
 
-La contraseña se enmascara en el informe **y** se pasa a `nxc`/impacket por fichero o argv real (nunca en lo que queda guardado). **Si alguna de estas credenciales da `(Pwn3d!)` por SMB** (admin confirmado), palantir por defecto **no vuelca nada**: deja el hallazgo y los comandos (`nxc smb --sam`, `--lsa`, `-M lsassy`). Con `--no-oscp-safe` los encadena automáticamente con esa misma credencial (más `-M iis` y los lotes de botín/postura): hashes NTLM de cuentas locales, claves DPAPI y credenciales de servicio en texto claro guardadas en LSA.
+Confirmado un combo grande, el **brute de listas lo hace `hydra`** en **SSH/FTP/SMB** (bastante más rápido que `nxc` y sin el bug de `paramiko` que `nxc` arrastra por SSH); para el resto, para pass-the-hash o si `hydra` no está instalado, cae a `nxc` en bloque (`--continue-on-success`). Los aciertos SMB de `hydra` se confirman con `nxc`, y si `hydra` avisa de que el servidor acepta cualquier credencial (un Samba que manda a todos a guest), se repite con `nxc`. Si SSH solo admite clave pública, palantir lo dice en vez de insistir. **`--no-bruteforce`** reduce el cruce de N×M a N pares emparejando línea a línea.
 
-**AD CS (`certipy`):** con una credencial de dominio válida por LDAP **y** el dominio AD ya resuelto, palantir lanza `certipy find -vulnerable` — de SOLO LECTURA. Si marca alguna plantilla **ESC1-8**, hallazgo CRÍTICO con `certipy req` como siguiente paso **manual** — nunca encadenado solo. **Bases de datos (MSSQL/MySQL/PostgreSQL):** con una credencial aportada válida, lista las bases de datos y sus tablas (solo lectura); en MSSQL además impersonación/linked servers/sysadmin. MySQL/PostgreSQL no van por `nxc` (MySQL no es protocolo suyo; PostgreSQL usa el cliente `psql` como vía principal y `nxc psql` —protocolo nuevo de NetExec 1.6.0— solo como alternativa si falta el cliente, tanto para credenciales por defecto/aportadas como para listar bases/tablas); solo aceptan pares explícitos `--user`/`--pass`/`--creds-file`. MSSQL sí va por `nxc`.
+La contraseña (o el hash) sale **en claro** en el informe y en `commands.log`, para copiar y pegar; `--hide-secrets` la tapa. A `nxc` la contraseña se le pasa por fichero, no por el argv (el hash de `-H` sí va en el argv: `nxc` no admite otra cosa). Si la cuenta es **local** en un equipo unido a dominio, añade `--local-auth`. **Si alguna de estas credenciales da `(Pwn3d!)` por SMB** (admin confirmado), palantir por defecto **no vuelca nada**: deja el hallazgo y los comandos (`nxc smb --sam`, `--lsa`, `-M lsassy`). Con `--no-oscp-safe` los encadena automáticamente con esa misma credencial (más `-M iis` y los lotes de botín/postura): hashes NTLM de cuentas locales, claves DPAPI y credenciales de servicio en texto claro guardadas en LSA.
+
+**AD CS (`certipy`):** con una credencial de dominio válida por LDAP **y** el dominio AD ya resuelto, palantir lanza `certipy find -vulnerable` — de SOLO LECTURA. Si marca algún **ESC1-16**, hallazgo CRÍTICO con los pasos **manuales** de ese ESC (un `certipy req` directo solo en ESC1/ESC6/ESC13) — nunca encadenados solos. **Bases de datos (MSSQL/MySQL/PostgreSQL):** con una credencial aportada válida, lista las bases de datos y sus tablas (solo lectura); en MSSQL además impersonación/linked servers/sysadmin. MySQL/PostgreSQL no van por `nxc` (MySQL no es protocolo suyo; PostgreSQL usa el cliente `psql` como vía principal y `nxc psql` —protocolo nuevo de NetExec 1.6.0— solo como alternativa si falta el cliente, tanto para credenciales por defecto/aportadas como para listar bases/tablas); solo aceptan pares explícitos `--user`/`--pass`/`--creds-file`. MSSQL sí va por `nxc`.
 
 **Telnet/POP3/IMAP/Redis/SNMP/SMTP (vía `brutespray`):** los únicos protocolos de la Fase 5d sin módulo `nxc` propio ni cliente CLI de base de datos — antes `--user`/`--pass`/`--creds-file` y `--user-list`/`--pass-list` los ignoraban en silencio si `brutespray` no estaba instalado; si lo está, los prueba (usuario/contraseña siempre por fichero `0600`, nunca en el argv).
 
@@ -94,7 +96,7 @@ Nada de esto toca el camino de `nxc`/`hydra` que ya funcionaba — es cobertura 
 
 ## Fase 6 · Fuzzing web (ffuf)
 
-Directorios/ficheros con **extensiones deducidas del servidor** (IIS→`asp,aspx,…`; PHP→`php`; Tomcat→`jsp`; Apache→`cgi,php`). `-ac -ic -maxtime`. Wordlists por `--profile` o `-w`. Si el objetivo tiene **varios puertos web**, se fuzzean **en paralelo** (hasta 4 a la vez); en `--stealth` o con un solo puerto, de uno en uno.
+Directorios/ficheros con **extensiones deducidas del servidor** (IIS→`asp,aspx,…`; PHP→`php`; Tomcat→`jsp`; Apache→`cgi,php`). `-ac -ic -maxtime`. Wordlists por `--profile` o `-w`. Si el objetivo tiene **varios puertos web**, se fuzzean **en paralelo** (hasta 4 a la vez); con `--stealth`, con `--tunnel` o con un solo puerto, de uno en uno.
 
 **Retroalimentación en vivo:** ffuf corre con `-json` y palantir lee su salida sobre la marcha, así que cada ruta que aparece entra en `report.html`/`report.md`/`findings.json` en segundos (refresco limitado a ~1 cada 5 s) y una línea de progreso muestra las rutas más nuevas; un `Ctrl-C` en pleno fuzzing **conserva todo lo hallado** (solo corta el fuzzing de directorios; un 2º `Ctrl-C` aborta el run entero).
 
@@ -116,7 +118,7 @@ Directorios/ficheros con **extensiones deducidas del servidor** (IIS→`asp,aspx
 
 ## Fase 7b · Fuzzing de directorios por vhost
 
-Por cada vhost confirmado se fuzzea además su **árbol de directorios** mandando `Host: <vhost>` por cabecera contra la IP. Acotado a un **máximo de 6 vhosts**.
+Por cada vhost confirmado se fuzzea además su **árbol de directorios** mandando `Host: <vhost>` por cabecera contra la IP. Con un tope: si el fuzzing descubre **más de 6 vhosts**, no se fuzzean los directorios de ninguno de ellos. Los que ya diste con `--vhost-names` van siempre, hasta 6.
 
 ## Fase 8 · Informes
 

@@ -24,9 +24,9 @@
 | `--source-port PORT` | Source port for nmap and the manual banner grabbing (port-based evasion like `53`/DNS). |
 | `--tcp-connect` (`--connect`) | Forces connect scan (nmap `-sT`) even as root, instead of the default SYN (`-sS`). For WSL2 mirrored networking + a VPN, where raw SYN packets get dropped in the tunnel (nmap sees "host up" with 0 ports). Without this, palantir already retries with `-sT` on its own if the SYN scan finds nothing. |
 | `--tunnel` (`--pivoting`, `--pivot`) | Tunes the scan for **pivoting/tunneling** (ligolo-ng, chisel, sshuttle, `ssh -D`, SOCKS/proxychains, Meterpreter, WSL2+VPN...). [more](#--tunnel) |
-| `--resume` | Reuses existing nmap XML (doesn't rescan) AND, if ports/services didn't change, the previous footprint/searchsploit/default-creds results from `findings.json` too (not repeated): only reruns fuzzing/reports and, crucially, any newly provided credentials (`-u/-p/-H/-U/-P`), which are never skipped. [more](#--resume) |
+| `--resume` | Reuses the nmap XML, the directory fuzzing that already finished and, if ports/services didn't change, the footprint/searchsploit/default-creds results from the previous `findings.json`. Credentials you provide (`-u/-p/-H/-U/-P`) are always tried. [more](#--resume) |
 | `--port PORTS` | Restricts the ENTIRE scan to these ports (comma-separated: `80,443,38490`) instead of `-p-`/`--top-ports` — for when you already know the port (e.g. HTB Academy labs). Ignores `--top`. No short alias on purpose (not to be confused with `--pass`'s `-p`). |
-| `--min-rate N` | Minimum nmap packets/second (default `5000`). Higher = faster and noisier. **Ignored with `--tunnel`** (there, a fixed rate is exactly what loses ports through the pivot). |
+| `--min-rate N` | Minimum nmap packets/second (default `5000`). Higher = faster and noisier. **Ignored with `--stealth` and with `--tunnel`** (through a pivot, a fixed rate is exactly what loses ports). |
 | `--no-scripts` / `--no-banner` / `--no-footprint` / `--no-searchsploit` / `--no-fuzz` / `--no-html` | Skip that phase. `--no-html` drops every report, not just the HTML: `report.html`, `report.md`, `findings.json` and the targets index — so a later `--resume` has no `findings.json` to reuse phases from. |
 
 ## Web
@@ -34,15 +34,15 @@
 | Flag | What it does |
 |---|---|
 | `--proxy URL` | Proxy for ffuf (`http://host:port` or `socks5://host:port`). |
-| `--profile quick\|medium\|big` | Wordlist set (default `big`, uses several; `medium` is a single, faster list). |
-| `-w L [L ...]` | Explicit wordlists (overrides `--profile`). |
+| `--profile quick\|medium\|big` | Wordlist set (default `big`, uses several; `medium` brings a single, faster one). All three also add `dirb/big.txt`, unless `--no-big-wordlist`. |
+| `-w L [L ...]` / `--wordlist` | Explicit wordlists (overrides `--profile`). |
 | `--no-big-wordlist` | Don't add `dirb/big.txt` (~20k lines) on top of whatever `--profile`/`-w` picked — it's otherwise always added regardless of profile. For real (non-lab) targets where every extra port multiplies the time. |
 | `--fuzz-budget MIN` | Total ffuf time budget **per web port**, in minutes (min. 1). Default: 3× each list's own `-maxtime` cap (30 min normal · 60 min with `--tunnel` · 90 min with `--stealth`). [more](#--fuzz-budget) |
 | `--ext .php,.txt` | Force extensions (otherwise guessed from the server). |
 | `--vhost DOMAIN` | Forces vhost fuzzing **and** DNS AXFR/WHOIS/crt.sh (otherwise the domain is auto-discovered). No effect on phase 7 if you also pass `--vhost-names` (only still used for AXFR/WHOIS). |
 | `--vhost-names LIST` | Vhosts you ALREADY KNOW, comma-separated (e.g. `app.x.local,dev.x.local`). Skips phase 7's dictionary fuzzing and goes straight to confirming/fingerprinting each one. |
-| `--vhost-wordlist FILE` | Subdomain wordlist for vhost fuzzing (default: seclists' subdomain list). |
-| `--no-vhost-fuzz` | Skips ONLY phase 7 (guessing subdomains by dictionary); keeps phase 6 (directory fuzzing). For bug-bounty scopes where hostnames are explicitly listed and the rest of the subdomains (`*.domain.com`) are out of scope. |
+| `--vhost-wordlist FILE` | Subdomain wordlist for vhost fuzzing (phase 7) and for DNS subdomain fuzzing (phase 5). Default: seclists' subdomain list. |
+| `--no-vhost-fuzz` | Skips guessing **names**: vhosts (phase 7) and DNS subdomains (phase 5). Keeps phase 6 (directory fuzzing). For bug-bounty scopes where hostnames are explicitly listed and the rest of the subdomains (`*.domain.com`) are out of scope. |
 | `--nikto` | Actually runs `nikto` against every web service (phase 5e, in the background), not just suggests it. Without its default-password guessing or its PUT/DELETE test, which stay as suggestions. OFF by default: slow (several minutes per service) and noisy. |
 | `--cms-scan` | If `whatweb` detected WordPress/Joomla/Drupal, runs `wpscan`/`joomscan`/`droopescan` (plugins/themes/users/vulns, config backups and DB dumps on WordPress). OFF by default: just as slow/noisy as `--nikto`. |
 | `--crawl` | Real crawling with `katana`: real links/JS/forms (not guessed). Capped (`-d 3`, max 60 pages). Runs in the background once ffuf is done with that port, over the root and the directories it discovered. OFF by default. |
@@ -72,7 +72,7 @@
 | Flag | What it does |
 |---|---|
 | `-D DOMAIN` / `--domain` | Alias of `--vhost` meant for DNS-only/AD boxes: sets the domain for the apex AXFR + subzone brute, WHOIS and crt.sh (and vhost fuzzing if there's a web port). [more](#-d) |
-| `--snmp-wordlist FILE` | Community-string wordlist for the SNMP brute force with `onesixtyone` (only with `--aggressive`; default: seclists'). |
+| `--snmp-wordlist FILE` | Community-string wordlist for the SNMP brute force with `onesixtyone` (on by default; not with `--no-aggressive`. Default: seclists'). |
 | `--userenum-wordlist FILE` | Username wordlist for phase 5's `kerbrute userenum` (AD user enum over Kerberos pre-auth; **never locks accounts**). [more](#--userenum-wordlist) |
 | `--no-userenum` | Don't run phase 5's automatic `kerbrute userenum` (leaves it as a suggestion only). |
 | `--spray PASS` | **Automatic password spraying** against the AD users palantir discovers **live** (`kerbrute userenum` + SMB/LDAP enum → `ad_users.txt`): sprays **this** password against all of them with `kerbrute passwordspray --safe`. [more](#--spray) |
@@ -92,12 +92,14 @@
 
 | Flag | What it does |
 |---|---|
-| `--install-missing` | Installs whatever's missing without asking: `apt` for what's in the repos, and automatically for what isn't (pip/pipx, or downloading a binary/file from GitHub — jsmith.txt, kerbrute, certipy, adidnsdump, crt.sh), always naming what's about to be downloaded and from where before doing it. [more](#--install-missing) |
+| `--install-missing` | Installs whatever's missing without asking: `apt` for what's in the repos, and automatically for what isn't (pip/pipx for certipy, creds, adidnsdump and bloodyAD; downloaded from GitHub for kerbrute, brutespray, crt.sh, linux-exploit-suggester, jsmith.txt and awesome-mix-vol1.txt), always naming what's about to be downloaded and from where before doing it. [more](#--install-missing) |
 | `--check-tools` | Only lists what's missing and how to install it (apt / automatic download / manual) — doesn't install, doesn't scan — and exits. Takes priority over `--install-missing` if you pass both. |
-| `--no-preflight` | Skip the startup check for missing tools (continues straight away). |
+| `--no-preflight` | Don't ask or install anything at startup: list the missing tools and carry on. |
 | `-o DIR` / `--outdir DIR` | Base output folder (default `~/htb`). |
 | `-v` / `--verbose` | Live echo of every raw command and its raw output as it runs, bypassing the pretty summary (and the quiet mode of `--jobs`/large lists). For diagnosing a run that looks hung or empty. |
 | `--selftest` | Runs the internal test suite (parsers + HTML/Markdown generator, no network) and exits. |
+| `-h` / `--help` | `-h`: a summary, one line per option. `--help`: every option in full detail, plus examples. |
+| `-V` / `--version` | Prints the version and exits. |
 
 ## Without scanning
 
@@ -119,7 +121,7 @@ Tunes the scan for **pivoting/tunneling** (ligolo-ng, chisel, sshuttle, `ssh -D`
 
 ### --resume
 
-Reuses existing nmap XML (doesn't rescan) AND, if ports/services didn't change, the previous footprint/searchsploit/default-creds results from `findings.json` too (not repeated): only reruns fuzzing/reports and, crucially, any newly provided credentials (`-u/-p/-H/-U/-P`), which are never skipped.
+Reuses the existing nmap XML (doesn't rescan), the **directory** fuzzing that finished (same port and wordlist; a half-done list runs again) and, if ports/services didn't change, the previous footprint/searchsploit/default-creds results from `findings.json`. Credentials you provide (`-u/-p/-H/-U/-P`) are always tried.
 
 Useful for iterating on the same box. Two things it does **not** reuse: the vhost fuzzing (phase 7 runs again unless you pass `--no-fuzz`/`--no-vhost-fuzz`), and the footprint when you add `--nikto`/`--nuclei`/`--cms-scan`/`--crawl` (those need a fresh `whatweb`, so the whole phase-5 footprint is repeated). Each of those scanners that finished with the same command **is** reused; one that was cut short, or whose command changed, runs again, and the results of the ones you don't ask for this time are kept. A run without `--resume`, or with different ports, reuses nothing.
 
@@ -141,7 +143,7 @@ Username wordlist for phase 5's `kerbrute userenum` (AD user enum over Kerberos 
 
 **Automatic password spraying** against the AD users palantir discovers **live** (`kerbrute userenum` + SMB/LDAP enum → `ad_users.txt`): sprays **this** password against all of them with `kerbrute passwordspray --safe`. **No `-u` needed** — palantir finds the users on its own.
 
-Several passwords, comma-separated. Only against a **DC with a resolved domain**. An **active** step: a failed pre-auth counts as a failed login and **can lock accounts** — `--safe` aborts as soon as it detects a lockout, and palantir warns beforehand. The password is **masked** in the report; `user:pass` hits only show on screen.
+Several passwords, comma-separated. Only against a **DC with a resolved domain**. An **active** step: a failed pre-auth counts as a failed login and **can lock accounts** — `--safe` aborts as soon as it detects a lockout, and palantir warns beforehand. The password and the hits show **in clear** in the report and in `commands.log`, same as `--pass`; `--hide-secrets` masks the password.
 
 A hit is a **critical** finding and is reused against the other protocols. What was sprayed is recorded in `spray_history.json`, so `--resume` doesn't repeat it.
 
@@ -155,7 +157,7 @@ Phase 5d: **pass-the-hash** — an NTLM hash (`NTHASH` or `LMHASH:NTHASH`) inste
 
 ### --loot
 
-SMB **share looting — ON by default**: downloads (read-only) every file under a per-file size cap from each readable share to `<output>/loot/<share>/` and greps **inside** them for secrets, surfacing the finds under a dedicated **"🗂️ Botín de shares SMB"** report section (HTML, Markdown and findings.json).
+SMB **share looting — ON by default**: downloads (read-only) every file under a per-file size cap from each readable share to `<output>/loot/<share>/` and greps **inside** them for secrets, surfacing the finds under a dedicated **"🗂️ Botín de shares SMB"** report section (HTML, Markdown and findings.json). At most 800 files per share; if there are more, the report says how many were left out.
 
 Catches value-bearing assignments, private keys, `$ANSIBLE_VAULT`, GPP `cpassword`, `scheme://user:pass@` URLs, AWS keys, NTLM/Kerberos hashes, `Authorization:` headers and JWTs — the matched value goes in the **finding text**, and only real crack recipes become **commands** (`ansible2john`+`hashcat -m 16900` for a vault, `ssh -i`/`ssh2john` for a key, `gpp-decrypt` for a GPP `cpassword`); a plain-cleartext hit carries its value and attaches no command.
 
@@ -165,11 +167,11 @@ High-value binaries are flagged by name (`.kdbx`, `.pfx`, `id_rsa`, `.keytab`, `
 
 Phase 5d: adds `--local-auth` to `nxc` (SMB/WinRM/RDP/WMI/MSSQL/LDAP; **not** SSH/FTP/VNC, which don't have that distinction). Needed when the target **is** domain-joined but the credential you're testing is a **local** account on that machine — without it, `nxc` validates it against the domain and it fails even if it's valid locally.
 
-On a **standalone** Windows box (no domain) it's not needed: it already validates against the local SAM by default. Also applies to the automatic SAM/LSA dump.
+On a **standalone** Windows box (no domain) it's not needed: it already validates against the local SAM by default. Also applies to the dump commands (SAM/LSA/lsass) palantir suggests after a `(Pwn3d!)`, and to the automatic dump if you pass `--no-oscp-safe`.
 
 ### --install-missing
 
-Installs whatever's missing without asking: `apt` for what's in the repos, and automatically for what isn't (pip/pipx, or downloading a binary/file from GitHub — jsmith.txt, kerbrute, certipy, adidnsdump, crt.sh), always naming what's about to be downloaded and from where before doing it.
+Installs whatever's missing without asking: `apt` for what's in the repos, and automatically for what isn't (pip/pipx for certipy, creds, adidnsdump and bloodyAD; downloaded from GitHub for kerbrute, brutespray, crt.sh, linux-exploit-suggester, jsmith.txt and awesome-mix-vol1.txt), always naming what's about to be downloaded and from where before doing it.
 
 `mongosh`/`droopescan` stay manual-install instructions (PyPI/environment-dependent, not in apt). **With no target**, it acts as an installer: checks everything, installs, and exits.
 

@@ -8,7 +8,7 @@
 
 - **Tool check (pre-flight):** before touching the target, if tools **needed by your flags** are missing, it warns once (listing what would be skipped, and WHERE each one would be installed/downloaded from) and lets you choose: **[i]nstall**, **[c]ontinue** without them (those services just get skipped, the rest of the scan runs the same), or **[a]bort**.
 
-  In a non-interactive shell it continues without asking. `--install-missing` installs without asking; `--no-preflight` skips the whole check. `[i]nstall` covers two paths: `apt` for what's in the repos (nmap, nxc, seclists...), and automatic download/install for what isn't — `pip`/`pipx` (certipy, creds, adidnsdump) or a precompiled binary/file from the latest GitHub release (kerbrute, crt.sh, jsmith.txt) — always showing the exact source (URL or package) BEFORE asking, never after.
+  In a non-interactive shell it continues without asking. `--install-missing` installs without asking; `--no-preflight` only lists what's missing and carries on. `[i]nstall` covers two paths: `apt` for what's in the repos (nmap, nxc, seclists...), and automatic download/install for what isn't — `pip`/`pipx` (certipy, creds, adidnsdump, bloodyAD) or a GitHub download: a pinned version checked by SHA-256 for the binaries (kerbrute, crt.sh, brutespray), and the wordlists (jsmith.txt) — always showing the exact source (URL or package) BEFORE asking, never after.
 
   If a download fails (or even raises an exception), it warns with the reason and the rest of the check continues the same — it never crashes the scan. Whatever isn't automated with confidence stays manual instructions, same as before: `droopescan` (a PyPI package, not in apt) and `mongosh` (installing via npm would need sudo without privilege, but under sudo root's restricted PATH probably doesn't see an npm installed via nvm — and even if it installed fine, nothing in the file knows how to find it afterward: unlike certipy/kerbrute, `mongosh` has no resolver with a `.local/bin` fallback).
 
@@ -42,7 +42,7 @@
 
 - If you suspect vhost fuzzing is hiding a hit (a known `-ac` bug in ffuf, issue #387), rerun by hand with `-fs <default response size>`.
 
-- No recursion in ffuf by default (there's an `-ac`+`-recursion`+JSON bug that empties results). If you want it: `-recursion -recursion-depth 1` by hand.
+- **Recursion:** ffuf goes into the directories it finds on its own, up to 3 levels (`-recursion -recursion-depth 3`), except under `--stealth`.
 
 - **OSCP use**: palantir is **OSCP-safe by default** — it enumerates, but doesn't auto-exploit or harvest credentials: it leaves out the dump after a `(Pwn3d!)`, the `krbtgt` DCSync, the exploiting NSE scripts and the Zerologon check (you get the finding and the command). **`--no-oscp-safe`** turns them back on. The other flags to watch are **`--nuclei`**, **`--lfi`** and **`--odat-brute`** (all three opt-in, off by default): `--nuclei` can run the full PoC of some templates; `--lfi` is the only crawl probe that sends a payload (`?param=/etc/passwd`) — without it, LFI candidates are only listed as NOT checked; `--odat-brute` tries Oracle's full default-account list with `odat passwordguesser`. See [exam use](exam.md).
 

@@ -5558,6 +5558,28 @@ def _selftest_impl():
     # el resumen es de verdad MÁS corto que el detalle (si no, no sirve de nada)
     assert len(_h_compact) * 2 < len(_h_full), (len(_h_compact), len(_h_full))
     assert "--help" in _h_compact   # el resumen remite al detalle
+    # Color de la ayuda: argparse la pinta solo desde Python 3.14, pero `-h` no pasa por él y perdió el
+    # color en la 2.41.0. Con marcas en vez de ANSI: `-h` lleva la paleta de argparse (título azul, corta
+    # verde, larga cian, valor amarillo), sin las marcas el texto es el mismo, y `--help` no lleva
+    # ninguna nuestra (en la 2.43.1 pisaban el azul de argparse).
+    _marcas = {"C_RESET": "<0>", "C_BOLD": "<b>", "C_GREEN": "<verde>", "C_YELLOW": "<amar>",
+               "C_BLUE": "<azul>", "C_CYAN": "<cian>", "C_GREY": "<gris>", "C_MAGENTA": "<mag>"}
+    _c_save = {_k: globals()[_k] for _k in _marcas}
+
+    def _sin_color(_t, _codigos):
+        for _c in filter(None, _codigos.values()):
+            _t = _t.replace(_c, "")
+        return _t
+    try:
+        globals().update(_marcas)
+        _h_col, _h_full_col = _compact_help(_ap_sv), _ap_sv.format_help()
+    finally:
+        globals().update(_c_save)
+    assert "<b><azul>Objetivo y salida:<0>" in _h_col, _h_col[:600]
+    assert "<b><verde>-o<0>, <b><cian>--outdir<0> <b><amar>OUTDIR<0>" in _h_col, _h_col[:900]
+    assert "<b><verde>target<0>" in _h_col and "<b><cian>--loot<0> <b><amar>[MB]<0>" in _h_col
+    assert _sin_color(_h_col, _marcas) == _sin_color(_h_compact, _c_save)
+    assert not any(_m in _h_full_col for _m in _marcas.values()), "--help pisa el color de argparse"
     # -h y --help salen con código 0 (acciones propias _CompactHelpAction/_FullHelpAction).
     # Sumidero propio para no ensuciar la salida del selftest (io/contextlib son locales de
     # _selftest_impl y aún no están ligados aquí).
@@ -5573,6 +5595,22 @@ def _selftest_impl():
                 assert _e.code == 0, (_hf, _e.code)
     finally:
         sys.stdout = _so_save
+    # `-h` no corta ninguna descripción a media frase (hasta la 2.43.1 cortaba 38 de 77 con «…») y los
+    # resúmenes escritos a mano no se desincronizan: su opción existe y el valor por defecto es el real.
+    _acc = {k: a for a in _ap_sv._actions for k in list(a.option_strings) + [a.dest]}
+    for _a in _ap_sv._actions:
+        if _a.help is not argparse.SUPPRESS:
+            _r = _help_resumen(_a)
+            assert _r and len(_r) <= 92 and _r.endswith("."), (_help_invocation(_a), len(_r), _r)
+    assert set(_HELP_RESUMEN) <= set(_acc), set(_HELP_RESUMEN) - set(_acc)
+    assert not [k for k in _HELP_RESUMEN if _acc[k].help is argparse.SUPPRESS]
+    for _k, _v in (("--profile", "def. big"), ("--min-rate", "def. 5000")):
+        assert _v in _HELP_RESUMEN[_k] and str(_acc[_k].default) == _v[5:], (_k, _acc[_k].default)
+    assert f"def. {_acc['--loot'].const:g};" in _HELP_RESUMEN["--loot"], _acc["--loot"].const
+    for _k in ("--nikto", "--cms-scan", "--crawl", "--lfi", "--odat-brute", "--nuclei", "--cve"):
+        assert "OFF por defecto" in _HELP_RESUMEN[_k] and _acc[_k].default is False, _k
+    assert _help_invocation(_acc["--profile"]) == "--profile {quick,medium,big}"
+
     # _help_short: recorta a una frase/longitud y quita el escape '%%' de argparse
     assert _help_short("Primera. Segunda frase larga.") == "Primera."
     assert _help_short("vector %%95 de escalada", cap=80) == "vector %95 de escalada"
@@ -10956,6 +10994,42 @@ def _selftest_impl():
     assert any("dacledit" in n and "-hashes :8846f7eaee8fb117ad06bdd830b7586c" in n for n in _chfind_h["next"])
     assert not any("raiseChild.py" in n for n in _chfind_h["next"])   # sec_file no existe con is_hash=True → no sale
     assert any("8846f7eaee8fb117ad06bdd830b7586c" in n for n in _chfind_h["next"])   # -M badsuccessor lleva shown_auth, en claro por defecto
+
+    # OSCP-safe (por defecto): el DCSync de krbtgt NO se lanza. En su lugar van el daclread de solo
+    # lectura y el secretsdump manual, que tiene que ser copiable tal cual: con la contraseña o el hash
+    # de verdad (en la 2.43.0 salía ':***' literal) y, con Kerberos, con -k y el FQDN del DC.
+    def _dcsync_seguro(secret, is_hash=False, use_krb=False, dom="child.corp.local"):
+        cmds, res = [], {"findings": [], "steps": [], "next": [], "gaps": [], "missing": []}
+
+        def _rec(cmd, timeout=None, quiet=False, **kw):
+            cmds.append(cmd)
+            return _fake_ldap_full_chain(cmd)
+        globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"], globals()["_secretsdump_bin"], globals()["have"] = (
+            (lambda: "FAKE_NXC"), _rec, (lambda: None), (lambda: "FAKE_SECRETSDUMP"), (lambda t: False))
+        globals()["OSCP_SAFE"] = True
+        try:
+            _creds_enum_ldap(res, "FAKE_NXC", "10.0.0.1", "wley", secret, is_hash, True, "dc01.child.corp.local",
+                             set(), dom, use_krb, None, None, lambda: ["-u", "wley", "-p", "x"], "x",
+                             "-u wley -p x", [], lambda t: t)
+        finally:
+            globals()["OSCP_SAFE"] = False
+            globals()["nxc_bin"], globals()["run_capture"], globals()["certipy_bin"], globals()["_secretsdump_bin"], globals()["have"] = (
+                _real_nxc_bin2, _real_run_capture, _real_certipy_bin, _real_sd_bin, have)
+        assert not any(c[0] == "FAKE_SECRETSDUMP" for c in cmds), "OSCP-safe no debe lanzar secretsdump"
+        assert not any("DCSync permitido" in t for _s, t in res["findings"]), res["findings"]
+        return res, [n for n in res["next"] if n.startswith("FAKE_SECRETSDUMP")]
+    _ds, _dn = _dcsync_seguro("Password123")
+    assert any(s == "info" and "OMITIDA en modo OSCP-safe" in t for s, t in _ds["findings"]), _ds["findings"]
+    assert any("-M daclread" in n and "ACTION=read RIGHTS=DCSync" in n and "DC=CHILD,DC=CORP,DC=LOCAL" in n
+               for n in _ds["next"]), _ds["next"]
+    assert len(_dn) == 1 and _dn[0].startswith("FAKE_SECRETSDUMP -just-dc-user krbtgt -target-ip 10.0.0.1 "
+                                               "child.corp.local/wley:Password123@10.0.0.1 "), _dn
+    _dn = _dcsync_seguro("8846f7eaee8fb117ad06bdd830b7586c", is_hash=True)[1]
+    assert "-hashes :8846f7eaee8fb117ad06bdd830b7586c " in _dn[0] and "***" not in _dn[0], _dn
+    _dn = _dcsync_seguro("Password123", use_krb=True)[1]
+    assert " -k -dc-ip 10.0.0.1 " in _dn[0] and "@dc01.child.corp.local " in _dn[0], _dn
+    _dn = _dcsync_seguro("Password123", dom="")[1]
+    assert "DOMINIO/wley:Password123@10.0.0.1 " in _dn[0] and "***" not in _dn[0], _dn
 
     # pre2k: cuentas de equipo pre-creadas (ldapsearch con userAccountControl=4128, mismo bind
     # que los trusts) → hallazgo 'alta' con los nombres + sugerencia MANUAL '-M pre2k' (palantir

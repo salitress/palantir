@@ -15,12 +15,14 @@ discussing with maintainers in an issue/PR description.
 - **Read-only, default credentials only.** Every footprinting step is either a
   passive read or a single login attempt with a known default credential
   (null session, `guest`, `Administrator` with no password, `sa` with no
-  password, etc.) — never brute force, never a write to the target.
-- **Nothing exploits itself.** Confirming a vulnerability (Zerologon, noPac,
-  AD CS templates, DCSync rights...) is fine; *weaponizing* it (resetting a
-  machine password, requesting a certificate, a full NTDS dump) is always
+  password, etc.) — never password brute force, never a write to the target.
+- **Nothing exploits itself.** Confirming a vulnerability (noPac, AD CS
+  templates, DCSync rights over LDAP...) is fine; *weaponizing* it (resetting
+  a machine password, requesting a certificate, a full NTDS dump) is always
   left as a manual next step with the exact command, never chained
-  automatically. This is also what keeps the tool usable under exam rules
+  automatically. A check that exploits in order to detect (Zerologon, the NSE
+  scripts in `SCRIPTS_EXPLOIT`) or that harvests credentials (SAM/LSA/lsass,
+  `krbtgt`) goes behind `--no-oscp-safe`: test `OSCP_SAFE`, on by default. This is also what keeps the tool usable under exam rules
   that ban automated exploitation (OSCP included).
 - **Stdlib core, optional tools.** The core (`subprocess`, `socket`,
   `ftplib`, `smtplib`, `urllib`, `xml.etree`, `json`...) has zero third-party
@@ -28,9 +30,10 @@ discussing with maintainers in an issue/PR description.
   `certipy`...) is detected at runtime with `have()`/`*_bin()` helpers; if one
   is missing, that service's checks are skipped and the rest of the run
   continues.
-- **Secrets never touch argv.** A password/hash goes through a 0600 temp file
-  or an environment variable wherever the target tool supports it; it's
-  masked in whatever gets persisted (report, `commands.log`). See the
+- **Secrets stay off argv where the tool allows it.** A password goes through
+  a 0600 temp file or an environment variable wherever the target tool
+  supports it. The report and `commands.log` show it in clear by default, for
+  copy-paste; with `--hide-secrets` it must come out masked. See the
   `_creds_enum`/`provided_creds_check` functions for the established pattern.
 - **Every command explains itself.** Each step is printed with a short *why*
   (`↳ por qué:` on screen, same text in the HTML report) — this is meant to
@@ -108,7 +111,8 @@ lists of these dicts, so they render (`render_footprint`) and export
   the tool's actual output format: when you add or change one, add a fixture
   taken from a real run (or from the tool's source), not a format you assume.
 - `.github/workflows/selftest.yml` runs `ruff` + `mypy`, then `py_compile` +
-  `--selftest` + the golden corpus, and a build/install check, on every push
+  `--selftest` (also inside a terminal) + the golden corpus on Python 3.10 to
+  3.14, and a build/install check, on every push
   and PR. Run the same locally before pushing:
   `ruff check palantir.py palantir_selftest.py tests/ && mypy palantir.py palantir_selftest.py`.
 - Testing against a real target requires an authorized lab (HTB, a CPTS/OSCP

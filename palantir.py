@@ -175,15 +175,16 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.43.1"
+__version__ = "2.43.2"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
     C_RESET, C_BOLD = "\033[0m", "\033[1m"
     C_RED, C_GREEN, C_YELLOW = "\033[31m", "\033[32m", "\033[33m"
     C_BLUE, C_CYAN, C_GREY = "\033[34m", "\033[36m", "\033[90m"
+    C_MAGENTA = "\033[35m"
 else:
-    C_RESET = C_BOLD = C_RED = C_GREEN = C_YELLOW = C_BLUE = C_CYAN = C_GREY = ""
+    C_RESET = C_BOLD = C_RED = C_GREEN = C_YELLOW = C_BLUE = C_CYAN = C_GREY = C_MAGENTA = ""
 
 # ¿El terminal soporta truecolor (24-bit)? Lo usan el degradado del banner y box(style="grad");
 # si no, caen a color plano. Lo PROPIO es mirar COLORTERM, pero muchos terminales que SÍ soportan
@@ -207,7 +208,7 @@ _TRUECOLOR = _detect_truecolor()
 # pantalla, cambia el título o invierte el texto (y el comando que se va a copiar).
 _CTRL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 _SGR_SPLIT_RE = re.compile("(\033\\[[0-9;]*m)")
-_OWN_SGR = {C_RESET, C_BOLD, C_RED, C_GREEN, C_YELLOW, C_BLUE, C_CYAN, C_GREY}
+_OWN_SGR = {C_RESET, C_BOLD, C_RED, C_GREEN, C_YELLOW, C_BLUE, C_CYAN, C_GREY, C_MAGENTA}
 
 
 def _vis_ctrl(s):
@@ -22756,7 +22757,9 @@ def _creds_enum_smb(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, doma
                 "Admin desde una cuenta de dominio estándar", "noPac", seen):
             res["next"].append(
                 "git clone https://github.com/Ridter/noPac && python3 noPac/noPac.py "
-                f"DOMINIO/{shlex.quote(u)}:*** -dc-ip {ip} -dc-host DC_HOSTNAME --impersonate "
+                f"{domain or 'DOMINIO'}/{shlex.quote(u)}:{_url_sec(secret, is_hash)} "
+                + (f"-hashes {_sec_disp(secret, True)} " if is_hash else "")
+                + f"-dc-ip {ip} -dc-host {dc_host or 'DC_HOSTNAME'} --impersonate "
                 "administrator -use-ldap   # explota noPac (confirmado arriba) — paso MANUAL")
     # solo si --shares abrió sesión; con admin, el volcado de postura ya cubre el equipo
     if _nxc_ok(_shares_out) and "(Pwn3d!)" not in _shares_out:
@@ -24407,7 +24410,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
     elif certipy and not domain:
         res["next"].append(
             f"certipy find -u {shlex.quote(u)}@DOMINIO {certipy_shown_sec} -dc-ip {ip} -vulnerable -stdout   # "
-            "AD CS: plantillas vulnerables (ESC1-8) — dominio aún no confirmado en este punto, sustituye DOMINIO")
+            "AD CS: plantillas vulnerables (ESC1-16) — dominio aún no confirmado en este punto, sustituye DOMINIO")
     else:
         res["missing"].append("certipy")
         # G3: sin certipy, pero con ldapsearch (dependencia ya existente) + dominio conocido
@@ -24460,6 +24463,23 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
     # no se vacía el dominio entero. Sin derechos, secretsdump falla limpio
     # (RPC_S_ACCESS_DENIED) y no imprime la línea de krbtgt.
     secretsdump = _secretsdump_bin()
+    # use_krb: secretsdump hace kerberosLogin y pide el SPN 'cifs/<nombre tras @>'. Si ahí va
+    # la IP, el SPN 'cifs/10.x.x.x' NO existe en el KDC y la conexión falla ANTES de replicar
+    # nada → el DCSync-check se reportaba como "no se pudo comprobar" aun con la credencial
+    # válida (visto en vivo contra HTB Voleur con NTLM restringido). Con Kerberos el '@' debe
+    # ser el FQDN del DC (SPN real) y se conecta igual a la IP vía '-target-ip'; '-dc-ip' fija
+    # el KDC por IP (en lab el dominio no siempre resuelve). Confirmado en el código de
+    # secretsdump 0.13: __remoteHost=target_ip (conexión), __kdcHost=dc_ip, SPN=remoteName (@).
+    _sd_host = dc_host if (use_krb and dc_host) else ip
+    _sd_dcip = ["-dc-ip", ip] if use_krb else []
+    _sd_dcip_shown = f"-dc-ip {ip} " if use_krb else ""
+    shown_target = f"{domain}/{shlex.quote(u)}:{_url_sec(secret, is_hash)}@{_sd_host}"
+    _sd_empty_pw = not is_hash and secret == ""
+    # LDAP-7 + LDAP-13: hash real (--hide-secrets lo enmascara); con contraseña vacía se
+    # muestra el '-hashes' de la cadena vacía que de verdad se ejecuta (arriba).
+    shown_hs = (f"-hashes {_sec_disp(_NT_HASH_EMPTY if _sd_empty_pw else secret, True)} "
+                if (is_hash or _sd_empty_pw) else "")
+    shown_krb = "-k " if use_krb else ""
     if OSCP_SAFE and secretsdump and domain:
         # OSCP-safe (por defecto): NO se ejecuta el DCSync de la cuenta krbtgt. Aunque solo se pida
         # krbtgt (no el NTDS entero), replicar ese secreto con la credencial ES explotar el derecho
@@ -24474,7 +24494,8 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
             "ACTION=read RIGHTS=DCSync   # ¿esta credencial (u otra) tiene derechos de replicación "
             "(DS-Replication-Get-Changes[-All])? — solo lectura, no replica nada")
         res["next"].append(
-            f"{secretsdump} -just-dc-user krbtgt {domain}/{shlex.quote(u)}:***@{ip}   # si hay derechos: "
+            f"{secretsdump} {shown_hs}{shown_krb}{_sd_dcip_shown}-just-dc-user krbtgt -target-ip {ip} "
+            f"{shown_target}   # si hay derechos: "
             "DCSync de krbtgt → Golden Ticket (paso MANUAL de alto impacto)")
     elif secretsdump and domain:
         # pass-the-hash: impacket-secretsdump hace 'options.hashes.split(":")' → EXIGE el
@@ -24489,24 +24510,7 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # LDAP-13: mismo arreglo de contraseña vacía que GetUserSPNs/GetNPUsers arriba (secretsdump
         # también hace getpass() si password=='' sin -hashes/-no-pass — se queda esperando teclado).
         auth_s = _impacket_hashes_args(secret, is_hash) + (["-k"] if use_krb else [])
-        # use_krb: secretsdump hace kerberosLogin y pide el SPN 'cifs/<nombre tras @>'. Si ahí va
-        # la IP, el SPN 'cifs/10.x.x.x' NO existe en el KDC y la conexión falla ANTES de replicar
-        # nada → el DCSync-check se reportaba como "no se pudo comprobar" aun con la credencial
-        # válida (visto en vivo contra HTB Voleur con NTLM restringido). Con Kerberos el '@' debe
-        # ser el FQDN del DC (SPN real) y se conecta igual a la IP vía '-target-ip'; '-dc-ip' fija
-        # el KDC por IP (en lab el dominio no siempre resuelve). Confirmado en el código de
-        # secretsdump 0.13: __remoteHost=target_ip (conexión), __kdcHost=dc_ip, SPN=remoteName (@).
-        _sd_host = dc_host if (use_krb and dc_host) else ip
-        _sd_dcip = ["-dc-ip", ip] if use_krb else []
-        _sd_dcip_shown = f"-dc-ip {ip} " if use_krb else ""
         real_target = f"{domain}/{u}:{'' if is_hash else (secret or '')}@{_sd_host}"
-        shown_target = f"{domain}/{shlex.quote(u)}:{_url_sec(secret, is_hash)}@{_sd_host}"
-        _sd_empty_pw = not is_hash and secret == ""
-        # LDAP-7 + LDAP-13: hash real (--hide-secrets lo enmascara); con contraseña vacía se
-        # muestra el '-hashes' de la cadena vacía que de verdad se ejecuta (arriba).
-        shown_hs = (f"-hashes {_sec_disp(_NT_HASH_EMPTY if _sd_empty_pw else secret, True)} "
-                    if (is_hash or _sd_empty_pw) else "")
-        shown_krb = "-k " if use_krb else ""
         rc, out = _run_capture_retry(
             [secretsdump] + auth_s + _sd_dcip + ["-just-dc-user", "krbtgt", "-target-ip", ip, real_target],
             timeout=90, quiet=True)
@@ -24581,7 +24585,8 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                     "'bloodyAD ... add dcsync ME' (si tienes WriteDacl sobre el dominio) o apodérate del principal")
     elif secretsdump and not domain:
         res["next"].append(
-            f"{secretsdump} -just-dc-user krbtgt DOMINIO/{shlex.quote(u)}:*** @{ip}   # DCSync-rights "
+            f"{secretsdump} {shown_hs}{shown_krb}{_sd_dcip_shown}-just-dc-user krbtgt -target-ip {ip} "
+            f"DOMINIO/{shlex.quote(u)}:{_url_sec(secret, is_hash)}@{_sd_host}   # DCSync-rights "
             "check — dominio aún no confirmado en este punto, sustituye DOMINIO")
     else:
         res["missing"].append("impacket-secretsdump")
@@ -30152,12 +30157,20 @@ def selftest():
     esas ~9.9k líneas. Se exec'a con vars(sys.modules[__name__]) (= este mismo __dict__) en vez
     de importarse como módulo normal: así la función extraída conserva el MISMO __globals__ que
     si siguiera definida aquí dentro, y los `globals()["x"] = fake` que mockean medio centenar
-    de funciones durante los tests siguen parcheando el namespace REAL de palantir."""
+    de funciones durante los tests siguen parcheando el namespace REAL de palantir.
+
+    Corre SIN teclado, también desde un terminal: si no, un test que pasa por una confirmación
+    («¿Seguir con las N combinaciones?») se quedaba esperando una tecla sin que se viera la pregunta."""
     path = Path(__file__).resolve().parent / "palantir_selftest.py"
     src = path.read_text(encoding="utf-8")   # si falta: FileNotFoundError clara (instalación incompleta)
     ns = vars(sys.modules[__name__])
     exec(compile(src, str(path), "exec"), ns)
-    return ns["_selftest_impl"]()
+    real_stdin = sys.stdin
+    with open(os.devnull, encoding="utf-8") as sys.stdin:
+        try:
+            return ns["_selftest_impl"]()
+        finally:
+            sys.stdin = real_stdin
 
 
 # ───────────────────────── Chequeo de herramientas (pre-flight) ─────────────────────────
@@ -30538,7 +30551,7 @@ TOOL_PKGS = {
     "dalfox":           ("dalfox", "web: XSS — minería de parámetros reflejados + detección de contexto sobre las URLs crawleadas (SUGERIDO en los pasos tras --crawl; palantir no lo ejecuta)", ("crawl",)),
     "nuclei":           ("nuclei", "web: nuclei — plantillas de CVEs/exposiciones/misconfig (--nuclei, opt-in — lento/ruidoso)", ("nuclei",)),
     "searchsploit":     ("exploitdb", "exploits conocidos (consulta offline)", ("sploit",)),
-    "certipy":          (None, "AD CS: enumera plantillas de certificados vulnerables (ESC1-8) con una credencial de dominio ya validada — Fase 5d (no está en apt → pip/pipx install certipy-ad)", ("creds",)),
+    "certipy":          (None, "AD CS: enumera plantillas de certificados vulnerables (ESC1-16) con una credencial de dominio ya validada — Fase 5d (no está en apt → pip/pipx install certipy-ad)", ("creds",)),
     "creds":            (None, "Web: credenciales por defecto de productos fingerprintados por whatweb (Jenkins/Grafana/Tomcat…) — consulta local (no está en apt → pipx install defaultcreds-cheat-sheet)", ("foot",)),
     "hydra":            ("hydra", "Fuerza bruta de LISTAS (-U/-P) en SSH/FTP/SMB — Fase 5d (más rápido que nxc y sin su bug de paramiko por SSH)", ("creds",)),
     "sshpass":          ("sshpass", "SSH: con una credencial ya validada, enumera sudo -l/SUID/SGID/capabilities/cron de solo lectura (equivalente al primer barrido de linPEAS) — Fase 5c/5d, nunca el módulo ssh de nxc (bug de paramiko)", ("creds",)),
@@ -30546,7 +30559,7 @@ TOOL_PKGS = {
     "brutespray":       (None, "Fuerza bruta de LISTAS (-U/-P) en telnet/pop3/imap/redis/snmp/smtp — Fase 5d (únicos protocolos sin módulo nxc/hydra propio; no está en apt → github.com/x90skysn3k/brutespray)", ("creds",)),
     "kerbrute":         (None, "AD: enum de usuarios + password spray por Kerberos pre-auth contra un DC (rápido/silencioso; no está en apt → github.com/ropnop/kerbrute)", ("foot",)),
     "smtp-user-enum":   ("smtp-user-enum", "SMTP: enum de usuarios por RCPT con --aggressive si hay dominio (VRFY/EXPN suelen estar capados)", ("foot",)),
-    "impacket-secretsdump": ("impacket-scripts", "AD: con una credencial de dominio ya validada, confirma derechos DCSync volcando SOLO el hash de krbtgt (no el NTDS completo) — Fase 5d", ("creds",)),
+    "impacket-secretsdump": ("impacket-scripts", "AD: DCSync de SOLO el hash de krbtgt con una credencial de dominio ya validada — Fase 5d; se lanza con --no-oscp-safe, por defecto queda como comando sugerido", ("creds",)),
     "adidnsdump":       (None, "AD: vuelca DNS interno del dominio vía LDAP con una credencial ya validada (más fiable que AXFR si la zona no transfiere) — Fase 5d (no está en apt → pip/pipx install adidnsdump)", ("creds",)),
     "bloodyAD":         (None, "AD: abuso de ACLs (meterse en Domain Admins por GenericAll/WriteDACL/WriteOwner, DCSync…) — comandos SUGERIDOS por la auditoría de ACLs de Fase 5d; palantir no lo ejecuta (no está en apt → pipx install bloodyAD)", ("creds",)),
     "seclists":         ("seclists", "wordlists de descubrimiento (directorios/ficheros web, subdominios DNS, community SNMP, usuarios) usadas en casi todas las fases", ("foot", "fuzz", "creds")),
@@ -31995,7 +32008,7 @@ def run_one(ip, name, args, folder=None):
         parsed = deep_scan(ip, ports, nmapdir, SCRIPTS_DEFAULT, "deep", "30s", **dsp)
         if parsed and args.aggressive:
             phase("Fase 2b — scripts vuln (proceso aparte, --aggressive)",
-                  "scripts de vulnerabilidades conocidas (MS17-010, Shellshock…) en un nmap aparte, para que un timeout no borre lo ya enumerado")
+                  "scripts de vulnerabilidades conocidas (MS17-010, MS15-034…) en un nmap aparte, para que un timeout no borre lo ya enumerado")
             # OSCP-safe (por defecto): solo los NSE de DETECCIÓN. Con --no-oscp-safe se añaden los que
             # EXPLOTAN (backdoors, Shellshock, Struts, Heartbleed, http-put) — enviar esos payloads es
             # auto-explotación; por defecto el servicio se reporta igual y el exploit queda manual.
@@ -33402,33 +33415,87 @@ def _load_rc_args(path=None):
 
 
 def _term_cols():
-    """Ancho de terminal para la ayuda (tope 100 para que las descripciones no se estiren)."""
+    """Ancho de terminal para la ayuda (tope 130: más allá, las líneas se estiran y cuesta leerlas)."""
     try:
-        return max(40, min(shutil.get_terminal_size((100, 24)).columns, 100))
+        return max(40, min(shutil.get_terminal_size((100, 24)).columns, 130))
     except OSError:
         return 100
 
 
 class _PalantirHelpFormatter(argparse.RawDescriptionHelpFormatter):
     """Como RawDescriptionHelpFormatter (descripción/epílogo literales) pero con una línea en blanco
-    entre opciones y una columna de ayuda más ancha: la ayuda COMPLETA (`--help`) se lee sin agobio."""
+    entre opciones y una columna de ayuda más ancha: la ayuda COMPLETA (`--help`) se lee sin agobio.
+    El color lo pone argparse solo desde Python 3.14: no meter aquí códigos propios, lo pisarían."""
 
     def __init__(self, prog):
         super().__init__(prog, max_help_position=28, width=_term_cols())
-
-    def start_section(self, heading):
-        # Títulos de grupo en amarillo negrita, igual que el resumen `-h`. No afecta a la alineación:
-        # argparse calcula los anchos a partir de las invocaciones, no de los encabezados. Sin tty,
-        # C_* = '' y el encabezado queda idéntico al de antes.
-        if heading:
-            heading = f"{C_BOLD}{C_YELLOW}{heading}{C_RESET}"
-        super().start_section(heading)
 
     def _format_action(self, action):
         text = super()._format_action(action)
         if text.strip():               # separa cada opción con una línea en blanco (no las SUPPRESS)
             text = text.rstrip("\n") + "\n\n"
         return text
+
+
+# Resumen de `-h` para las opciones cuyo help= empieza por una frase larga o deja el valor por defecto
+# para más adelante. Sin esto `-h` las cortaba con «…» a media frase. Máximo 92 caracteres (lo comprueba
+# --selftest, igual que los valores por defecto que citan). Clave: la opción larga, o 'target'.
+_HELP_RESUMEN = {
+    "target": "IP, CIDR (10.10.10.0/24), rango (10.10.10.1-20) o hostname; varios, separados por coma.",
+    "--profile": "Tamaño de la wordlist web: rápida, equilibrada o exhaustiva (def. big).",
+    "--no-big-wordlist": "No sumar dirb/big.txt (~20k líneas) a las wordlists elegidas (por defecto se suma).",
+    "--fuzz-budget": "Minutos totales de ffuf por puerto web (def. 30; 60 con --tunnel, 90 con --stealth).",
+    "--vhost": "Fuerza vhost fuzzing + AXFR DNS (si no, se autodescubre el dominio). Alias: -D.",
+    "--domain": "Alias de --vhost para boxes de solo DNS/AD: AXFR, subzonas, WHOIS y crt.sh.",
+    "--vhost-wordlist": "Wordlist de subdominios para los vhosts y el DNS (def.: la de seclists).",
+    "--vhost-names": "Vhosts que YA conoces, separados por coma: se confirman sin pasar por el fuzzing.",
+    "--userenum-wordlist": "Wordlist del kerbrute userenum (def.: jsmith.txt si está; si no, una pequeña de seclists).",
+    "--spray": "Prueba esta contraseña con cada usuario AD que se descubra. OJO: puede bloquear cuentas.",
+    "--port": "Escanea solo estos puertos (80,443,8000-8100) en vez de todos. Ignora --top.",
+    "--min-rate": "Paquetes/segundo mínimos de nmap: más alto, más rápido y más ruidoso (def. 5000).",
+    "--no-sweep": "No hacer ping-sweep en CIDR/rangos: escanea todas las IPs, respondan o no.",
+    "--no-aggressive": "Sin scripts vuln ni footprint profundo (activos por defecto): más rápido y silencioso.",
+    "--no-udp": "Sin el barrido UDP de puertos clave (SNMP, IPMI…), activo por defecto como root.",
+    "--no-oscp-safe": "Vuelve a explotar y volcar credenciales automáticamente. Por defecto solo enumera.",
+    "--source-port": "Puerto de origen de nmap y del banner grabbing, para evadir firewalls (p. ej. 53).",
+    "--resume": "Reutiliza el escaneo anterior (nmap, ffuf y las fases ya hechas) en vez de repetirlo.",
+    "--no-banner": "Salta la Fase 4 (banner grabbing de los puertos que nmap dejó como 'unknown').",
+    "--default-creds": "SOLO credenciales por defecto: omite footprint, searchsploit, fuzzing y scripts vuln.",
+    "--user": "Fase 5d: usuario a probar en TODOS los servicios detectados, con --pass o -P.",
+    "--no-bruteforce": "Con -U y -P a la vez: empareja línea a línea en vez de cruzar todas las combinaciones.",
+    "--creds-file": "Fase 5d: fichero 'usuario:contraseña' (uno por línea) para probar en cada servicio.",
+    "--local-auth": "Fase 5d: la credencial es una cuenta LOCAL de un equipo unido a un dominio.",
+    "--hide-secrets": "Tapa con '***' en el informe las credenciales que aportas (por defecto se ven).",
+    "--no-loot": "No descargar ni revisar el contenido de los shares SMB (por defecto se hace).",
+    "--loot": "Tamaño máximo POR FICHERO del botín de shares, en MB (def. 2; ya va activo sin esto).",
+    "--spider": "Con --no-loot: busca dentro de los shares con el spider de nxc (método antiguo).",
+    "--pattern": "Patrones para --spider, separados por coma (def.: passw, secret, cred y claves).",
+    "--install-missing": "Instala lo que falte sin preguntar (apt, pip, GitHub). Sin objetivo: instala y sale.",
+    "--no-vhost-fuzz": "Sin fuzzing de nombres (vhosts y subdominios DNS); el de directorios sigue.",
+    "--nikto": "Lanza nikto contra cada web, en 2.º plano (OFF por defecto: lento y ruidoso).",
+    "--cms-scan": "WordPress/Joomla/Drupal: lanza wpscan/joomscan/droopescan (OFF por defecto).",
+    "--crawl": "Crawling con katana: sigue enlaces, JS y formularios de verdad (OFF por defecto).",
+    "--lfi": "Con --crawl: PRUEBA los candidatos a LFI, enviando payloads (OFF por defecto).",
+    "--odat-brute": "Oracle: ~550 cuentas de fábrica por SID con odat (OFF por defecto: lento y ruidoso).",
+    "--nuclei": "Lanza nuclei contra cada web: CVEs, exposiciones y malas configs (OFF por defecto).",
+    "--web-sequential": "Escáneres web de uno en uno y después del fuzzing, para objetivos frágiles.",
+    "--cve": "Busca en NVD los CVEs de cada producto y versión (OFF por defecto: usa internet).",
+    "--nvd-key": "Clave de API de NVD (gratis): con --cve, sube de 5 a 50 peticiones cada 30 s.",
+    "--no-html": "No generar NINGÚN informe: ni HTML, ni Markdown, ni findings.json, ni el índice.",
+    "--verbose": "Muestra en vivo cada comando y su salida cruda, para diagnosticar un run raro.",
+    "--diff": "Compara dos escaneos ya hechos y muestra qué cambió, sin escanear nada.",
+    "--winpeas": "Resume un volcado de winPEAS en vectores de privesc con su comando. No escanea nada.",
+    "--linpeas": "Resume un volcado de linPEAS en vectores de privesc con su comando. No escanea nada.",
+}
+
+
+def _help_resumen(action):
+    """La descripción de una opción en `-h`: la de _HELP_RESUMEN o, si no tiene, la primera frase de
+    su help=. Puro."""
+    for k in list(action.option_strings) + [action.dest]:
+        if k in _HELP_RESUMEN:
+            return _HELP_RESUMEN[k]
+    return _help_short(action.help)
 
 
 def _help_short(text, cap=92):
@@ -33444,27 +33511,31 @@ def _help_short(text, cap=92):
     return t[:cap].rsplit(" ", 1)[0].rstrip(" ,;:—(") + "…"
 
 
-def _help_invocation(action):
+def _help_invocation(action, color=False):
     """La parte izquierda de una opción en el resumen `-h`: '-u, --user USER', '--loot [MB]',
-    '--diff ANTERIOR NUEVO', 'target'. Puro."""
+    '--diff ANTERIOR NUEVO', 'target'. Con color=True usa la paleta con que argparse pinta la ayuda
+    desde Python 3.14 (corta en verde, larga en cian, valor en amarillo); el texto es el mismo."""
+    def pinta(c, txt):
+        return f"{C_BOLD}{c}{txt}{C_RESET}" if color else txt
     if not action.option_strings:
-        return action.metavar or action.dest
-    opts = ", ".join(action.option_strings)
+        return pinta(C_GREEN, action.metavar or action.dest)
+    opts = ", ".join(pinta(C_CYAN if o.startswith("--") else C_GREEN, o) for o in action.option_strings)
     if action.nargs == 0:                 # store_true/false, version, help, acciones de ayuda
         return opts
     mv = action.metavar
+    if not mv and action.choices:         # como argparse: --profile {quick,medium,big}
+        mv = "{" + ",".join(map(str, action.choices)) + "}"
     mv = " ".join(mv) if isinstance(mv, tuple) else (mv or action.dest.upper())
     if action.nargs == "?":
-        return f"{opts} [{mv}]"
-    if action.nargs in ("+", "*"):
-        return f"{opts} {mv} …"
-    return f"{opts} {mv}"
+        mv = f"[{mv}]"
+    elif action.nargs in ("+", "*"):
+        mv = f"{mv} …"
+    return f"{opts} {pinta(C_YELLOW, mv)}"
 
 
 def _compact_help(parser):
-    """Texto del resumen `-h`: una línea por opción, por grupos, alineado y con aire. NADA se pierde
-    frente a `--help` (que da el detalle entero); al final remite a `--help`. Construido a partir de
-    los propios grupos/acciones del parser, así que no hay un segundo texto que se desincronice."""
+    """Texto del resumen `-h`: una línea por opción, por grupos, alineado y con aire. Salen TODAS las
+    opciones de los grupos del parser; el detalle entero está en `--help`, al que remite al final."""
     import textwrap
     cols = _term_cols()
     groups = []
@@ -33474,20 +33545,18 @@ def _compact_help(parser):
             groups.append((g.title, acts))
     invs = {id(a): _help_invocation(a) for _t, acts in groups for a in acts}
     col = min(max((len(v) for v in invs.values()), default=0), 24)
-    # Color: cabecera en cian, títulos de grupo en amarillo negrita, la invocación de cada opción
-    # (la columna izquierda) en verde, y el pie en gris. El relleno de alineación se calcula SIEMPRE
-    # con la longitud del texto PLANO (sin los códigos ANSI), así que las columnas siguen cuadrando
-    # igual con o sin color (sin tty, C_* = '' y esto es idéntico a la versión en texto plano).
-    out = [f"{C_BOLD}{C_CYAN}palantir {__version__}{C_RESET} — recon guiado por Nmap (Kali)", ""]
+    # `-h` no pasa por el formateador de argparse, así que su color (Python 3.14+) hay que ponerlo aquí
+    # con la misma paleta. El relleno se calcula con la longitud SIN códigos: las columnas cuadran.
+    out = [f"{C_BOLD}{C_MAGENTA}palantir{C_RESET} {__version__} — recon guiado por Nmap (Kali)", ""]
     if parser.usage:
-        out += [f"{C_BOLD}uso:{C_RESET} " + parser.usage, ""]
+        out += [f"{C_BOLD}{C_BLUE}uso:{C_RESET} " + parser.usage, ""]
     for title, acts in groups:
-        out.append(f"{C_BOLD}{C_YELLOW}{title}{C_RESET}")
+        out.append(f"{C_BOLD}{C_BLUE}{title}:{C_RESET}")
         for a in acts:
             inv = invs[id(a)]
-            inv_c = f"{C_GREEN}{inv}{C_RESET}"
+            inv_c = _help_invocation(a, color=True)
             indent = col + 4
-            lines = textwrap.wrap(_help_short(a.help), max(24, cols - indent)) or [""]
+            lines = textwrap.wrap(_help_resumen(a), max(24, cols - indent)) or [""]
             if len(inv) <= col:
                 out.append("  " + inv_c + " " * (col - len(inv)) + "  " + lines[0])
             else:
@@ -33552,7 +33621,7 @@ def _build_argparser():
     g_objetivo = ap.add_argument_group("Objetivo y salida")
     g_fuzzing = ap.add_argument_group("Wordlists y fuzzing web")
     g_dominio = ap.add_argument_group("Dominio / AD / DNS")
-    g_enumad = ap.add_argument_group("Enumeracion de usuarios AD, SNMP y password spraying")
+    g_enumad = ap.add_argument_group("Enumeración de usuarios AD, SNMP y password spraying")
     g_escaneo = ap.add_argument_group("Escaneo (nmap, puertos, red, pivoting)")
     g_creds = ap.add_argument_group("Credenciales (Fase 5d)")
     g_spider = ap.add_argument_group("SMB spidering de contenido")
@@ -33611,8 +33680,9 @@ def _build_argparser():
     g_enumad.add_argument("--userenum-wordlist", metavar="FICHERO",
                     help="Wordlist de usuarios para el kerbrute userenum de la Fase 5 (enum de usuarios AD "
                          "por Kerberos pre-auth; NO bloquea cuentas). Sin esto, en un DC con dominio conocido "
-                         "palantir usa una lista PEQUEÑA de seclists automáticamente (segundos); pásale una "
-                         "grande (p. ej. xato-10M) si quieres barrer a fondo (tardará).")
+                         "palantir usa jsmith.txt si está instalada (minutos) o, si no, una lista PEQUEÑA de "
+                         "seclists (segundos); pásale una grande (p. ej. xato-10M) si quieres barrer a fondo "
+                         "(tardará).")
     g_enumad.add_argument("--no-userenum", action="store_true",
                     help="No ejecutar el kerbrute userenum automático de la Fase 5 (solo lo deja como sugerencia).")
     g_enumad.add_argument("--spray", metavar="PASS",
@@ -33632,7 +33702,8 @@ def _build_argparser():
                          "Sin alias corto a propósito: -p ya es de --pass, confundirlos bajo presión "
                          "de examen cambia 'qué puertos escaneo' por 'con qué contraseña pruebo'.")
     g_escaneo.add_argument("--min-rate", type=int, default=5000,
-                    help="Paquetes/segundo mínimos de nmap. Más alto = más rápido y más ruidoso (def. 5000).")
+                    help="Paquetes/segundo mínimos de nmap. Más alto = más rápido y más ruidoso (def. 5000). "
+                         "Se ignora con --stealth y con --tunnel.")
     g_escaneo.add_argument("--jobs", "-j", type=int, default=1, metavar="N",
                     help="Objetivos a escanear EN PARALELO (def. 1 = secuencial). Útil para "
                          "barrer un /24 o una lista grande sin esperar host a host. Cada objetivo "
@@ -33674,7 +33745,8 @@ def _build_argparser():
                          "flag vuelve a, tras un Pwn3d! por SMB, encadenar el volcado de credenciales "
                          "(SAM/LSA/memoria de lsass/IIS/loot); hacer el DCSync de la cuenta krbtgt si hay "
                          "derechos; lanzar los NSE que EXPLOTAN (backdoors vsftpd/proftpd, Shellshock, "
-                         "Struts2, Heartbleed); y comprobar Zerologon (bypass de auth del CVE). Sin él, "
+                         "Struts2, Heartbleed, subida por HTTP PUT); comprobar Zerologon (bypass de auth del "
+                         "CVE); y dejar que nxc --shares escriba un fichero de prueba (NetExec 1.5.x). Sin él, "
                          "todo eso se OMITE y se deja el comando listo para hacerlo a mano.")
     ap.set_defaults(oscp_safe=True)
     g_escaneo.add_argument("--stealth", action="store_true",
@@ -33764,8 +33836,9 @@ def _build_argparser():
                          "el objetivo SÍ está unido a un dominio pero la credencial que pruebas es una cuenta "
                          "LOCAL de esa máquina (sin esto, nxc la valida contra el dominio y falla aunque sea "
                          "válida en local). En un Windows SUELTO (sin dominio) no hace falta: sin dominio, nxc "
-                         "ya valida contra la SAM local por defecto. También se aplica al volcado automático "
-                         "de SAM/LSA que dispara un (Pwn3d!) por SMB.")
+                         "ya valida contra la SAM local por defecto. También se aplica a los comandos de volcado "
+                         "(SAM/LSA/lsass) que se sugieren tras un (Pwn3d!) por SMB, y al volcado automático "
+                         "si pasas --no-oscp-safe.")
     g_spider.add_argument("--no-loot", action="store_true",
                     help="Desactiva el BOTÍN de shares SMB, que va ACTIVO por defecto: NO descargar ni "
                          "greppear el contenido de los shares legibles. Úsalo si solo quieres recon rápido "
@@ -33795,14 +33868,14 @@ def _build_argparser():
                          "son botín, no tu input.)")
     g_tools.add_argument("--install-missing", action="store_true",
                     help="Instala las herramientas/wordlists que falten (sin preguntar): con apt las que "
-                         "están en los repos, y con pip/pipx/npm o descargando un binario/fichero de "
-                         "GitHub las que no (jsmith.txt, kerbrute, certipy, creds, adidnsdump, mongosh, "
-                         "crt.sh — ver preflight()/_FETCHABLE_RESOURCES; siempre avisa primero qué va a "
-                         "bajar y de dónde). SIN objetivo, actúa de instalador: comprueba TODO, instala y sale.")
+                         "están en los repos, y con pip/pipx (certipy, creds, adidnsdump, bloodyAD) o "
+                         "descargándolas de GitHub (kerbrute, brutespray, crt.sh, linux-exploit-suggester, "
+                         "jsmith.txt, awesome-mix-vol1.txt) las que no; siempre avisa primero qué va a bajar "
+                         "y de dónde. mongosh y droopescan quedan como instalación manual. SIN objetivo, actúa de instalador: comprueba TODO, instala y sale.")
     g_tools.add_argument("--check-tools", action="store_true",
                     help="Solo lista qué herramientas faltan y cómo instalarlas (no instala, no escanea) y sale.")
     g_tools.add_argument("--no-preflight", action="store_true",
-                    help="No comprobar al arrancar las herramientas que falten (continúa directamente).")
+                    help="No preguntar ni instalar al arrancar: lista las herramientas que faltan y sigue.")
     g_tools.add_argument("--add-hosts", action="store_true",
                     help="Añade los dominios/hostnames descubiertos a /etc/hosts sin preguntar (requiere root).")
     g_tools.add_argument("--no-add-hosts", action="store_true",

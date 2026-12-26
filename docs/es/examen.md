@@ -18,7 +18,7 @@ En cada caso palantir **reporta el hallazgo e imprime el comando exacto** para q
 
 ## Qué sigue activo
 
-nmap `-sV` y NSE de detección, ffuf, listado y botín de shares (la descarga es de solo lectura), credenciales por defecto/anónimas, petición de hashes Kerberoast/AS-REP (solo escribe ficheros locales), sonda `SITE CPFR` de mod_copy (nunca hace `CPTO`), `certipy find` y enumeración LDAP. Con una credencial tuya, esa enumeración también lee secretos que la cuenta ya puede ver (LAPS, gMSA, GPP `cpassword`): revísalo si tu scope es más estricto.
+nmap `-sV` y NSE de detección, ffuf, listado y botín de shares (la descarga es de solo lectura), credenciales por defecto/anónimas, fuerza bruta de community SNMP si `public` no responde (`--no-aggressive` la quita), petición de hashes Kerberoast/AS-REP (solo escribe ficheros locales), sonda `SITE CPFR` de mod_copy (nunca hace `CPTO`), `certipy find` y enumeración LDAP. Con una credencial tuya, esa enumeración también lee secretos que la cuenta ya puede ver (LAPS, gMSA, GPP `cpassword`): revísalo si tu scope es más estricto.
 
 Los flags a revisar dos veces antes de un examen son **`--nuclei`**, **`--lfi`** y **`--odat-brute`** — los tres opt-in, apagados por defecto:
 
@@ -28,7 +28,7 @@ Los flags a revisar dos veces antes de un examen son **`--nuclei`**, **`--lfi`**
 
 **`certipy find`** (fase 5d, AD CS) es igual de pasivo: solo enumera por LDAP con una credencial ya validada, no escribe nada. **noPac** (fase 5d, SMB) tampoco explota nada: solo compara el tamaño de dos TGTs para CONFIRMAR si el DC es vulnerable (CVE-2021-42278/42287), sin impersonar a nadie nunca — explotarlo de verdad (`noPac.py --impersonate`) se queda como sugerencia manual.
 
-Lo que SÍ es una escalada activa — pedir (`certipy req`) o fabricar (`certipy shadow`) un certificado tras encontrar una plantilla ESC1-8, impersonar de verdad con `noPac.py`, o un volcado completo de NTDS (`secretsdump.py -just-dc`) tras un DCSync confirmado — palantir **nunca** lo lanza solo: siempre queda como sugerencia manual con el comando listo, para que decidas tú cuándo dar ese paso (ni siquiera con `--no-oscp-safe`, ver [CHANGELOG.md](../../CHANGELOG.md)).
+Lo que SÍ es una escalada activa — pedir (`certipy req`) o fabricar (`certipy shadow`) un certificado tras encontrar un fallo de AD CS (ESC1-16), impersonar de verdad con `noPac.py`, o un volcado completo de NTDS (`secretsdump.py -just-dc`) tras un DCSync confirmado — palantir **nunca** lo lanza solo: siempre queda como sugerencia manual con el comando listo, para que decidas tú cuándo dar ese paso (ni siquiera con `--no-oscp-safe`, ver [CHANGELOG.md](../../CHANGELOG.md)).
 
 **Escribir `/etc/krb5.conf`** (el fallback automático a Kerberos tras `STATUS_NOT_SUPPORTED`, fase 5d) y **sincronizar el reloj** con `ntpdate` (Kerberos, fase 5) son el único par de excepciones a "nada corre sin que tú lo decidas": ambos tocan la configuración local de **tu propia máquina atacante**, no el objetivo, solo corren sin preguntar cuando `sudo` ya está en caché (nunca piden contraseña), y existen solo para dejar que una credencial **que tú ya aportaste** autentique como está configurada de verdad (Kerberos en vez de NTLM) — no es distinto en naturaleza de que palantir elija qué flag pasarle a `nxc`.
 

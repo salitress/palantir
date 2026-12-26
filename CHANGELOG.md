@@ -6,6 +6,47 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.43.2] - 2026-12-27
+
+Arregla la ayuda, que había perdido el color y parte del texto, y repasa toda la
+documentación contra el código. Lo que palantir lanza contra un objetivo **no cambia**.
+
+### Corregido
+- **Color de `-h` y `--help`**: vuelve el de antes (títulos en azul, opciones en verde
+  y cian, valores en amarillo). Desde Python 3.14 lo pone `argparse` solo; la 2.41.0
+  lo perdió en `-h` al rehacer el resumen, y la 2.43.1 pisó además el azul de los
+  títulos de `--help` con amarillo. `-h` usa ahora esa misma paleta con cualquier
+  versión de Python.
+- **`-h` cortaba con «…» 38 de las 77 descripciones** y escondía valores por defecto.
+  Ahora cada opción tiene su frase completa, con el valor por defecto o el «OFF por
+  defecto» a la vista, y `--profile` vuelve a enseñar `{quick,medium,big}`. En
+  terminales anchos la ayuda usa hasta 130 columnas (antes 100).
+- **Comandos sugeridos con `***` literal**: el `secretsdump` de `krbtgt` (el que se deja
+  escrito en modo OSCP-safe) y el de `noPac.py` salían con `***` en lugar de la
+  contraseña, y sin `-hashes` al usar `-H`. Ahora se copian y pegan tal cual, también
+  con Kerberos (`-k` y el FQDN del DC). Con `--hide-secrets` siguen tapados.
+- **`palantir --selftest` en un terminal se quedaba colgado**: una prueba esperaba una
+  tecla sin enseñar la pregunta. Las pruebas corren ahora sin teclado.
+- Textos de `--help` que no coincidían con el código: `--install-missing` (no instala
+  `mongosh`), `--no-preflight` (sí lista lo que falta), `--userenum-wordlist`,
+  `--min-rate`, `--local-auth` y `--no-oscp-safe`.
+
+### Documentación
+- La contraseña que aportas sale **en claro** en el informe salvo con `--hide-secrets`:
+  `fases`/`phases`, `flags` (en) y `CONTRIBUTING` decían lo contrario.
+- `--resume` reutiliza el fuzzing de directorios ya terminado; `--no-vhost-fuzz` quita
+  también los subdominios por DNS; UDP y el brute de community SNMP van activos por
+  defecto; ffuf es recursivo por defecto; AD CS cubre ESC1-16; el tope de 6 vhosts.
+- `docs/es` recupera lo que solo estaba en inglés: `--jobs`, `--hash`, `--local-auth`,
+  `--userenum-wordlist`, `--spray`, `--install-missing`, `--nuclei`, el paso automático
+  a Kerberos y tres notas. `-h`, `--help` y `--version` quedan documentados.
+
+### Pruebas
+- `--selftest`: color y texto de la ayuda, resúmenes sin cortar y con el valor por
+  defecto real, y el camino por defecto del DCSync (no lanza nada; comando copiable).
+- CI: se añade **Python 3.14** y una pasada del `--selftest` dentro de un terminal, los
+  dos huecos por los que se colaron estos fallos.
+
 ## [2.43.1] - 2026-12-27
 
 Color en la ayuda. **La herramienta no cambia**: solo el aspecto de `-h` y `--help`.

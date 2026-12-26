@@ -290,7 +290,7 @@ How to install the ones that aren't in `apt` is in [requirements](docs/en/requir
 ## Tips
 
 - **Your usual options:** write them in `~/.palantirrc` and they apply on their own. Whatever you put on the command line wins.
-- **Don't overwrite a scan:** if the folder already has results and you forget `--resume`, it asks before deleting anything.
+- **Don't overwrite a scan:** if the folder already has results and you forget `--resume`, it asks before overwriting it. With no terminal or with `--jobs` it only warns and carries on.
 - **After you get in:** `--winpeas` and `--linpeas` read a dump you already saved and keep what matters, without connecting to anything.
 - **Looks stuck?** `-v` shows every command and its output live.
 - **Is everything working?** `--selftest` runs its own tests without touching the network.

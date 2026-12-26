@@ -23,9 +23,9 @@ one.
 - [ ] Stays read-only / non-destructive (detect-and-suggest, never an
       automatic active/exploitation step — see
       [CONTRIBUTING.md](../CONTRIBUTING.md#design-philosophy))
-- [ ] Any secret (password/hash) never ends up on a subprocess's argv, and is
-      masked in what gets persisted (report, `commands.log`) unless
-      `--hide-secrets` says otherwise
+- [ ] Any secret (password/hash) stays off a subprocess's argv where the tool
+      allows it, and `--hide-secrets` masks it in what gets persisted (report,
+      `commands.log`)
 - [ ] Any target-controlled value that ends up in a suggested `next` command
       goes through `shlex.quote()`
 

@@ -1,7 +1,7 @@
 # Empaquetado de palantir.
 #
 # palantir es un único módulo (palantir.py) + palantir_selftest.py (desde v2.32.0: el cuerpo
-# de --selftest, ~9.9k líneas, vive en su propio fichero para aligerar palantir.py — ver el
+# de --selftest vive en su propio fichero para aligerar palantir.py — ver el
 # docstring de palantir_selftest.py). El proyecto usa el layout "multi-module" de setuptools
 # (py-modules con los dos). Esto permite:
 #     pip install .                      # desde un clon
@@ -22,7 +22,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "palantir"
 dynamic = ["version"]
-description = "Reconocimiento guiado por Nmap: descubrir → enumerar → footprinting por protocolo → fuzz web/vhost → informe HTML. Solo-lectura, para labs HTB/CPTS autorizados."
+description = "Reconocimiento guiado por Nmap: descubrir → enumerar → footprinting por protocolo → fuzz web/vhost → informe HTML. OSCP-safe por defecto, para labs HTB/CPTS/OSCP autorizados."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -43,6 +43,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Security",
 ]
 # El núcleo es solo stdlib; las herramientas externas (nmap, ffuf, nxc…) son
@@ -69,8 +70,8 @@ version = { attr = "palantir.__version__" }
 # sintaxis E9) y ordena imports (I), SIN pelearse con el estilo deliberado del
 # proyecto. palantir usa a propósito líneas largas (comentarios en español) y
 # sentencias compactas (`def why(m): print(...)`, `selftest(); return 0`), así
-# que E501 y E701/E702/E741 quedan fuera. La idea no es reformatear 22k líneas
-# ya verificadas a mano, sino cazar regresiones en PRs futuros.
+# que E501 y E701/E702/E741 quedan fuera. La idea no es reformatear código
+# ya verificado a mano, sino cazar regresiones en PRs futuros.
 [tool.ruff]
 target-version = "py310"
 

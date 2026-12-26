@@ -6,7 +6,7 @@
 
 - **Recomendado en Kali:** `ffuf` + `seclists` (web/vhost), `exploitdb` (`searchsploit`), `netexec` (`nxc`: SMB/LDAP/WinRM/RDP/VNC/WMI/MSSQL/NFS/SSH/FTP), `smbclient`/`rpcclient`/`smbmap`/`enum4linux-ng` (SMB), `impacket-scripts` (`impacket-rpcdump`, `GetNPUsers`/`GetUserSPNs`), `nfs-common` (`showmount`), `dnsutils` (`dig`), `whois`, `ldap-utils` (`ldapsearch`), `whatweb`, `wafw00f`, `snmp`/`onesixtyone` (SNMP), `tnscmd10g`, `redis-tools` (`redis-cli`).
 
-  Para las **credenciales por defecto** (Fase 5c) además: `default-mysql-client`/`mariadb-client`, `postgresql-client`, `odat` (Oracle), `ipmitool` y, para MongoDB, `mongosh` (**no está en apt** — instalación manual).
+  Para las **credenciales por defecto** (Fase 5c) además: `default-mysql-client`/`mariadb-client`, `postgresql-client`, `odat` (Oracle), `ipmitool` y, para MongoDB, `mongosh` (**no está en apt** — instalación manual). Opcionales para protocolos menos comunes: `rusers`/`rstat-client` (R-Services) y `rsync`.
 
 - **Herramientas web opt-in**: `nikto`, `wpscan`, `joomscan` (apt: `joomscan`), `droopescan` (**no está en apt**: `pip/pipx install droopescan`), `katana`, `nuclei` (autodescarga sus plantillas la 1ª vez).
 
@@ -24,7 +24,7 @@
     https://raw.githubusercontent.com/insidetrust/statistically-likely-usernames/master/jsmith.txt
   ```
 
-- **`brutespray`** (Fase 5d: prueba las credenciales que **tú aportas** —`-u`/`-p` y `--creds-file` como pares exactos; `-U`×`-P` como cruce/spraying— más los pares ya descubiertos por el camino, contra telnet/POP3/IMAP/Redis/SNMP/SMTP — los únicos protocolos de la 5d sin módulo `nxc` ni cliente de BD propio; **no trae diccionario propio**): **NO es paquete apt** — [x90skysn3k/brutespray](https://github.com/x90skysn3k/brutespray) (la reescritura en Go actual, no el viejo wrapper de Hydra en Python del mismo nombre). `--install-missing` lo instala solo (binario precompilado de la última release, igual que `crt.sh`/`kerbrute`); si no, `go install github.com/x90skysn3k/brutespray/v2@latest`.
+- **`brutespray`** (Fase 5d: prueba las credenciales que **tú aportas** —`-u`/`-p` y `--creds-file` como pares exactos; `-U`×`-P` como cruce/spraying— más los pares ya descubiertos por el camino, contra telnet/POP3/IMAP/Redis/SNMP/SMTP — los únicos protocolos de la 5d sin módulo `nxc` ni cliente de BD propio; **no trae diccionario propio**): **NO es paquete apt** — [x90skysn3k/brutespray](https://github.com/x90skysn3k/brutespray) (la reescritura en Go actual, no el viejo wrapper de Hydra en Python del mismo nombre). `--install-missing` lo instala solo (binario precompilado de una versión fijada y comprobada con SHA-256, igual que `crt.sh`/`kerbrute`); si no, `go install github.com/x90skysn3k/brutespray/v2@latest`.
 
   También es lo que palantir sugiere como alternativa con mejor pacing a un `-U`/`-P` grande, y como pasada única contra todo un objetivo con varios servicios crackeables en vez de ir uno a uno con `hydra` — ver "Qué hace".
 

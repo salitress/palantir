@@ -290,7 +290,7 @@ Cómo instalar las que no están en `apt`, en [requisitos](docs/es/requisitos.md
 ## Trucos
 
 - **Tus opciones de siempre:** escríbelas en `~/.palantirrc` y se aplican solas. Lo que pongas en la línea de comandos manda.
-- **No pises un escaneo:** si la carpeta ya tiene resultados y olvidas `--resume`, te pregunta antes de borrar nada.
+- **No pises un escaneo:** si la carpeta ya tiene resultados y olvidas `--resume`, te pregunta antes de sobrescribirlo. Sin terminal o con `--jobs` solo avisa y sigue.
 - **Después de entrar:** `--winpeas` y `--linpeas` leen un volcado que ya tengas guardado y se quedan con lo importante, sin conectarse a nada.
 - **¿Parece colgado?** `-v` enseña cada comando y su salida en directo.
 - **¿Funciona todo?** `--selftest` ejecuta sus propias pruebas sin tocar la red.

@@ -2,7 +2,7 @@
 
 [← Back to the README](../../README.md)
 
-**Stealth mode** (`--stealth`, for evasion-focused labs) — nmap gets more cautious (`-T2` instead of `-T4 --min-rate`, more fragmentation): the port sweep (phase 1) runs `-T2 -f --data-length 24`, enumeration (phase 2) runs `-T2` and `-f` **only as root** (with `-sT` and no root, `-f` would make nmap abort), and UDP (phase 3) runs `-T2`. ffuf drops to 5 threads, adds a 0.5-1.5s delay between requests and swaps its default User-Agent (a recognizable signature in logs/WAFs) for a regular browser one.
+**Stealth mode** (`--stealth`, for evasion-focused labs) — nmap gets more cautious (`-T2` instead of `-T4 --min-rate`, more fragmentation): the port sweep (phase 1) runs `-T2 --data-length 24` and enumeration (phase 2) runs `-T2`, both with `-f` **only as root** (with `-sT` and no root, `-f` would make nmap abort), and UDP (phase 3) runs `-T2`. ffuf drops to 5 threads, adds a 0.5-1.5s delay between requests and swaps its default User-Agent (a recognizable signature in logs/WAFs) for a regular browser one.
 
 Everything is deliberately much slower. `--proxy http://host:port` routes ffuf through a proxy (Burp, SOCKS...), with or without `--stealth`.
 

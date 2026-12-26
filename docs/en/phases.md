@@ -18,7 +18,7 @@ Full `-p- --min-rate --max-retries 2 --open` sweep. Top-1000 with `--top`.
 
 ## Phase 3 · UDP
 
-(optional, `--udp`, needs root) — a sweep of the UDP ports that matter (SNMP 161, TFTP 69, NTP 123, IPMI 623, DNS 53...) with `-sV --version-intensity 0`. Right after enumeration and before banner grabbing/footprinting, so SNMP/IPMI over UDP are already available when phase 5 footprints them.
+(on by default as root; `--no-udp` turns it off) — a sweep of the UDP ports that matter (SNMP 161, TFTP 69, NTP 123, IPMI 623, DNS 53...) with `-sV --version-intensity 0`. Right after enumeration and before banner grabbing/footprinting, so SNMP/IPMI over UDP are already available when phase 5 footprints them.
 
 ## Phase 4 · Manual banner grabbing
 
@@ -42,7 +42,7 @@ Every command is printed with its *why*. `nxc` protocols share a **default- cred
 | Kerberos / Docker API | Confirms it's a DC + **real user enumeration over Kerberos** (`kerbrute userenum`, no lockout risk) if a domain is known, plus, with **`--spray PASS`**, **automatic password spraying** (`kerbrute passwordspray --safe`) against the discovered accounts; unauthenticated Docker API → trivial RCE if it answers. |
 | SMTP | `EHLO`+`VRFY`, user enumeration/open relay. |
 | IMAP / POP3 / SSH | Banner/algorithms + next steps; SSH also flags Terrapin (CVE-2023-48795) and weak CBC/MAC/host-key/KEX algorithms, plus post-foothold recs (linpeas/pspy) after a confirmed credential. |
-| SNMP | `snmpwalk` + a targeted walk of juicy OIDs; community brute force with `--aggressive`. |
+| SNMP | `snmpwalk` + a targeted walk of juicy OIDs. If `public` doesn't answer, community brute force with `onesixtyone` (on by default; `--no-aggressive` turns it off). |
 | Web / IIS | `whatweb`+`wafw00f`+sensitive-file checks + missing security headers (HSTS/CSP/X-Frame-Options/X-Content-Type-Options); `--nikto`/`--cms-scan`/`--crawl`/`--nuclei` opt-in. |
 | MySQL / PostgreSQL / Oracle / IPMI / Redis / rsync | NSE + next steps. |
 | Elasticsearch / CouchDB / Memcached | Unauthenticated access. |
@@ -82,7 +82,7 @@ If **`/etc/krb5.conf` already has content** (another engagement's realm), it's b
 
 If the retry authenticates, the finding says so explicitly and **the rest of that credential's enumeration (shares, groups, pass-pol, rid-brute, LAPS, gMSA, PSO, deleted AD objects, `certipy find`, …) switches to Kerberos too**, not just the login; if it can't be fixed (no domain known yet, no cached `sudo`, the retry also fails…), it falls back to a **manual** next-step with the full `/etc/krb5.conf` content and the exact `-k` command to run by hand.
 
-With **`--hash`/`-H`** it's **pass-the-hash** (an NTLM hash instead of a password), applied to the login, the enumeration, and the dump alike — it goes literally on the argv while `nxc` runs (its `-H` doesn't support the same file trick `-p` does — that's `nxc`'s own interface), but it's masked the same way a password is in anything that gets persisted (report, `commands.log`): an NTLM hash is just as reusable as a plaintext password, it needs no cracking.
+With **`--hash`/`-H`** it's **pass-the-hash** (an NTLM hash instead of a password), applied to the login, the enumeration, and the dump alike — it goes literally on the argv while `nxc` runs (its `-H` doesn't support the same file trick `-p` does — that's `nxc`'s own interface), and it shows in clear in the report and `commands.log`, same as a password, unless you pass `--hide-secrets`. Treat it like one: an NTLM hash is just as reusable as a plaintext password, it needs no cracking.
 
 **`-U`/`-P` cross both lists** (every username×password combination) — past a certain size that's already real password spraying, not the one-attempt-per-account rest of the phase, so against a single target palantir first checks whether there's a real lockout policy (`nxc smb --pass-pol` with a null/guest/ Administrator session) and then asks you to confirm before starting (once, not per target).
 
@@ -92,15 +92,15 @@ For the **rest** of the protocols, for **pass-the-hash** (`-H`, which `hydra` do
 
 It doesn't print every attempt on screen, just a summary per protocol — the detail stays in `commands.log`. **`--no-bruteforce`** turns the N×M cross into N pairs, matching line by line (`user[i]` with `password[i]`) — with the **same file** passed to `-U` and `-P`, it tries every user with their own name as the password.
 
-`--creds-file` is explicit pairs instead, never crossed, always one `nxc` process per pair (there are few of them, by design). The password is masked in the report **and** passed to `nxc` via file (never on the subprocess's argv: `ps aux`/`/proc` never see it while it runs). Warns about RDP lockout. Combine with `--resume` to reuse an existing scan without re-scanning.
+`--creds-file` is explicit pairs instead, never crossed, always one `nxc` process per pair (there are few of them, by design). The password shows in clear in the report and `commands.log`, for copy-paste (`--hide-secrets` masks it), and is passed to `nxc` via file (never on the subprocess's argv: `ps aux`/`/proc` never see it while it runs). Warns about RDP lockout. Combine with `--resume` to reuse an existing scan without re-scanning.
 
 **If any of these credentials returns `(Pwn3d!)` over SMB** (confirmed admin), palantir by default **dumps nothing**: it leaves the finding and the commands (`nxc smb --sam`, `--lsa`, `-M lsassy`). With `--no-oscp-safe` it chains them automatically with that same credential (plus `-M iis` and the loot/posture batches): local-account NTLM hashes (blank-password ones flagged separately), DPAPI keys, and, the most valuable part, plaintext service credentials stored in LSA.
 
-With `--no-oscp-safe`, the dump reuses the exact authentication that just earned the Pwn3d! seconds earlier (no `--local-auth`), doesn't fire over WinRM/WMI even though they imply the same access level (those `nxc` modules are SMB-only), and the secrets/hashes the dump **discovers** are shown **in full** (masking them would make them useless for pass-the-hash/cracking) — the only thing masked is the credential **you** provided to get there in the first place (password or `-H` hash, alike).
+With `--no-oscp-safe`, the dump reuses the exact authentication that just earned the Pwn3d! seconds earlier (no `--local-auth`), doesn't fire over WinRM/WMI even though they imply the same access level (those `nxc` modules are SMB-only), and the secrets/hashes the dump **discovers** are shown **in full** (masking them would make them useless for pass-the-hash/cracking). `--hide-secrets` only masks the credential **you** provided to get there (password or `-H` hash, alike).
 
 If you need to force `--local-auth` (a local account on a target that **is** domain-joined; on a standalone Windows box it's not needed, it already validates locally by default), pass palantir's own `--local-auth` flag, which applies to both the credential check and this dump. **AD CS (`certipy`):** with a valid LDAP domain credential **and** the AD domain already resolved at that point in the scan, palantir runs `certipy find -u user@domain -p/-hashes ... -vulnerable -stdout` — READ-ONLY, writes nothing to the AD.
 
-If it flags an **ESC1-8** template, a CRITICAL finding with `certipy req` (requesting that template's certificate) as a **manual** next step: unlike the SAM/LSA dump above (which `--no-oscp-safe` re-enables), requesting or forging a certificate (`certipy req`/`certipy shadow`) is an **active** escalation — palantir never chains it on its own.
+If it flags any **ESC1-16**, a CRITICAL finding with the **manual** steps for that ESC (a plain `certipy req` only for ESC1/ESC6/ESC13): unlike the SAM/LSA dump above (which `--no-oscp-safe` re-enables), requesting or forging a certificate (`certipy req`/`certipy shadow`) is an **active** escalation — palantir never chains it on its own.
 
 If the domain **isn't known yet** at this point in the scan (the normal case: it resolves later, after the footprint), the `certipy find` command is left as a suggestion with the domain filled in once it's discovered, instead of running against a guessed one. **Databases (MSSQL/MySQL/PostgreSQL):** with a valid provided credential, lists databases and, for the non-system ones, their tables (read-only); MSSQL additionally covers impersonation/linked servers/sysadmin.
 
@@ -116,7 +116,7 @@ Bounded: 3 rounds, 20 credentials, **one attempt per pair and protocol** (never 
 
 ## Phase 6 · Web fuzzing (ffuf)
 
-Directories/files with **extensions guessed from the server** (IIS→`asp,aspx,...`; PHP→`php`; Tomcat→`jsp`; Apache→`cgi, php`). `-ac -ic -maxtime`. Wordlists via `--profile` or `-w`. If the target has **several web ports**, they're fuzzed **in parallel** (up to 4 at once); under `--stealth` or with a single port, one at a time.
+Directories/files with **extensions guessed from the server** (IIS→`asp,aspx,...`; PHP→`php`; Tomcat→`jsp`; Apache→`cgi, php`). `-ac -ic -maxtime`. Wordlists via `--profile` or `-w`. If the target has **several web ports**, they're fuzzed **in parallel** (up to 4 at once); under `--stealth`, `--tunnel` or with a single port, one at a time.
 
 **Live feedback:** ffuf runs with `-json` and palantir reads its stdout as it goes, so every hit lands in `report.html`/`report.md`/`findings.json` within seconds (throttled to one refresh per ~5 s) and a one-line progress notice shows the newest paths — a `Ctrl-C` mid-fuzz keeps everything found so far (it only ends the directory fuzzing; a 2nd `Ctrl-C` aborts the whole run).
 
@@ -140,7 +140,7 @@ Against a **pure catch-all** (the server answers the same to any `Host`, and `-a
 
 ## Phase 7b · Per-vhost directory fuzzing
 
-For every confirmed vhost, its **directory tree** also gets fuzzed, sending `Host: <vhost>` as a header against the IP (doesn't depend on DNS), because each vhost can serve different content that phase 7's (default-vhost) fuzzing never sees. Capped at a **maximum of 6 vhosts**: beyond that, it's skipped entirely (none of them get fuzzed) to avoid runaway runs.
+For every confirmed vhost, its **directory tree** also gets fuzzed, sending `Host: <vhost>` as a header against the IP (doesn't depend on DNS), because each vhost can serve different content that phase 7's (default-vhost) fuzzing never sees. Capped to avoid runaway runs: if fuzzing discovers **more than 6 vhosts**, none of those get their directories fuzzed. The ones you gave with `--vhost-names` always do, up to 6.
 
 ## Phase 8 · Reports
 

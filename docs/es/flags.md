@@ -10,7 +10,7 @@
 | `--targets FICHERO` | Fichero con objetivos (uno por línea; `#` comenta). |
 | `--add-hosts` / `--no-add-hosts` | Añadir (sin preguntar / nunca) los dominios descubiertos a `/etc/hosts`. Por defecto, pregunta. |
 | `--no-sweep` | Desactiva la **Fase 0** (ping-sweep previo en CIDR/rangos). **ON por defecto salvo con `--tunnel`**. |
-| `--jobs N` / `-j` | Objetivos a escanear **en paralelo** (def. `1`). |
+| `--jobs N` / `-j` | Objetivos a escanear **en paralelo** (def. `1`). [más](#--jobs) |
 
 ## Escaneo
 
@@ -24,9 +24,9 @@
 | `--source-port PUERTO` | Puerto de origen para nmap y el banner grabbing. |
 | `--tcp-connect` (`--connect`) | Fuerza connect scan (`-sT`) aunque haya root. |
 | `--tunnel` (`--pivoting`, `--pivot`) | Escaneo apto para **pivoting/túnel**. Ver [Pivoteo / túneles](pivoting.md). |
-| `--resume` | Reutiliza los XML de nmap ya existentes Y, si los puertos/servicios no cambiaron, el footprint/searchsploit/credenciales por defecto del `findings.json` anterior: solo relanza fuzzing/informes y las credenciales aportadas nuevas (nunca se saltan). [más](#--resume) |
+| `--resume` | Reutiliza los XML de nmap, el fuzzing de directorios que ya terminó y, si los puertos/servicios no cambiaron, el footprint/searchsploit/credenciales por defecto del `findings.json` anterior. Las credenciales aportadas se prueban siempre. [más](#--resume) |
 | `--port PUERTOS` | Restringe TODO el escaneo a estos puertos en vez de `-p-`/`--top-ports`. |
-| `--min-rate N` | Paquetes/segundo mínimos de nmap (def. `5000`). **Se ignora con `--tunnel`**. |
+| `--min-rate N` | Paquetes/segundo mínimos de nmap (def. `5000`). **Se ignora con `--stealth` y con `--tunnel`**. |
 | `--no-scripts` / `--no-banner` / `--no-footprint` / `--no-searchsploit` / `--no-fuzz` / `--no-html` | Salta esa fase. `--no-html` quita todos los informes, no solo el HTML: `report.html`, `report.md`, `findings.json` y el índice de objetivos — así que un `--resume` posterior no tiene `findings.json` del que reutilizar fases. |
 
 ## Web
@@ -34,16 +34,16 @@
 | Flag | Qué hace |
 |---|---|
 | `--proxy URL` | Proxy para ffuf (`http://host:puerto` o `socks5://host:puerto`). |
-| `--profile quick\|medium\|big` | Set de wordlists (def. `big`, usa varias; `medium` es una sola lista, más rápida). |
-| `-w L [L …]` | Wordlists explícitas (gana al `--profile`). |
+| `--profile quick\|medium\|big` | Set de wordlists (def. `big`, usa varias; `medium` pone una sola, más rápida). Los tres suman además `dirb/big.txt`, salvo con `--no-big-wordlist`. |
+| `-w L [L …]` / `--wordlist` | Wordlists explícitas (gana al `--profile`). |
 | `--no-big-wordlist` | No añadas `dirb/big.txt` a la(s) wordlist(s) elegida(s). |
 | `--fuzz-budget MIN` | Presupuesto TOTAL de ffuf por puerto web, en minutos (mín. 1). Por defecto 3 listas al tope de su `-maxtime`: 30 min normal · 60 min con `--tunnel` · 90 min con `--stealth`. [más](#--fuzz-budget) |
 | `--ext .php,.txt` | Fuerza extensiones (si no, se deducen del servidor). |
-| `--vhost DOMINIO` | Fuerza vhost fuzzing **y** AXFR DNS/WHOIS/crt.sh. |
-| `--vhost-names LISTA` | Vhosts YA CONOCIDOS, separados por coma. |
-| `--vhost-wordlist FICHERO` | Wordlist de subdominios para el vhost fuzzing. |
-| `--no-vhost-fuzz` | Salta SOLO la Fase 7 (adivinar subdominios); mantiene la Fase 6. |
-| `--nikto` / `--cms-scan` / `--crawl` / `--nuclei` | Escáneres web lentos, opt-in. Corren **en segundo plano** mientras sigue el resto (Fase 5e); `--nuclei` y `--crawl`, cuando ffuf acaba en ese puerto, también sobre los directorios que descubrió. Ninguno prueba contraseñas por defecto: eso queda sugerido. Las plantillas OAST de `nuclei` contactan con los servidores `interactsh` de ProjectDiscovery. |
+| `--vhost DOMINIO` | Fuerza vhost fuzzing **y** AXFR DNS/WHOIS/crt.sh (si no, el dominio se autodescubre). Con `--vhost-names` queda solo para AXFR/WHOIS. |
+| `--vhost-names LISTA` | Vhosts YA CONOCIDOS, separados por coma (p. ej. `app.x.local,dev.x.local`). Se salta el fuzzing por diccionario de la Fase 7 y va directo a confirmarlos. |
+| `--vhost-wordlist FICHERO` | Wordlist de subdominios para el vhost fuzzing (Fase 7) y para el fuzzing de subdominios por DNS (Fase 5). Def.: la de seclists. |
+| `--no-vhost-fuzz` | Salta el fuzzing de **nombres**: los vhosts (Fase 7) y los subdominios por DNS (Fase 5). Mantiene la Fase 6 (directorios). Para scopes de bug bounty donde los hostnames están tasados. |
+| `--nikto` / `--cms-scan` / `--crawl` / `--nuclei` | Escáneres web lentos, opt-in. Corren **en segundo plano** mientras sigue el resto (Fase 5e); `--nuclei` y `--crawl`, cuando ffuf acaba en ese puerto, también sobre los directorios que descubrió. Ninguno prueba contraseñas por defecto: eso queda sugerido. Las plantillas OAST de `nuclei` contactan con los servidores `interactsh` de ProjectDiscovery. [más sobre nuclei](#--nuclei) |
 | `--web-sequential` | Los cuatro de uno en uno y **después** del fuzzing, en vez de hasta 3 a la vez en segundo plano. Para un objetivo frágil. Con `--stealth` y `--tunnel` ya es así. [más](#--web-sequential) |
 | `--lfi` | **Opt-in.** Prueba de verdad los candidatos a **LFI/path-traversal** que `--crawl` ve dentro de un `.js` (p. ej. `index.php?referer=`): envía `?param=/etc/passwd` y, si lo confirma con la firma REAL de `/etc/passwd`, lee `php.ini` por `php://filter` y clasifica la rama de RCE. Es el **único** sondeo del crawl que manda un payload de explotación (el resto es solo lectura) — OFF por defecto para que palantir siga siendo OSCP-safe. Sin `--lfi` los parámetros salen como **candidato NO comprobado** con el `curl` listo. Necesita `--crawl`. |
 
@@ -53,12 +53,12 @@
 |---|---|
 | `--user USER` / `-u` | Fase 5d: usuario a reutilizar contra todos los servicios. |
 | `--pass PASS` / `-p` | Fase 5d: contraseña para `--user`. |
-| `--hash NTLM` / `-H` | Fase 5d: **pass-the-hash**. Incompatible con `--pass`/`--pass-list`/`--creds-file`. |
+| `--hash NTLM` / `-H` | Fase 5d: **pass-the-hash**. Incompatible con `--pass`/`--pass-list`/`--creds-file`. [más](#--hash) |
 | `--user-list FICHERO` / `-U` | Fase 5d: fichero con un usuario por línea. Con `-P` a la vez, **cruza** las dos listas. |
 | `--pass-list FICHERO` / `-P` | Fase 5d: fichero con una contraseña por línea. |
 | `--no-bruteforce` | Con `-U` **y** `-P`: empareja línea a línea en vez de cruzar. |
 | `--creds-file FICHERO` | Fase 5d: fichero `usuario:contraseña` — pares explícitos, sin cruzar. |
-| `--local-auth` | Fase 5d: añade `--local-auth` a `nxc` (cuenta local en un objetivo unido a dominio). |
+| `--local-auth` | Fase 5d: añade `--local-auth` a `nxc` (cuenta local en un objetivo unido a dominio). [más](#--local-auth) |
 | `--hide-secrets` / `--hide-passwords` | Enmascara con `***` la contraseña/hash que **aportaste tú** en las vistas previas de comando del informe (terminal + HTML/MD/JSON). Por defecto se muestra en claro, para copiar y pegar; úsalo si el informe se va a compartir. Las credenciales válidas que palantir **descubre** siguen saliendo en claro: son botín, no tu entrada. |
 | `--default-creds` (`--creds`) | **Solo** credenciales por defecto. Incompatible con `--no-creds`. Lo que pidas de forma explícita se sigue ejecutando además: las credenciales de `-u/-p/-H/-U/-P` (Fase 5d), `--cve` y `--spray`. |
 | `--no-creds` | No probar credenciales por defecto. |
@@ -69,10 +69,10 @@
 | Flag | Qué hace |
 |---|---|
 | `-D DOMINIO` / `--domain` | Alias de `--vhost` pensado para boxes de solo-DNS/AD: fija el dominio para el AXFR del apex + brute de subzonas, WHOIS y crt.sh (y el vhost fuzzing si hay web). [más](#-d) |
-| `--snmp-wordlist FICHERO` | Wordlist de community strings para el brute SNMP. |
-| `--userenum-wordlist FICHERO` | Wordlist de usuarios para el `kerbrute userenum` de la Fase 5. |
+| `--snmp-wordlist FICHERO` | Wordlist de community strings para el brute SNMP con `onesixtyone` (activo por defecto; no corre con `--no-aggressive`). Def.: la de seclists. |
+| `--userenum-wordlist FICHERO` | Wordlist de usuarios para el `kerbrute userenum` de la Fase 5 (**no bloquea cuentas**). [más](#--userenum-wordlist) |
 | `--no-userenum` | No ejecutar el `kerbrute userenum` automático. |
-| `--spray PASS` | **Password spraying AUTOMÁTICO** contra los usuarios AD descubiertos en vivo. Solo contra un **DC con dominio resuelto**. Paso **activo**: puede bloquear cuentas — `--safe` aborta en cuanto detecta un bloqueo. Lo rociado queda en `spray_history.json` y `--resume` no lo repite; los aciertos se reutilizan en los demás protocolos. |
+| `--spray PASS` | **Password spraying AUTOMÁTICO** contra los usuarios AD descubiertos en vivo; no hace falta `-u`. Admite varias contraseñas separadas por coma. Solo contra un **DC con dominio resuelto**. Paso **activo**: puede bloquear cuentas — `--safe` aborta en cuanto detecta un bloqueo. Lo rociado queda en `spray_history.json` y `--resume` no lo repite; los aciertos se reutilizan en los demás protocolos. [más](#--spray) |
 | `--loot [MB]` | **Botín de shares SMB — ACTIVO por defecto**: descarga (solo lectura) cada fichero bajo un cap de tamaño de los shares legibles a `<salida>/loot/<share>/` y hace grep LOCAL **dentro** de ellos, y lo encontrado va a una sección propia del informe, **"🗂️ Botín de shares SMB"** (HTML, Markdown y findings.json). [más](#--loot) |
 | `--no-loot` | Desactiva el botín de shares (no descarga ni greppea el *contenido*). Para recon rápido o si no quieres el tráfico/disco de las descargas. Con `--no-loot` puedes activar el antiguo spider de contenido de nxc con `--spider`. |
 | `--spider` | *(Heredado — requiere `--no-loot`.)* SMB: spidering de **contenido** de los shares legibles vía nxc (`--spider SHARE --content`). El botín por defecto ya lee dentro de los ficheros y con más detalle; este es el método antiguo de nxc, por si quieres su salida. Se ignora (con un aviso) si el botín está activo. |
@@ -89,12 +89,14 @@
 
 | Flag | Qué hace |
 |---|---|
-| `--install-missing` | Instala lo que falte sin preguntar. **Sin objetivo**, actúa de instalador. |
+| `--install-missing` | Instala lo que falte sin preguntar. **Sin objetivo**, actúa de instalador. [más](#--install-missing) |
 | `--check-tools` | Solo lista qué falta y cómo instalarlo — no instala, no escanea. |
-| `--no-preflight` | No comprobar al arrancar las herramientas que falten. |
+| `--no-preflight` | No preguntar ni instalar al arrancar: lista las herramientas que faltan y sigue. |
 | `-o DIR` / `--outdir DIR` | Carpeta base de resultados (def. `~/htb`). |
 | `-v` / `--verbose` | Eco en vivo de cada comando crudo y su salida cruda según se ejecuta, saltándose el resumen bonito (y el silencio de `--jobs`/listas grandes). Para diagnosticar un run que parece colgado o vacío. |
 | `--selftest` | Ejecuta las pruebas internas y sale. |
+| `-h` / `--help` | `-h`: resumen, una línea por opción. `--help`: cada opción con todo su detalle, más ejemplos. |
+| `-V` / `--version` | Muestra la versión y sale. |
 
 ## Sin escanear
 
@@ -106,9 +108,13 @@
 
 ## Opciones con más detalle
 
+### --jobs
+
+Objetivos a escanear **en paralelo** (def. `1` = secuencial), para un `/24` o una lista larga. Cada objetivo va en su hilo, con su `report.html` y su `commands.log`, las líneas etiquetadas con `[ip]` y sin preguntas interactivas. La salida en vivo de nmap/ffuf de varios objetivos se entremezcla. **No lo combines con `--tunnel`**: satura el túnel compartido y se pierden puertos (palantir avisa).
+
 ### --resume
 
-Reutiliza los XML de nmap ya existentes Y, si los puertos/servicios no cambiaron, el footprint/searchsploit/credenciales por defecto del `findings.json` anterior: solo relanza fuzzing/informes y las credenciales aportadas nuevas (nunca se saltan). Dos cosas que **no** reutiliza: el vhost fuzzing (la Fase 7 se repite salvo `--no-fuzz`/`--no-vhost-fuzz`) y el footprint cuando añades `--nikto`/`--nuclei`/`--cms-scan`/`--crawl` (necesitan un `whatweb` recién hecho, así que se repite todo el footprint de la Fase 5). De esos escáneres, el que terminó con el mismo comando **sí** se reutiliza; el que quedó a medias, o cambió de comando, se repite, y lo de los que no pidas esta vez se conserva. Un run sin `--resume`, o con otros puertos, no aprovecha nada de lo anterior.
+Reutiliza los XML de nmap ya existentes, el fuzzing de **directorios** que terminó (mismo puerto y wordlist; una lista a medias se relanza) y, si los puertos/servicios no cambiaron, el footprint/searchsploit/credenciales por defecto del `findings.json` anterior. Las credenciales aportadas (`-u/-p/-H/-U/-P`) se prueban siempre. Dos cosas que **no** reutiliza: el vhost fuzzing (la Fase 7 se repite salvo `--no-fuzz`/`--no-vhost-fuzz`) y el footprint cuando añades `--nikto`/`--nuclei`/`--cms-scan`/`--crawl` (necesitan un `whatweb` recién hecho, así que se repite todo el footprint de la Fase 5). De esos escáneres, el que terminó con el mismo comando **sí** se reutiliza; el que quedó a medias, o cambió de comando, se repite, y lo de los que no pidas esta vez se conserva. Un run sin `--resume`, o con otros puertos, no aprovecha nada de lo anterior.
 
 ### --web-sequential
 
@@ -126,13 +132,47 @@ Alias de `--vhost` pensado para boxes de solo-DNS/AD: fija el dominio para el AX
 
 Dado con `-D`, se usa además como dominio AD en las fases con credencial/Kerberos, por delante del que se descubra en el objetivo (un `--vhost` a secas ahí solo es el último recurso).
 
+### --userenum-wordlist
+
+Wordlist de usuarios para el `kerbrute userenum` de la Fase 5 (enumera usuarios de AD por la pre-autenticación de Kerberos; **nunca bloquea cuentas**). Sin ella, en un DC con dominio conocido usa `jsmith.txt` si está instalada (nombres de empleado realistas, minutos; ver [Requisitos](requisitos.md)) y, si no, una lista **pequeña** de seclists (segundos). Pásale una grande (p. ej. xato-10M) para barrer a fondo: puede tardar hasta 2 h.
+
+### --spray
+
+**Password spraying automático** contra los usuarios de AD que palantir descubre **en vivo** (`kerbrute userenum` + enumeración SMB/LDAP → `ad_users.txt`): prueba **esta** contraseña contra todos con `kerbrute passwordspray --safe`. **No hace falta `-u`**. Para varias contraseñas, sepáralas por coma.
+
+Solo contra un **DC con dominio resuelto**. Es un paso **activo**: una pre-autenticación fallida cuenta como login fallido y **puede bloquear cuentas**. `--safe` aborta en cuanto detecta un bloqueo y palantir avisa antes. La contraseña y los aciertos salen **en claro** en el informe y en `commands.log`, como con `--pass`; `--hide-secrets` tapa la contraseña.
+
+Un acierto es un hallazgo **crítico** y se reutiliza en los demás protocolos. Lo probado queda en `spray_history.json`, así que `--resume` no lo repite.
+
+### --hash
+
+Fase 5d: **pass-the-hash**, un hash NTLM (`NTHASH` o `LMHASH:NTHASH`) en vez de la contraseña (`nxc -H`). Va con `--user`/`-u` (o `--user-list`/`-U`) contra cada servicio NTLM (SMB/WinRM/RDP/WMI/MSSQL/LDAP), y con `--local-auth` si la cuenta es local. Una credencial válida enumera el dominio igual que con `--pass`. Incompatible con `--pass`/`--pass-list`/`--creds-file`.
+
+### --local-auth
+
+Fase 5d: añade `--local-auth` a `nxc` (SMB/WinRM/RDP/WMI/MSSQL/LDAP; **no** SSH/FTP/VNC, que no hacen esa distinción). Hace falta cuando el objetivo **está** en un dominio pero la credencial es de una cuenta **local** de esa máquina: sin él, `nxc` la valida contra el dominio y falla aunque sea buena.
+
+En un Windows **suelto** (sin dominio) no hace falta: ya valida contra la SAM local. También se aplica a los comandos de volcado (SAM/LSA/lsass) que palantir sugiere tras un `(Pwn3d!)`, y al volcado automático si pasas `--no-oscp-safe`.
+
 ### --loot
 
-**Botín de shares SMB — ACTIVO por defecto**: descarga (solo lectura) cada fichero bajo un cap de tamaño de los shares legibles a `<salida>/loot/<share>/` y hace grep LOCAL **dentro** de ellos, y lo encontrado va a una sección propia del informe, **"🗂️ Botín de shares SMB"** (HTML, Markdown y findings.json).
+**Botín de shares SMB — ACTIVO por defecto**: descarga (solo lectura) cada fichero bajo un cap de tamaño de los shares legibles a `<salida>/loot/<share>/` y hace grep LOCAL **dentro** de ellos, y lo encontrado va a una sección propia del informe, **"🗂️ Botín de shares SMB"** (HTML, Markdown y findings.json). Baja como mucho 800 ficheros por share; si hay más, el informe dice cuántos se quedaron sin descargar.
 
 Caza asignaciones con valor, claves privadas, `$ANSIBLE_VAULT`, GPP `cpassword`, URLs `esquema://user:pass@`, claves AWS, hashes NTLM/Kerberos, cabeceras `Authorization:` y JWTs — el valor que casó va en el **texto del hallazgo** y solo las recetas reales de cracking se convierten en **comandos** (`ansible2john`+`hashcat -m 16900` para un vault, `ssh -i`/`ssh2john` para una clave, `gpp-decrypt` para un GPP `cpassword`); un hallazgo en claro lleva su valor y no engancha comando.
 
 Marca por nombre los binarios de alto valor (`.kdbx`, `.pfx`, `id_rsa`, `.keytab`, `web.config`…) con su receta. Filtra los logs de instalador/Windows Update. **Este flag solo cambia el cap de tamaño por fichero** (el botín ya va activo): `--loot 10` = 10 MB/fichero, `--loot 0.5` = 512 KB (por defecto 2 MB). Funciona en anónimo y con credencial (`-u/-p/-H`).
+
+### --install-missing
+
+Instala sin preguntar lo que falte: con `apt` lo que está en los repos y, lo que no, con pip/pipx (`certipy`, `creds`, `adidnsdump`, `bloodyAD`) o descargándolo de GitHub (`kerbrute`, `brutespray`, `crt.sh`, `linux-exploit-suggester`, `jsmith.txt`, `awesome-mix-vol1.txt`). Antes de bajar nada dice qué es y de dónde sale.
+
+`mongosh` y `droopescan` se quedan como instalación manual. **Sin objetivo** actúa de instalador: comprueba todo, instala y sale.
+
+### --nuclei
+
+Lanza `nuclei` (ProjectDiscovery) contra cada servicio web: plantillas de CVEs, exposiciones y malas configuraciones, de severidad `low` en adelante. Corre en segundo plano cuando ffuf acaba con ese puerto, sobre la raíz y los directorios que descubrió. Las plantillas de DoS, fuzzing, fuerza bruta y contraseñas por defecto quedan fuera; `-tags default-login` sale como sugerencia. Las plantillas OAST contactan con los servidores `interactsh` de ProjectDiscovery. OFF por defecto: es lento y ruidoso.
+
+**Plantillas:** se descargan solas la primera vez (necesita internet; o a mano con `nuclei -update-templates`). Cuando ya están en disco, palantir añade `-duc` para no comprobar actualizaciones en cada run. Si corre sin plantillas, avisa y dice cómo arreglarlo. No necesita clave de API.
 
 ### --cve
 
