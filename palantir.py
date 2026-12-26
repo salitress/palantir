@@ -175,7 +175,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.43.0"
+__version__ = "2.43.1"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -33416,6 +33416,14 @@ class _PalantirHelpFormatter(argparse.RawDescriptionHelpFormatter):
     def __init__(self, prog):
         super().__init__(prog, max_help_position=28, width=_term_cols())
 
+    def start_section(self, heading):
+        # Títulos de grupo en amarillo negrita, igual que el resumen `-h`. No afecta a la alineación:
+        # argparse calcula los anchos a partir de las invocaciones, no de los encabezados. Sin tty,
+        # C_* = '' y el encabezado queda idéntico al de antes.
+        if heading:
+            heading = f"{C_BOLD}{C_YELLOW}{heading}{C_RESET}"
+        super().start_section(heading)
+
     def _format_action(self, action):
         text = super()._format_action(action)
         if text.strip():               # separa cada opción con una línea en blanco (no las SUPPRESS)
@@ -33466,22 +33474,27 @@ def _compact_help(parser):
             groups.append((g.title, acts))
     invs = {id(a): _help_invocation(a) for _t, acts in groups for a in acts}
     col = min(max((len(v) for v in invs.values()), default=0), 24)
-    out = [f"palantir {__version__} — recon guiado por Nmap (Kali)", ""]
+    # Color: cabecera en cian, títulos de grupo en amarillo negrita, la invocación de cada opción
+    # (la columna izquierda) en verde, y el pie en gris. El relleno de alineación se calcula SIEMPRE
+    # con la longitud del texto PLANO (sin los códigos ANSI), así que las columnas siguen cuadrando
+    # igual con o sin color (sin tty, C_* = '' y esto es idéntico a la versión en texto plano).
+    out = [f"{C_BOLD}{C_CYAN}palantir {__version__}{C_RESET} — recon guiado por Nmap (Kali)", ""]
     if parser.usage:
-        out += ["uso: " + parser.usage, ""]
+        out += [f"{C_BOLD}uso:{C_RESET} " + parser.usage, ""]
     for title, acts in groups:
-        out.append(f"{C_BOLD}{title}{C_RESET}")
+        out.append(f"{C_BOLD}{C_YELLOW}{title}{C_RESET}")
         for a in acts:
             inv = invs[id(a)]
+            inv_c = f"{C_GREEN}{inv}{C_RESET}"
             indent = col + 4
             lines = textwrap.wrap(_help_short(a.help), max(24, cols - indent)) or [""]
             if len(inv) <= col:
-                out.append("  " + inv.ljust(col) + "  " + lines[0])
+                out.append("  " + inv_c + " " * (col - len(inv)) + "  " + lines[0])
             else:
-                out += ["  " + inv, " " * indent + lines[0]]
+                out += ["  " + inv_c, " " * indent + lines[0]]
             out += [" " * indent + extra for extra in lines[1:]]
         out.append("")
-    out.append("Detalle completo de cada opción (y más ejemplos):  sudo palantir --help")
+    out.append(f"{C_GREY}Detalle completo de cada opción (y más ejemplos):  sudo palantir --help{C_RESET}")
     return "\n".join(out) + "\n"
 
 

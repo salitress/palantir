@@ -6,6 +6,19 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.43.1] - 2026-12-27
+
+Color en la ayuda. **La herramienta no cambia**: solo el aspecto de `-h` y `--help`.
+
+### Cambiado
+- **`-h`** (resumen): cabecera en cian, títulos de grupo en amarillo negrita, la
+  invocación de cada opción (columna izquierda) en verde y el pie en gris. El
+  relleno de alineación se calcula con la longitud del texto SIN códigos ANSI, así
+  que las columnas cuadran igual con o sin color.
+- **`--help`** (detalle): títulos de grupo en amarillo negrita, a juego con `-h`.
+- Sin color cuando la salida no es un terminal o con `NO_COLOR` (los `C_*` ya van
+  vacíos): el texto queda idéntico al de antes, sin secuencias de escape.
+
 ## [2.43.0] - 2026-12-26
 
 **OSCP-safe por defecto.** palantir deja de auto-explotar y de cosechar credenciales
