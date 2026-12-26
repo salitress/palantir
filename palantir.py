@@ -175,7 +175,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.42.1"
+__version__ = "2.43.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -622,11 +622,21 @@ SCRIPTS_DEFAULT = [
 # http-slowloris-check (espera 10s fijos) ni vulners (manda datos a una API).
 SCRIPTS_AGGRESSIVE = [
     "smb-vuln-ms17-010", "smb-double-pulsar-backdoor",
-    "http-shellshock", "http-vuln-cve2017-5638", "http-vuln-cve2015-1635", "http-put",
-    "ftp-vsftpd-backdoor", "ftp-proftpd-backdoor",
-    "smtp-open-relay",
-    "ssl-heartbleed", "ssl-poodle", "ssl-ccs-injection",
+    "http-vuln-cve2015-1635",   # MS15-034 HTTP.sys: cabecera Range para DETECTAR (no dispara el DoS)
+    "smtp-open-relay",          # test de misconfig (MAIL FROM/RCPT TO, sin DATA: no entrega correo)
+    "ssl-poodle", "ssl-ccs-injection",
     "rdp-vuln-ms12-020",
+]
+# NSE que EXPLOTAN: disparan el fallo, ejecutan comando, suben un fichero o leen memoria vía el bug.
+# Van APARTE y SOLO con --no-oscp-safe (enviar estos payloads es auto-explotación, prohibida en OSCP).
+# Por defecto (OSCP-safe) NO se lanzan; el servicio se sigue reportando y el exploit queda manual.
+SCRIPTS_EXPLOIT = [
+    "http-shellshock",         # Shellshock (CVE-2014-6271): ejecuta comando vía cabecera HTTP
+    "http-vuln-cve2017-5638",  # Apache Struts2 OGNL: payload en Content-Type → RCE
+    "http-put",                # SUBE un fichero por HTTP PUT (escritura en el objetivo)
+    "ftp-vsftpd-backdoor",     # vsftpd 2.3.4: dispara el backdoor y ejecuta un comando
+    "ftp-proftpd-backdoor",    # ProFTPD 1.3.3c: ídem por su backdoor
+    "ssl-heartbleed",          # Heartbleed (CVE-2014-0160): lee memoria del servidor vía el fallo
 ]
 
 _SC = "/usr/share/seclists/Discovery/Web-Content"
@@ -802,6 +812,7 @@ def _ensure_nxc_verbose(cmd):
 # NetExec 1.6.0 añade '--ldap-timeout' con solo 3 s por defecto: por una VPN lenta el connect falla
 # y la salida queda vacía. 1.5.1 no tiene la opción (argparse abortaría): se pregunta una vez.
 _NXC_LDAP_TIMEOUT: dict = {}
+_NXC_NO_WRITE_CHECK: dict = {}
 
 
 def _nxc_has_ldap_timeout(nxc):
@@ -823,6 +834,29 @@ def _ensure_nxc_ldap_timeout(cmd):
             or not _nxc_has_ldap_timeout(cmd[0])):
         return cmd
     return cmd + ["--ldap-timeout", "10"]
+
+
+def _nxc_has_no_write_check(nxc):
+    """¿'nxc smb --help' anuncia --no-write-check? NetExec 1.5.x, al listar shares con --shares,
+    ESCRIBE un fichero de prueba en cada share con permiso aparente para distinguir WRITE real de
+    solo READ (salvo que se pase --no-write-check). NetExec 1.6.0 ya no trae esa opción porque la
+    comprobación pasó a ser por ACL (lectura pura). Cacheado por binario; si no se puede saber, False."""
+    if nxc not in _NXC_NO_WRITE_CHECK:
+        try:
+            r = subprocess.run([nxc, "smb", "--help"], capture_output=True, text=True, errors="replace",
+                               stdin=subprocess.DEVNULL, timeout=30)
+            _NXC_NO_WRITE_CHECK[nxc] = "--no-write-check" in (r.stdout or "") + (r.stderr or "")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            _NXC_NO_WRITE_CHECK[nxc] = False
+    return _NXC_NO_WRITE_CHECK[nxc]
+
+
+def _shares_no_write(nxc):
+    """Args extra para que 'nxc smb --shares' NO escriba un fichero de prueba en los shares (modo
+    OSCP-safe): ['--no-write-check'] si OSCP_SAFE y el NetExec instalado trae la opción (1.5.x); []
+    con --no-oscp-safe o si el binario no la tiene (1.6.0 ya es lectura pura por ACL). Listar shares
+    es enumeración; escribir en ellos para medir el permiso de WRITE no lo es — por eso se evita."""
+    return ["--no-write-check"] if (OSCP_SAFE and _nxc_has_no_write_check(nxc)) else []
 
 
 def _nxc_ldap_unreachable(out):
@@ -1826,6 +1860,12 @@ CMS_SCAN = False  # --cms-scan: wpscan/joomscan/droopescan si whatweb detecta Wo
 CRAWL = False    # --crawl: katana (crawling real: sigue enlaces/JS/formularios, no adivina) (opt-in)
 WEB_SEQUENTIAL = False   # --web-sequential: esos cuatro de uno en uno y después de ffuf (también con --stealth/--tunnel)
 NUCLEI = False   # --nuclei: plantillas de nuclei (CVEs/exposiciones/misconfig) contra cada web (opt-in)
+OSCP_SAFE = True # modo OSCP-safe (ON por defecto): palantir NUNCA auto-explota ni cosecha credenciales
+                 # tras un Pwn3d!. Enumerar y probar credenciales (por defecto o aportadas) SÍ; disparar
+                 # un fallo, escribir en el objetivo o volcar secretos tras comprometerlo NO. Regla de
+                 # OffSec: "automatic enumeration is allowed; automatic exploitation is not". Con
+                 # --no-oscp-safe se restaura el comportamiento clásico: volcado SAM/LSA/lsass/IIS/loot
+                 # tras Pwn3d!, DCSync de krbtgt, NSE de backdoor/RCE/Heartbleed y comprobación de Zerologon.
 LFI = False      # --lfi: PRUEBA de verdad los candidatos a LFI/path-traversal vistos en un .js (envía
                  # ?param=/etc/passwd y, si confirma, lee php.ini por php://filter). OFF por defecto:
                  # es el único sondeo del crawl que manda un payload de EXPLOTACIÓN al objetivo, no
@@ -7643,7 +7683,7 @@ def fp_smb(ip, ports, services, host, deep, base=None):
         # el login de esta identidad falla — basta con leerlo de la 1ª respuesta que lo traiga.
         smbv1 = None     # SMBv1 habilitado: mismo banner, misma lógica de "leerlo una vez".
         for user, lbl in NXC_ANON_IDS:
-            rc, out = run_capture([nxc, "smb", ip] + pargs + ["-u", user, "-p", "", "--shares"], timeout=60)
+            rc, out = run_capture([nxc, "smb", ip] + pargs + ["-u", user, "-p", "", "--shares"] + _shares_no_write(nxc), timeout=60)
             # nxc termina con 0 aunque el login falle (NTLM desactivado, STATUS_NOT_SUPPORTED…).
             _step(res, f"{nxc} smb {ip}{pa} -u '{user}' -p '' --shares", rc == 0 and _nxc_ok(out), out,
                   note=f"listar comparticiones y permisos como {lbl} (muchos SMB dejan abierta la sesión nula/invitado)")
@@ -8034,15 +8074,26 @@ def fp_smb(ip, ports, services, host, deep, base=None):
             # transitorio que el propio comentario de arriba documentó (un caso real dio salida
             # completamente vacía con 60s) → reintentar antes de leerlo como "no vulnerable" evita
             # tirar en silencio el crítico más importante del run.
-            rc, zout = _run_capture_retry([nxc, "smb", ip] + pargs + ["-u", "", "-p", "", "-M", "zerologon"],
-                                          timeout=zlog_timeout)
-            zvuln = "VULNERABLE" in (zout or "")
-            _step(res, f"{nxc} smb {ip}{pa} -u '' -p '' -M zerologon", zvuln, zout,
-                  note="CVE-2020-1472: ¿el DC es vulnerable a Zerologon? Comprobación de solo lectura, SIN credenciales — nxc no explota, solo confirma")
-            # Tres desenlaces: vulnerable, parcheado, o sin veredicto (corte, error, módulo sin ejecutar).
-            if not zvuln and "Attack failed. Target is probably patched" not in (zout or ""):
-                _unchecked.append("Zerologon")
-                res["next"].append(f"nxc smb {ip}{pa} -u '' -p '' -M zerologon   # quedó sin veredicto: repite y espera al final")
+            if OSCP_SAFE:
+                # OSCP-safe: el módulo zerologon de nxc lanza el BYPASS de autenticación del propio
+                # CVE-2020-1472 (hasta 2000 intentos de login Netlogon con cifrado a cero) para
+                # "detectar" — eso es EJERCER el exploit, no enumerar. Se omite por defecto y se deja
+                # el comando listo; con --no-oscp-safe se comprueba como antes.
+                res["next"].append(
+                    f"nxc smb {ip}{pa} -u '' -p '' -M zerologon   # DC detectado: la comprobación de "
+                    "Zerologon (CVE-2020-1472) ejecuta el bypass de auth del CVE — OMITIDA en modo "
+                    "OSCP-safe; lánzala a mano o con --no-oscp-safe")
+                rc, zout, zvuln = 0, "", False
+            else:
+                rc, zout = _run_capture_retry([nxc, "smb", ip] + pargs + ["-u", "", "-p", "", "-M", "zerologon"],
+                                              timeout=zlog_timeout)
+                zvuln = "VULNERABLE" in (zout or "")
+                _step(res, f"{nxc} smb {ip}{pa} -u '' -p '' -M zerologon", zvuln, zout,
+                      note="CVE-2020-1472: ¿el DC es vulnerable a Zerologon? Comprobación de solo lectura, SIN credenciales — nxc no explota, solo confirma")
+                # Tres desenlaces: vulnerable, parcheado, o sin veredicto (corte, error, módulo sin ejecutar).
+                if not zvuln and "Attack failed. Target is probably patched" not in (zout or ""):
+                    _unchecked.append("Zerologon")
+                    res["next"].append(f"nxc smb {ip}{pa} -u '' -p '' -M zerologon   # quedó sin veredicto: repite y espera al final")
             if zvuln:
                 res["findings"].append(("critica",
                     "SMB: Zerologon (CVE-2020-1472, CVSS 10.0 — el máximo posible) — el DC es VULNERABLE "
@@ -21246,6 +21297,28 @@ def _dump_sam_lsa(res, nxc, ip, u, p, port=None, dp=None, local_auth=False, is_h
     nada que sacar". `dc_host` no hace falta en el comando (krb5.conf ya quedó apuntando a él
     tras _kerberos_fallback/maybe_setup_krb5; la IP sola como target YA vale, igual que en
     _nxc_kerberos_retry_cmd) — se recibe solo por si algún next-step futuro lo necesita."""
+    if OSCP_SAFE:
+        # OSCP-safe (por defecto): tras el Pwn3d! NO se vuelca nada. Sacar SAM/LSA/memoria de lsass/
+        # loot es cosecha de credenciales POST-explotación — prohibido en el examen OSCP ("no automatic
+        # exploitation"). Se deja constancia del admin y los comandos para hacerlo a mano; con
+        # --no-oscp-safe se encadena el volcado completo como antes.
+        _ad = (f"-H {_sec_disp(p)}" if is_hash else f"-p {_sec_disp(p)}")
+        _extra = (" --local-auth" if local_auth else (f" -d {domain}" if domain else ""))
+        if use_krb and not local_auth:
+            _extra += " -k"
+        if port and dp and port != dp:
+            _extra += f" --port {port}"
+        _bc = f"{nxc} smb {ip} -u {shlex.quote(u)} {_ad}{_extra}"
+        res["findings"].append(("info",
+            f"SMB: Pwn3d! con «{u}» — el volcado automático de credenciales (SAM/LSA/memoria de lsass/"
+            f"IIS/loot) se OMITE en modo OSCP-safe (es post-explotación). Hazlo a mano si tu scope lo "
+            f"permite, o repite con --no-oscp-safe."))
+        for _c in (f"{_bc} --sam        # hashes de cuentas locales (SAM)",
+                   f"{_bc} --lsa        # LSA secrets (DPAPI/NL$KM/credenciales de servicio en claro)",
+                   f"{_bc} -M lsassy    # memoria de lsass.exe: credenciales de sesiones activas"):
+            if _c not in res["next"]:
+                res["next"].append(_c)
+        return
     import tempfile
     pw_file = None
     if p and not is_hash:
@@ -22479,7 +22552,7 @@ def _smb_lowpriv_posture(res, nxc, ip, u, seen, A, shown_auth, mask):
 
 def _creds_enum_smb(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, domain, use_krb, base, _scope, A, shown_auth, mask, pool=None):
     """Fase 5d/SMB — ver _creds_enum. Extraído como split mecánico (mismo cuerpo, sin cambio de comportamiento); scope/A/shown_auth/mask vienen ya calculados por el llamador."""
-    rc, out = _run_capture_retry([nxc, "smb", ip] + A() + ["--shares"], timeout=120, quiet=True)
+    rc, out = _run_capture_retry([nxc, "smb", ip] + A() + ["--shares"] + _shares_no_write(nxc), timeout=120, quiet=True)
     _step(res, f"{nxc} smb {ip} {shown_auth} --shares", _nxc_ok(out), mask(out),
           note=f"comparticiones y permisos CON la credencial de «{u}» (no como null/guest)")
     _shares_out = out or ""
@@ -24387,7 +24460,23 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
     # no se vacía el dominio entero. Sin derechos, secretsdump falla limpio
     # (RPC_S_ACCESS_DENIED) y no imprime la línea de krbtgt.
     secretsdump = _secretsdump_bin()
-    if secretsdump and domain:
+    if OSCP_SAFE and secretsdump and domain:
+        # OSCP-safe (por defecto): NO se ejecuta el DCSync de la cuenta krbtgt. Aunque solo se pida
+        # krbtgt (no el NTDS entero), replicar ese secreto con la credencial ES explotar el derecho
+        # (deja el Golden Ticket en la mano) = post-explotación, prohibida en OSCP. El derecho se
+        # CONFIRMA por LDAP (solo lectura, -M daclread) y el secretsdump queda como paso manual.
+        _add_once(res, "info",
+                  f"AD (cred {u}): comprobación de DCSync OMITIDA en modo OSCP-safe (replicar la cuenta "
+                  "krbtgt es post-explotación). Confírmalo por LDAP (solo lectura) y, si tu scope lo "
+                  "permite, hazlo a mano o repite con --no-oscp-safe.", "dcsync-oscp-safe", seen)
+        res["next"].append(
+            f"nxc ldap {ip} {shown_auth} -M daclread -o TARGET_DN={shlex.quote(base_dn.upper())} "
+            "ACTION=read RIGHTS=DCSync   # ¿esta credencial (u otra) tiene derechos de replicación "
+            "(DS-Replication-Get-Changes[-All])? — solo lectura, no replica nada")
+        res["next"].append(
+            f"{secretsdump} -just-dc-user krbtgt {domain}/{shlex.quote(u)}:***@{ip}   # si hay derechos: "
+            "DCSync de krbtgt → Golden Ticket (paso MANUAL de alto impacto)")
+    elif secretsdump and domain:
         # pass-the-hash: impacket-secretsdump hace 'options.hashes.split(":")' → EXIGE el
         # formato 'LM:NT'. Se EJECUTABA '-hashes <NT>' SIN los dos puntos (visto en vivo en
         # fluffy.htb/commands.log L1800) → ValueError "not enough values to unpack" y el probe
@@ -31907,7 +31996,11 @@ def run_one(ip, name, args, folder=None):
         if parsed and args.aggressive:
             phase("Fase 2b — scripts vuln (proceso aparte, --aggressive)",
                   "scripts de vulnerabilidades conocidas (MS17-010, Shellshock…) en un nmap aparte, para que un timeout no borre lo ya enumerado")
-            merge_scripts(parsed, deep_scan(ip, ports, nmapdir, SCRIPTS_AGGRESSIVE,
+            # OSCP-safe (por defecto): solo los NSE de DETECCIÓN. Con --no-oscp-safe se añaden los que
+            # EXPLOTAN (backdoors, Shellshock, Struts, Heartbleed, http-put) — enviar esos payloads es
+            # auto-explotación; por defecto el servicio se reporta igual y el exploit queda manual.
+            _vuln_scripts = SCRIPTS_AGGRESSIVE + ([] if OSCP_SAFE else SCRIPTS_EXPLOIT)
+            merge_scripts(parsed, deep_scan(ip, ports, nmapdir, _vuln_scripts,
                                             "vuln", "60s", host_timeout="10m", **dsp))
     # Fase 2 incompleta (timeout de run(), error de nmap) → informe PARCIAL, también en --resume: el
     # XML viejo sigue igual de incompleto y findings.json se reescribe entero.
@@ -33558,6 +33651,19 @@ def _build_argparser():
                     help="Desactiva el barrido UDP de los puertos clave (SNMP, IPMI…), que va ON por defecto "
                          "cuando corres como root (sin root no se hace, lo pases o no).")
     ap.set_defaults(aggressive=True, udp=True)
+    # OSCP-safe ON por defecto: igual que --aggressive/--udp, el flag de ACTIVAR (--oscp-safe) es un
+    # no-op (ya está encendido) → oculto del -h; solo se muestra el --no-oscp-safe que sí cambia algo.
+    g_escaneo.add_argument("--oscp-safe", dest="oscp_safe", action="store_true",
+                    help=argparse.SUPPRESS)
+    g_escaneo.add_argument("--no-oscp-safe", dest="oscp_safe", action="store_false",
+                    help="Restaura el comportamiento CLÁSICO (NO OSCP-safe). Por defecto palantir solo "
+                         "ENUMERA y prueba credenciales: nunca auto-explota ni cosecha secretos. Con este "
+                         "flag vuelve a, tras un Pwn3d! por SMB, encadenar el volcado de credenciales "
+                         "(SAM/LSA/memoria de lsass/IIS/loot); hacer el DCSync de la cuenta krbtgt si hay "
+                         "derechos; lanzar los NSE que EXPLOTAN (backdoors vsftpd/proftpd, Shellshock, "
+                         "Struts2, Heartbleed); y comprobar Zerologon (bypass de auth del CVE). Sin él, "
+                         "todo eso se OMITE y se deja el comando listo para hacerlo a mano.")
+    ap.set_defaults(oscp_safe=True)
     g_escaneo.add_argument("--stealth", action="store_true",
                     help="nmap -T2 -f + ffuf con menos hilos/delay/UA normal. Mucho más lento.")
     g_escaneo.add_argument("--proxy", metavar="URL",
@@ -33874,7 +33980,7 @@ def main():
     # con un '~' literal (bash ya lo expande solo, pero --targets/un .palantirrc podrían no).
     args.outdir = str(Path(args.outdir).expanduser().resolve())
 
-    global RESUME, SNMP_WORDLIST, NIKTO, CMS_SCAN, CRAWL, CONNECT, NUCLEI, SPIDER, SPIDER_PATTERN, TUNNEL, LFI, ODAT_BRUTE
+    global RESUME, SNMP_WORDLIST, NIKTO, CMS_SCAN, CRAWL, CONNECT, NUCLEI, SPIDER, SPIDER_PATTERN, TUNNEL, LFI, ODAT_BRUTE, OSCP_SAFE
     global USERENUM_WORDLIST, NO_USERENUM, SPRAY_PASSWORDS, SHOW_SECRETS, VERBOSE, LOOT, LOOT_MAX_MB
     global FUZZ_BUDGET_S, WEB_SEQUENTIAL
     SHOW_SECRETS = not args.hide_secrets
@@ -33901,6 +34007,7 @@ def main():
     NUCLEI = args.nuclei
     LFI = args.lfi
     ODAT_BRUTE = args.odat_brute
+    OSCP_SAFE = args.oscp_safe
     WEB_SEQUENTIAL = args.web_sequential
     SPIDER = args.spider or bool(args.pattern)   # --pattern implica --spider
     SPIDER_PATTERN = [s.strip() for s in args.pattern.split(",") if s.strip()] if args.pattern else None

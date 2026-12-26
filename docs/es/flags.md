@@ -17,7 +17,8 @@
 | Flag | Qué hace |
 |---|---|
 | `--top` | Solo top-1000 puertos en la fase 1 (más rápido). |
-| `--aggressive` / `--no-aggressive` | 2º nmap con scripts `vuln`/backdoor **y** footprint profundo. **ON por defecto**. |
+| `--aggressive` / `--no-aggressive` | 2º nmap con scripts `vuln`/backdoor (solo de detección; ver `--no-oscp-safe`) **y** footprint profundo. **ON por defecto**. |
+| `--no-oscp-safe` | Desactiva el modo **OSCP-safe** (activo por defecto) y vuelve a hacer automáticamente: el volcado de credenciales tras un `(Pwn3d!)` por SMB (`--sam`, `--lsa`, `-M lsassy`, `-M iis` y los lotes de botín/postura); el DCSync de `krbtgt`; los NSE que explotan (`http-shellshock`, `http-vuln-cve2017-5638`, `http-put`, `ftp-vsftpd-backdoor`, `ftp-proftpd-backdoor`, `ssl-heartbleed`); la comprobación de Zerologon; y la escritura de prueba de `nxc smb --shares` (NetExec 1.5.x). Ver [examen](examen.md). |
 | `--udp` / `--no-udp` | Barrido UDP de los puertos clave. **ON por defecto si root**. |
 | `--stealth` | nmap `-T2 -f`; ffuf con menos hilos, delay y UA normal. Mucho más lento. |
 | `--source-port PUERTO` | Puerto de origen para nmap y el banner grabbing. |

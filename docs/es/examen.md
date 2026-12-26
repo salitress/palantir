@@ -2,7 +2,23 @@
 
 [← Volver al README](../../README.es.md)
 
-Por defecto `palantir` es pura enumeración — nmap/ffuf/footprinting/credenciales por defecto — **nada se auto-explota**, así que no choca con políticas de examen que prohíben la explotación automatizada (la que descarta Nessus/OpenVAS/`autopwn` de Metasploit/sqlmap, ninguno de los cuales usa o envuelve esta herramienta).
+`palantir` es **OSCP-safe por defecto**: enumera y prueba credenciales (de fábrica o las que aportes), pero **no auto-explota ni cosecha credenciales tras comprometer una máquina**. El criterio es el de OffSec, que dice literalmente: *"penetration testing tools that perform automatic enumeration are allowed during the exam. However, tools that perform automatic exploitation are not allowed during the exam"* y *"Automated exploitation tools are not allowed, and you will not be provided points for the flags obtained through the use of these tools."* La herramienta tampoco usa ni envuelve Nessus/OpenVAS/`autopwn` de Metasploit/sqlmap.
+
+## Qué se omite por defecto
+
+En cada caso palantir **reporta el hallazgo e imprime el comando exacto** para que lo lances a mano:
+
+- **Volcado de credenciales tras un `(Pwn3d!)` por SMB** (fase 5d): no lanza `--sam`, `--lsa`, `-M lsassy`, `-M iis` ni los dos lotes de módulos de botín y postura (gpp_autologin, eventlog_creds, veeam, keepass_discover, winscp/putty, printnightmare, msol, bitlocker, etc.).
+- **DCSync de la cuenta `krbtgt`** (`impacket-secretsdump -just-dc-user krbtgt`): en su lugar sugiere comprobar el derecho en solo lectura con `nxc ldap ... -M daclread ... RIGHTS=DCSync`; el `secretsdump` queda como paso manual.
+- **Scripts NSE que explotan**: `http-shellshock`, `http-vuln-cve2017-5638` (Struts2), `http-put`, `ftp-vsftpd-backdoor`, `ftp-proftpd-backdoor` y `ssl-heartbleed`. Los de solo detección (ms17-010, double-pulsar, MS15-034, smtp-open-relay, ssl-poodle/ccs, ms12-020) siguen corriendo con `--aggressive`.
+- **Zerologon** (`nxc -M zerologon`): el módulo ejecuta el bypass de autenticación de CVE-2020-1472 (hasta 2000 logins Netlogon falsificados) para "detectar".
+- **Escritura de prueba en shares**: `nxc smb --shares` se lanza con `--no-write-check` en NetExec 1.5.x (sin él escribe un fichero de prueba); 1.6.0 ya es solo lectura, por ACL.
+
+**`--no-oscp-safe`** recupera el comportamiento automático clásico para todo lo anterior, para quien lo quiera **fuera de un examen**.
+
+## Qué sigue activo
+
+nmap `-sV` y NSE de detección, ffuf, listado y botín de shares (la descarga es de solo lectura), credenciales por defecto/anónimas, petición de hashes Kerberoast/AS-REP (solo escribe ficheros locales), sonda `SITE CPFR` de mod_copy (nunca hace `CPTO`), `certipy find` y enumeración LDAP. Con una credencial tuya, esa enumeración también lee secretos que la cuenta ya puede ver (LAPS, gMSA, GPP `cpassword`): revísalo si tu scope es más estricto.
 
 Los flags a revisar dos veces antes de un examen son **`--nuclei`**, **`--lfi`** y **`--odat-brute`** — los tres opt-in, apagados por defecto:
 
@@ -10,13 +26,9 @@ Los flags a revisar dos veces antes de un examen son **`--nuclei`**, **`--lfi`**
 - **`--lfi`**: es el ÚNICO sondeo del crawl que manda un payload de explotación al objetivo (`?param=/etc/passwd` y, si confirma, lectura de `php.ini` por `php://filter`). **Por defecto, SIN `--lfi`, ese payload no se envía**: los parámetros candidatos vistos en un `.js` salen listados como "NO comprobado" con el `curl` listo para que decidas tú. Con `--lfi`, la confirmación pasa a ser activa.
 - **`--odat-brute`**: prueba la lista entera de cuentas/contraseñas por defecto de Oracle (~550 por SID) con `odat passwordguesser`. Son credenciales de fábrica — mismo criterio que el resto de la Fase 5c (ver abajo) — pero mucho más ruidoso, así que va aparte. El **descubrimiento del SID** (`odat sidguesser`) sí corre siempre; sin `--odat-brute` el `passwordguesser` queda como comando sugerido, marcado como NO probado.
 
-El volcado automático de SAM/LSA tras un `(Pwn3d!)` confirmado (fase 5d) tampoco es "explotación automatizada": no explota ninguna vulnerabilidad, solo usa una credencial de admin **que tú ya aportaste** para leer secretos que esa misma cuenta ya puede ver — la misma técnica que lanzar `secretsdump.py`/crackmapexec a mano, material estándar de movimiento lateral.
-
 **`certipy find`** (fase 5d, AD CS) es igual de pasivo: solo enumera por LDAP con una credencial ya validada, no escribe nada. **noPac** (fase 5d, SMB) tampoco explota nada: solo compara el tamaño de dos TGTs para CONFIRMAR si el DC es vulnerable (CVE-2021-42278/42287), sin impersonar a nadie nunca — explotarlo de verdad (`noPac.py --impersonate`) se queda como sugerencia manual.
 
-**Derechos DCSync** (`secretsdump.py -just-dc-user krbtgt`, fase 5d) es un caso límite deliberado: a diferencia de `certipy find`/noPac, SÍ extrae un secreto real (el hash de krbtgt) — pero solo ESE, nunca un volcado completo de NTDS, que es exactamente la línea que palantir ya traza en otros sitios (el volcado SAM/LSA tras un Pwn3d!, LAPS): usar una credencial **que tú ya aportaste** para leer UN secreto que esa misma cuenta ya puede ver, no para vaciar todo el dominio.
-
-Lo que SÍ es una escalada activa — pedir (`certipy req`) o fabricar (`certipy shadow`) un certificado tras encontrar una plantilla ESC1-8, impersonar de verdad con `noPac.py`, o un volcado completo de NTDS (`secretsdump.py -just-dc`) tras un DCSync confirmado — palantir **nunca** lo lanza solo: siempre queda como sugerencia manual con el comando listo, para que decidas tú cuándo dar ese paso (mismo criterio que el volcado de NTDS, ver [CHANGELOG.md](../../CHANGELOG.md)).
+Lo que SÍ es una escalada activa — pedir (`certipy req`) o fabricar (`certipy shadow`) un certificado tras encontrar una plantilla ESC1-8, impersonar de verdad con `noPac.py`, o un volcado completo de NTDS (`secretsdump.py -just-dc`) tras un DCSync confirmado — palantir **nunca** lo lanza solo: siempre queda como sugerencia manual con el comando listo, para que decidas tú cuándo dar ese paso (ni siquiera con `--no-oscp-safe`, ver [CHANGELOG.md](../../CHANGELOG.md)).
 
 **Escribir `/etc/krb5.conf`** (el fallback automático a Kerberos tras `STATUS_NOT_SUPPORTED`, fase 5d) y **sincronizar el reloj** con `ntpdate` (Kerberos, fase 5) son el único par de excepciones a "nada corre sin que tú lo decidas": ambos tocan la configuración local de **tu propia máquina atacante**, no el objetivo, solo corren sin preguntar cuando `sudo` ya está en caché (nunca piden contraseña), y existen solo para dejar que una credencial **que tú ya aportaste** autentique como está configurada de verdad (Kerberos en vez de NTLM) — no es distinto en naturaleza de que palantir elija qué flag pasarle a `nxc`.
 

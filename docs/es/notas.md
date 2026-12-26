@@ -6,9 +6,9 @@
 
 - **Chequeo de herramientas (pre-flight):** antes de tocar el objetivo, si faltan herramientas que hacen falta según los flags, avisa una vez y deja elegir: **[i]nstalar**, **[c]ontinuar** sin ellas o **[a]bortar**. `--install-missing` instala sin preguntar; `--no-preflight` se salta el chequeo entero.
 
-- **Por defecto hace TODO lo recomendado:** con solo `sudo ./palantir.py <ip>` ya corren escaneo + scripts vuln + footprint profundo + credenciales por defecto + searchsploit + fuzzing + UDP (si root). `--default-creds` hace lo contrario: SOLO credenciales por defecto.
+- **Por defecto hace TODO lo recomendado:** con solo `sudo ./palantir.py <ip>` ya corren escaneo + scripts vuln (solo de detección) + footprint profundo + credenciales por defecto + searchsploit + fuzzing + UDP (si root). `--default-creds` hace lo contrario: SOLO credenciales por defecto.
 
-- El footprinting es **solo de lectura y con credenciales por defecto**: **un solo intento por cuenta**, nunca fuerza bruta ni escritura. Las **dos excepciones deliberadas**: `-U`/`-P` juntas (spraying real, lo pides tú explícitamente, con aviso de bloqueo) y el volcado automático de SAM/LSA tras un `(Pwn3d!)` por SMB (usa el acceso de admin ya demostrado, no es un intento nuevo).
+- El footprinting es **solo de lectura y con credenciales por defecto**: **un solo intento por cuenta**, nunca fuerza bruta ni escritura. Las **dos excepciones deliberadas**: `-U`/`-P` juntas (spraying real, lo pides tú explícitamente, con aviso de bloqueo) y, **solo con `--no-oscp-safe`**, el volcado automático de credenciales (SAM/LSA/lsass…) tras un `(Pwn3d!)` por SMB.
 
 - **Modo educativo:** cada comando se imprime con su *por qué*.
 
@@ -24,6 +24,6 @@
 
 - Si sospechas que el vhost fuzzing oculta algún hit (bug conocido de `-ac` en ffuf, issue #387), reejecuta a mano con `-fs <tamaño>`.
 
-- **Uso en OSCP**: por defecto palantir es pura enumeración — nada se auto-explota, así que no choca con la política de OffSec de "nada de explotación automatizada". Los flags a vigilar son **`--nuclei`**, **`--lfi`** y **`--odat-brute`** (los tres opt-in, apagados por defecto): `--nuclei` puede ejecutar el PoC completo de algunas plantillas; `--lfi` es el único sondeo del crawl que manda un payload (`?param=/etc/passwd`) — sin él, los candidatos a LFI solo se listan como NO comprobados; `--odat-brute` prueba la lista entera de cuentas por defecto de Oracle con `odat passwordguesser`. El volcado automático de SAM/LSA tras un `(Pwn3d!)`, `certipy find` y el chequeo de `noPac`/DCSync-rights no son "explotación automatizada": leen lo que una credencial que **tú ya aportaste** ya puede ver, o solo confirman la vulnerabilidad sin llegar a usarla.
+- **Uso en OSCP**: palantir es **OSCP-safe por defecto** — enumera, pero no auto-explota ni cosecha credenciales: omite el volcado tras un `(Pwn3d!)`, el DCSync de `krbtgt`, los NSE que explotan y la comprobación de Zerologon (deja el hallazgo y el comando). **`--no-oscp-safe`** lo reactiva. Los otros flags a vigilar son **`--nuclei`**, **`--lfi`** y **`--odat-brute`** (los tres opt-in, apagados por defecto): `--nuclei` puede ejecutar el PoC completo de algunas plantillas; `--lfi` es el único sondeo del crawl que manda un payload (`?param=/etc/passwd`) — sin él, los candidatos a LFI solo se listan como NO comprobados; `--odat-brute` prueba la lista entera de cuentas por defecto de Oracle con `odat passwordguesser`. Ver [examen](examen.md).
 
-  Lo que SÍ es una escalada activa (pedir/fabricar un certificado, impersonar con `noPac.py`, el volcado completo de NTDS) queda siempre como sugerencia manual, nunca se lanza solo — ver [CHANGELOG.md](../../CHANGELOG.md) y la sección siguiente.
+  Lo que SÍ es una escalada activa (pedir/fabricar un certificado, impersonar con `noPac.py`, el volcado completo de NTDS) queda siempre como sugerencia manual, nunca se lanza solo, ni con `--no-oscp-safe` — ver [CHANGELOG.md](../../CHANGELOG.md).

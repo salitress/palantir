@@ -6,6 +6,44 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.43.0] - 2026-12-26
+
+**OSCP-safe por defecto.** palantir deja de auto-explotar y de cosechar credenciales
+tras comprometer una máquina: por defecto solo **enumera** y prueba credenciales. El
+criterio es el de OffSec (*"automatic enumeration is allowed; automatic exploitation
+is not"*), no el de "solo lectura". El comportamiento automático clásico sigue a un
+flag de distancia: **`--no-oscp-safe`**.
+
+### Cambiado (comportamiento por defecto)
+- Nuevo flag maestro **`--no-oscp-safe`** (y el oculto `--oscp-safe`, no-op). Por
+  defecto `OSCP_SAFE` está ON. En cada caso de abajo palantir ahora **reporta el
+  hallazgo e imprime el comando exacto** para hacerlo a mano; con `--no-oscp-safe`
+  se vuelve a ejecutar automáticamente como antes.
+- **Volcado de credenciales tras un `(Pwn3d!)` por SMB** (`_dump_sam_lsa`): ya no
+  encadena `--sam`, `--lsa`, `-M lsassy`, `-M iis` ni los dos lotes de botín/postura
+  (gpp_autologin, eventlog_creds, veeam, keepass_discover, winscp/putty, printnightmare,
+  msol, bitlocker…).
+- **DCSync de la cuenta `krbtgt`**: no se ejecuta `secretsdump -just-dc-user krbtgt`;
+  en su lugar se sugiere el chequeo de solo lectura `nxc ldap -M daclread RIGHTS=DCSync`
+  y el `secretsdump` queda como paso manual.
+- **Scripts NSE que explotan** (lista nueva `SCRIPTS_EXPLOIT`, separada de
+  `SCRIPTS_AGGRESSIVE`): `http-shellshock`, `http-vuln-cve2017-5638` (Struts2),
+  `http-put`, `ftp-vsftpd-backdoor`, `ftp-proftpd-backdoor`, `ssl-heartbleed` ya no
+  corren por defecto. Los de solo detección (ms17-010, double-pulsar, MS15-034,
+  smtp-open-relay, ssl-poodle/ccs, ms12-020) siguen con `--aggressive`.
+- **Zerologon** (`nxc -M zerologon`): no se lanza por defecto (el módulo ejecuta el
+  bypass de autenticación de CVE-2020-1472); queda como comando sugerido.
+- **`nxc smb --shares`**: se pasa `--no-write-check` por defecto en NetExec 1.5.x
+  (sin él escribe un fichero de prueba en cada share); 1.6.0 ya es lectura por ACL.
+- Documentación es/en reescrita (`examen`/`exam`, `flags`, `notas`/`notes`,
+  `fases`/`phases`, `protocolos`/`protocols`, README): se retira el argumento viejo
+  de que el volcado SAM/LSA "no era explotación automatizada".
+
+### Pruebas
+- `--selftest`: nuevo bloque `_selftest_oscp_safe` (salto del volcado, `_shares_no_write`,
+  listas NSE separadas) + aserción de Zerologon omitido por defecto; los lotes de
+  regresión que comprueban el comportamiento clásico fijan `OSCP_SAFE=False`.
+
 ## [2.42.1] - 2026-12-26
 
 Arreglo de una prueba frágil del `--selftest`. **La herramienta no cambia**: nada

@@ -1152,8 +1152,60 @@ def _selftest_parsers():
         assert any(_needle in t for _s, t in _krb["findings"]), (_needle, _krb["findings"])
 
 
+def _selftest_oscp_safe():
+    """OSCP-safe ON por defecto: palantir NO auto-explota ni cosecha credenciales. Comprueba que, con
+    OSCP_SAFE=True (el valor por defecto), las rutas que cruzan a explotación/post-explotación se SALTAN
+    y dejan el comando manual, y que --no-oscp-safe (OSCP_SAFE=False) las vuelve a ejecutar."""
+    _prev = globals().get("OSCP_SAFE", True)
+    _real_rc = run_capture
+    _real_hwc = globals().get("_nxc_has_no_write_check")
+    try:
+        # 1) La lista de NSE que EXPLOTAN está separada de la de detección y no se solapan.
+        assert set(SCRIPTS_EXPLOIT) >= {"http-shellshock", "http-vuln-cve2017-5638", "http-put",
+                                        "ftp-vsftpd-backdoor", "ftp-proftpd-backdoor", "ssl-heartbleed"}, SCRIPTS_EXPLOIT
+        assert not (set(SCRIPTS_AGGRESSIVE) & set(SCRIPTS_EXPLOIT)), "detección y explotación no se solapan"
+        assert "smb-vuln-ms17-010" in SCRIPTS_AGGRESSIVE and "ssl-heartbleed" not in SCRIPTS_AGGRESSIVE
+
+        # 2) _shares_no_write: --no-write-check solo en OSCP-safe Y si el nxc instalado lo trae.
+        globals()["_nxc_has_no_write_check"] = lambda nxc: True
+        globals()["OSCP_SAFE"] = True
+        assert _shares_no_write("nxc") == ["--no-write-check"]
+        globals()["OSCP_SAFE"] = False
+        assert _shares_no_write("nxc") == []                       # --no-oscp-safe: deja que 1.5.x escriba
+        globals()["OSCP_SAFE"] = True
+        globals()["_nxc_has_no_write_check"] = lambda nxc: False   # nxc 1.6.0: ya es lectura por ACL
+        assert _shares_no_write("nxc") == []
+        globals()["_nxc_has_no_write_check"] = _real_hwc
+
+        # 3) _dump_sam_lsa: en OSCP-safe NO ejecuta NINGÚN volcado (ni un solo run_capture) y deja los
+        #    comandos (--sam/--lsa/-M lsassy) como paso manual + un hallazgo 'info' que lo explica.
+        _calls = []
+        globals()["run_capture"] = lambda *a, **k: (_calls.append(a), (0, ""))[1]
+        globals()["OSCP_SAFE"] = True
+        _r = {"findings": [], "steps": [], "next": [], "gaps": [], "missing": []}
+        _dump_sam_lsa(_r, "FAKE_NXC", "10.0.0.5", "adm", "Pw123!")
+        assert not _calls, f"en OSCP-safe no debe ejecutarse ningún volcado, pero hubo: {_calls}"
+        assert any(s == "info" and "OSCP-safe" in t for s, t in _r["findings"]), _r["findings"]
+        assert any("--sam" in n for n in _r["next"]) and any("-M lsassy" in n for n in _r["next"]), _r["next"]
+        assert any("FAKE_NXC smb 10.0.0.5 -u adm" in n for n in _r["next"]), _r["next"]   # comando manual bien formado
+        # (la credencial DEL OPERADOR sale en claro en el comando sugerido, como en todo el resto de la
+        #  herramienta, enmascarable con --hide-secrets — no se comprueba aquí su presencia/ausencia)
+        # con --no-oscp-safe SÍ ejecuta (al menos el --sam de arranque): el mock registra la llamada.
+        _calls.clear()
+        globals()["OSCP_SAFE"] = False
+        _r2 = {"findings": [], "steps": [], "next": [], "gaps": [], "missing": []}
+        _dump_sam_lsa(_r2, "FAKE_NXC", "10.0.0.5", "adm", "Pw123!")
+        assert _calls, "con --no-oscp-safe el volcado debe ejecutarse"
+    finally:
+        globals()["run_capture"] = _real_rc
+        globals()["_nxc_has_no_write_check"] = _real_hwc
+        globals()["OSCP_SAFE"] = _prev
+
+
 def _selftest_aud_smb():
     """Regresiones de la auditoría 2.39.2: lote smb."""
+    globals()["OSCP_SAFE"] = False   # estas regresiones comprueban el comportamiento CLÁSICO (zerologon,
+                                     # volcados, DCSync); un main() anterior del selftest pudo dejarlo en True.
     import contextlib
     import io
     import shlex
@@ -1407,6 +1459,15 @@ def _selftest_aud_smb():
     assert any("Zerologon" in g for g in res["gaps"]), res.get("gaps")
     res = _anon(_zl((0, "ZEROLOGON 10.0.0.5 445 H Attack failed. Target is probably patched.\n")), dc=True)
     assert not any("Zerologon" in g for g in res.get("gaps", [])), res.get("gaps")
+    # OSCP-safe (por defecto): aunque el mock diga VULNERABLE, el check NO se ejecuta (nxc lanza el
+    # bypass de auth del CVE), no se afirma nada crítico y se deja el comando como paso manual.
+    globals()["OSCP_SAFE"] = True
+    try:
+        res = _anon(_zl((0, "ZEROLOGON 10.0.0.5 445 H VULNERABLE\n")), dc=True)
+    finally:
+        globals()["OSCP_SAFE"] = False
+    assert any("OSCP-safe" in n and "zerologon" in n for n in res["next"]), res["next"]
+    assert not any(s == "critica" and "Zerologon" in t for s, t in res["findings"]), res["findings"]
 
     # RARO-20: con NTLM desactivado no se sugiere una orden sin -k
     def _nontlm(cmd, timeout=None, **kw):
@@ -1466,6 +1527,7 @@ def _selftest_aud_smb():
 
 def _selftest_aud_nxc():
     """Regresiones de la auditoría 2.39.2: lote nxc."""
+    globals()["OSCP_SAFE"] = False   # comportamiento clásico (ver nota en _selftest_aud_smb)
     import contextlib
     import io
 
@@ -3296,6 +3358,7 @@ def _selftest_aud_servicios():
 
 def _selftest_aud_creds():
     """Regresiones de la auditoría 2.39.2: lote creds."""
+    globals()["OSCP_SAFE"] = False   # comportamiento clásico (ver nota en _selftest_aud_smb)
     import contextlib as _ctx
     import io as _io
     import tempfile
@@ -3860,6 +3923,7 @@ def _selftest_aud_resume():
 
 def _selftest_aud_nucleo():
     """Regresiones de la auditoría 2.39.2: lote nucleo."""
+    globals()["OSCP_SAFE"] = False   # comportamiento clásico (ver nota en _selftest_aud_smb)
     import contextlib
     import io
     import json
@@ -4145,6 +4209,15 @@ def _selftest_aud_nucleo():
 
 def _selftest_impl():
     import tempfile
+
+    # OSCP-safe va ON por defecto (palantir no auto-explota ni cosecha credenciales). La MAYORÍA de
+    # los tests de abajo ejercitan precisamente esas rutas (volcado SAM/LSA/lsassy tras Pwn3d!, DCSync
+    # de krbtgt, comprobación de Zerologon, write-check de --shares): son el comportamiento CLÁSICO,
+    # el de --no-oscp-safe. Se pone el flag en False para todo el selftest (el namespace es el de
+    # palantir.py, ver cabecera) y los bloques que comprueban el SALTO por OSCP-safe lo ponen True a
+    # mano y lo restauran. Sin esto, cada llamada directa a _dump_sam_lsa/zerologon/DCSync saldría por
+    # el early-return de OSCP-safe y reventarían ~20 asserts que esperan la ejecución.
+    globals()["OSCP_SAFE"] = False
 
     def _nxl(mod, msg, proto_port="445", host="DC01"):
         """Línea con el formato REAL del logger de nxc (nxc/logger.py v1.5.1): nombre del módulo en
@@ -18752,6 +18825,7 @@ def _selftest_impl():
     _selftest_servicios()
     _selftest_informe()
     _selftest_parsers()
+    _selftest_oscp_safe()
     _selftest_aud_smb()
     _selftest_aud_nxc()
     _selftest_aud_ldap()

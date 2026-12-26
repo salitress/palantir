@@ -15,7 +15,7 @@
 Le das una IP y te devuelve puertos, servicios, enumeración por protocolo, exploits conocidos y superficie web, con un informe que dice por dónde empezar.
 
 - **Enseña lo que hace:** imprime cada comando con su porqué.
-- **No explota nada por su cuenta:** el siguiente paso te lo deja escrito, listo para copiar.
+- **No explota nada por su cuenta:** el siguiente paso te lo deja escrito, listo para copiar. Es *OSCP-safe* por defecto; `--no-oscp-safe` recupera la post-explotación automática clásica (volcado de credenciales tras un `(Pwn3d!)`, DCSync de `krbtgt`, scripts NSE que explotan y comprobación de Zerologon).
 - **Un solo fichero en Python**, sin dependencias. Solo necesita `nmap`; el resto de herramientas las usa si las tienes.
 
 ![Informe HTML de palantir: barra lateral, tarjetas de resumen y Quick wins con el comando listo para copiar](img/report-overview.png)
@@ -116,7 +116,7 @@ El índice se convierte en un menú y las tarjetas se recolocan.
 ### 2. Identifica los servicios
 
 - Saca versiones y lanza una selección de scripts seguros de `nmap`.
-- Después lanza aparte los scripts `vuln`, que buscan fallos conocidos. Nunca los de denegación de servicio. Se quitan con `--no-aggressive`.
+- Después lanza aparte los scripts `vuln`, que buscan fallos conocidos. Nunca los de denegación de servicio y, salvo con `--no-oscp-safe`, tampoco los que explotan el fallo. Se quitan con `--no-aggressive`.
 - Pregunta por su cuenta a cada puerto, por si `nmap` lo dejó como desconocido.
 
 ### 3. Enumera cada protocolo
@@ -251,16 +251,17 @@ Más detalle, en [pivoting](docs/es/pivoting.md).
 
 | Cuándo | Qué |
 |---|---|
-| **Lo hace solo** | Escanear (también con los scripts `vuln` de `nmap`), enumerar en modo lectura, probar una vez las cuentas de fábrica, buscar exploits por versión y hacer fuzzing web. |
-| **Solo si lo pides** | `--spray`, cruzar listas con `-U` y `-P`, `--nuclei`, `--lfi`, `--odat-brute`, `--nikto`, `--cms-scan`, `--crawl` y `--cve`. |
-| **Nunca lo hace** | Lanzar un exploit, suplantar a un usuario, pedir certificados o volcar el dominio entero. Te deja el comando y decides tú. |
+| **Lo hace solo** | Escanear (también con los scripts `vuln` de `nmap` que solo detectan), enumerar en modo lectura, probar una vez las cuentas de fábrica, buscar exploits por versión y hacer fuzzing web. |
+| **Solo si lo pides** | `--spray`, cruzar listas con `-U` y `-P`, `--nuclei`, `--lfi`, `--odat-brute`, `--nikto`, `--cms-scan`, `--crawl`, `--cve` y `--no-oscp-safe`. |
+| **No lo hace por defecto** | Volcar credenciales tras un `(Pwn3d!)`, hacer DCSync de `krbtgt`, lanzar los NSE que explotan ni comprobar Zerologon: solo con `--no-oscp-safe`. |
+| **Nunca lo hace** | Suplantar a un usuario, pedir certificados o volcar el dominio entero. Te deja el comando y decides tú. |
 
 Cosas que conviene saber antes:
 
 - **`--nuclei`:** algunas plantillas de la comunidad llegan a ejecutar la prueba de concepto. Revísalas o no lo uses.
 - **`--lfi`:** es el único sondeo del crawl que manda un payload (`?param=/etc/passwd`). Sin él, los candidatos a LFI vistos en un `.js` solo se listan como NO comprobados, con el `curl` listo.
 - **`--odat-brute`:** prueba la lista entera de cuentas por defecto de Oracle (`odat passwordguesser`). El descubrimiento del SID sí corre siempre; esto va aparte por ruido/tiempo.
-- **Con una credencial tuya con permisos altos**, sí lee secretos que esa cuenta ya puede ver, como las contraseñas guardadas en la máquina. Si la cuenta puede replicar el dominio, lee un único hash (`krbtgt`), nunca todos.
+- **Con una credencial de administrador** (`(Pwn3d!)` por SMB) no vuelca SAM, LSA ni la memoria de lsass, y tampoco replica `krbtgt`: deja el hallazgo y los comandos. Con `--no-oscp-safe` lo hace solo (nunca el dominio entero).
 - **En tu propio equipo** puede ajustar `/etc/krb5.conf` (con copia de seguridad) y el reloj, porque Kerberos lo necesita.
 
 Los casos límite, uno a uno, están en [examen](docs/es/examen.md). Comprueba siempre las normas vigentes.

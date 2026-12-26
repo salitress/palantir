@@ -17,7 +17,8 @@
 | Flag | What it does |
 |---|---|
 | `--top` | Top-1000 ports only in phase 1 (faster). |
-| `--aggressive` / `--no-aggressive` | A 2nd nmap run with `vuln`/backdoor scripts **and** deep footprinting (`enum4linux-ng`, `onesixtyone`). **ON by default**; `--no-aggressive` disables it (faster/quieter). |
+| `--aggressive` / `--no-aggressive` | A 2nd nmap run with `vuln`/backdoor scripts (detection only; see `--no-oscp-safe`) **and** deep footprinting (`enum4linux-ng`, `onesixtyone`). **ON by default**; `--no-aggressive` disables it (faster/quieter). |
+| `--no-oscp-safe` | Turns off **OSCP-safe** mode (on by default) and goes back to doing automatically: the credential dump after a `(Pwn3d!)` over SMB (`--sam`, `--lsa`, `-M lsassy`, `-M iis` and the loot/posture batches); the `krbtgt` DCSync; the NSE scripts that exploit (`http-shellshock`, `http-vuln-cve2017-5638`, `http-put`, `ftp-vsftpd-backdoor`, `ftp-proftpd-backdoor`, `ssl-heartbleed`); the Zerologon check; and the probe write of `nxc smb --shares` (NetExec 1.5.x). See [exam use](exam.md). |
 | `--udp` / `--no-udp` | UDP sweep of the key ports (SNMP, IPMI...). **ON by default as root**; `--no-udp` disables it. |
 | `--stealth` | nmap `-T2 -f`; ffuf with fewer threads, a delay, and a normal UA. Much slower. |
 | `--source-port PORT` | Source port for nmap and the manual banner grabbing (port-based evasion like `53`/DNS). |
