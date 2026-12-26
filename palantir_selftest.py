@@ -18180,6 +18180,12 @@ def _selftest_impl():
         except OSError:
             return False
 
+    def _espera(cond, s=5.0):
+        end = time.monotonic() + s
+        while not cond() and time.monotonic() < end:
+            time.sleep(0.01)
+        return cond()
+
     def _web_lab(scripts, timeout=None, serial=False, resume=False, td=None, grace=1.0, during=None, status=200, seeds=None,
                  ports=(80,), cms="WordPress[6.4]", hay=None):
         """Corre `scripts` ({herramienta: cuerpo sh}) contra webs de mentira → (footprint del primer puerto, _WebScans,
@@ -18276,7 +18282,9 @@ def _selftest_impl():
                                timeout=0.3)
     assert any("Nikto 80: 2 ítem(s)" in t for _s, t in _tf["findings"]), _tf["findings"]
     assert any("Nikto 80: PARCIAL (cortado a los 0.3 s)" in t for _s, t in _tf["findings"]) and len(_web_gaps(_tf)) == 1
-    assert not _alive((_tdir / "hijo").read_text().strip()) and not (_tdir / "nikto_80.log.done").exists()
+    # el hijo huérfano recibe la señal del grupo, pero tarda un instante en morir: se espera a ello con tope
+    # (antes se comprobaba al momento → carrera que ponía la CI en rojo de vez en cuando, no un fallo de palantir)
+    assert _espera(lambda: not _alive((_tdir / "hijo").read_text().strip())) and not (_tdir / "nikto_80.log.done").exists()
 
     # Ctrl-C esperando a los escáneres: los corta (aunque ignoren SIGINT), conserva lo suyo y el run sigue;
     # el segundo aborta. Van en otra sesión: el Ctrl-C del terminal que corta ffuf no les llega.
@@ -18336,11 +18344,6 @@ def _selftest_impl():
         except OSError:
             return "-"
 
-    def _espera(cond, s=5.0):
-        end = time.monotonic() + s
-        while not cond() and time.monotonic() < end:
-            time.sleep(0.01)
-        return cond()
     import warnings
     if Path("/proc/self/stat").exists():
         _sigs = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGTSTP)

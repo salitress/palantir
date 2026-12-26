@@ -6,6 +6,20 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.42.1] - 2026-12-26
+
+Arreglo de una prueba frágil del `--selftest`. **La herramienta no cambia**: nada
+de lo que palantir hace contra un objetivo se toca.
+
+### Corregido
+- **`--selftest`**: la prueba del corte por timeout de los escáneres web
+  comprobaba al instante que el proceso hijo huérfano (un `sleep` que el script de
+  escáner deja colgando) ya estaba muerto. El hijo recibe la señal del grupo pero
+  tarda un instante en morir, así que bajo carga la comprobación fallaba a veces y
+  ponía la CI en rojo en el job de empaquetado (no en el resto). Ahora se espera a
+  que muera con un tope de 5 s (el mismo patrón `_espera` que ya usaban las otras
+  pruebas de señales). Sin cambios en `palantir.py` salvo el número de versión.
+
 ## [2.42.0] - 2026-12-25
 
 Compatibilidad con **NetExec 1.6.0** sin dejar de funcionar con 1.5.1 (la que
