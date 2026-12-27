@@ -58,6 +58,8 @@ That same phase 5d, with `certipy` installed and the AD domain already resolved,
 
 `version.bind`, `dig axfr` (zone transfer) + `dig any` for every discovered domain or one passed with `--vhost`. If a domain is known (discovered, or via `--vhost`/hostname): **WHOIS** (registrar/creation-expiry dates/name servers), **Certificate Transparency** via `crt.sh` (real subdomains confirmed by an issued certificate, never guessed) and **passive DNS** via hackertarget.com (public, unauthenticated API: subdomains with a seen DNS record, even if they never had HTTPS — complements `crt.sh`) — both sources feed phase 7's vhost fuzzing before the big wordlist.
 
+A subdomain doesn't necessarily belong to **this** machine: only the ones pointing at the target go to `/etc/hosts` with its IP. Those resolving to another IP are listed with theirs, and the ones seen only in public sources wait until phase 7 confirms them.
+
 Also reads the domain's `_dmarc.<domain>` TXT record: an absent record or `p=none` flags the domain as **spoofable** (with an authorized `swaks` PoC), `p=quarantine` is informational, `p=reject` is clean.
 
 ## Kerberos (88)
@@ -99,9 +101,11 @@ A quick recon pass: `whatweb` (fingerprint) + NSE headers + **`wafw00f`** (WAF d
 
 Also read-only, a handful of extra GETs: **OpenAPI/Swagger** spec discovery; **`.svn`/`.hg`/`.DS_Store`** VCS exposure with content confirmation; a reflected-**Origin CORS** check (sends an attacker `Origin` header, flags it if it's echoed back); a **favicon hash** (pure MurmurHash3, no `mmh3` dependency — Shodan-style, for infrastructure pivoting); **GraphQL** endpoint detection with an introspection hint; and passive **JWT** detection (flags `alg:none`/`HS*` tokens in the body or `Set-Cookie`, each with its own `jwt_tool` command).
 
+From **`robots.txt`** it requests every path (on the root site and on each vhost) and shows the ones that answer. If it's the stock WordPress, Joomla or Drupal file, only the paths someone added.
+
 **Missing security headers**: HSTS (only over https), X-Content-Type-Options, Content-Security-Policy, and X-Frame-Options **or** CSP with `frame-ancestors` (either counts — it's only a finding if both are missing, i.e. clickjacking is actually possible). Anything that **writes** to the target (`davtest`) stays a suggestion.
 
-`nikto` also stays a suggestion **unless you pass `--nikto`** (opt-in: a full vuln/config scan, several minutes per service — with the flag it actually runs, without its default-password guessing or its PUT/DELETE test, and its item count and the most interesting items become findings). If `whatweb` detected **WordPress**, **Joomla** or **Drupal**, `--cms-scan` (opt-in, same time cost) runs `wpscan`/`joomscan`/`droopescan`: version, vulnerable plugins/themes/modules, enumerated users, and on WordPress the reachable `wp-config.php` backups and database dumps.
+`nikto` also stays a suggestion **unless you pass `--nikto`** (opt-in: a full vuln/config scan, several minutes per service — with the flag it actually runs, without its default-password guessing or its PUT/DELETE test, and its item count and the most interesting items become findings). If `whatweb` detected **WordPress**, **Joomla** or **Drupal**, `--cms-scan` (opt-in, same time cost) runs `wpscan`/`joomscan`/`droopescan`: version, vulnerable plugins/themes/modules, enumerated users, and on WordPress the reachable `wp-config.php` backups and database dumps. A CMS living under a directory `ffuf` found (`/blog/`, `/wordpress/`…) is detected too: it becomes a finding with its command and, with `--cms-scan`, it gets scanned.
 
 For **any other product `whatweb` recognizes with its own signature** (Jenkins, Grafana, Tomcat, phpMyAdmin, Webmin...), it's left as a **manual suggestion** to check [DefaultCreds-cheat-sheet](https://github.com/ihebski/DefaultCreds-cheat-sheet) — palantir only points you to the tool, it doesn't run the lookup for you.
 

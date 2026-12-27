@@ -58,6 +58,8 @@ Esa misma Fase 5d, con `certipy` instalado y el dominio AD ya resuelto, lanza ad
 
 `version.bind`, y `dig axfr` (transferencia de zona) + `dig any` por cada dominio descubierto o pasado con `--vhost`. Si hay un dominio (descubierto o `--vhost`/hostname): **WHOIS** (registrador/fechas de creación-expiración/name servers), **Certificate Transparency** vía `crt.sh` (subdominios reales confirmados por certificado, no adivinados) y **DNS pasivo** vía hackertarget.com (API pública sin auth: subdominios con registro DNS visto, aunque nunca hayan tenido HTTPS — complementa a `crt.sh`) — ambas fuentes alimentan la Fase 7 de vhost ANTES del diccionario grande.
 
+Un subdominio no es necesariamente de **esta** máquina: a `/etc/hosts` solo van, con la IP del objetivo, los que apuntan a él. Los que resuelven a otra IP se listan con la suya, y los vistos solo en fuentes públicas esperan a que la Fase 7 los confirme.
+
 También lee el TXT `_dmarc.<dominio>`: un registro ausente o `p=none` marca el dominio como **spoofable** (con PoC autorizada de `swaks`), `p=quarantine` es informativo, `p=reject` está limpio.
 
 ## Kerberos (88)
@@ -99,9 +101,11 @@ Mini-recon: `whatweb` (fingerprint) + cabeceras NSE + **`wafw00f`** (detecta WAF
 
 También de solo lectura, un puñado de GETs extra: descubrimiento de spec **OpenAPI/Swagger**; exposición de **`.svn`/`.hg`/`.DS_Store`** con confirmación por contenido; chequeo de **CORS** por reflejo de `Origin` (manda un `Origin` atacante, marca si lo refleja); **hash de favicon** (MurmurHash3 propio, sin dependencia de `mmh3` — estilo Shodan, para pivotar infraestructura); detección de **GraphQL** con pista de introspección; y detección pasiva de **JWT** (marca tokens `alg:none`/`HS*` en el cuerpo o `Set-Cookie`, cada uno con su comando `jwt_tool`).
 
+De **`robots.txt`** pide cada ruta (en la raíz y en cada vhost) y enseña las que responden. Si es el de fábrica de WordPress, Joomla o Drupal, solo las que alguien ha añadido.
+
 **Cabeceras de seguridad ausentes**: HSTS (solo si es https), X-Content-Type-Options, Content-Security-Policy, y X-Frame-Options **o** CSP con `frame-ancestors`. Acciones que **escriben** en el objetivo (`davtest`) quedan como sugerencia. `nikto` también queda como sugerencia **salvo que pases `--nikto`** (opt-in; sin su prueba de contraseñas por defecto ni la de PUT/DELETE, que se sugieren a mano).
 
-Si `whatweb` detectó **WordPress**, **Joomla** o **Drupal**, `--cms-scan` (opt-in) lanza `wpscan`/`joomscan`/`droopescan` (en WordPress, también los backups de `wp-config.php` y los volcados de la base de datos accesibles). Para **cualquier otro producto que `whatweb` reconozca con firma propia** (Jenkins, Grafana, Tomcat, phpMyAdmin, Webmin…), queda como **sugerencia manual** mirar si tiene una credencial de fábrica conocida en [DefaultCreds-cheat-sheet](https://github.com/ihebski/DefaultCreds-cheat-sheet).
+Si `whatweb` detectó **WordPress**, **Joomla** o **Drupal**, `--cms-scan` (opt-in) lanza `wpscan`/`joomscan`/`droopescan` (en WordPress, también los backups de `wp-config.php` y los volcados de la base de datos accesibles). Si el CMS cuelga de un directorio que ha encontrado `ffuf` (`/blog/`, `/wordpress/`…), también se detecta: queda como hallazgo con su comando y, con `--cms-scan`, se escanea. Para **cualquier otro producto que `whatweb` reconozca con firma propia** (Jenkins, Grafana, Tomcat, phpMyAdmin, Webmin…), queda como **sugerencia manual** mirar si tiene una credencial de fábrica conocida en [DefaultCreds-cheat-sheet](https://github.com/ihebski/DefaultCreds-cheat-sheet).
 
 **`--crawl`** (opt-in) lanza `katana` y, sobre las páginas/forms que encuentra, marca **candidatos SSTI/SSRF** por nombre de parámetro (con receta de detección/polyglot u OOB+metadata), JWTs dentro de JS crawleado, parámetros ocultos vía `arjun`/`paramspider`, y pistas de cache poisoning/request smuggling/WebSocket (CSWSH) según cabeceras/stack. **`--nuclei`** (opt-in) lanza `nuclei`, filtrado a severidad `low+`.
 

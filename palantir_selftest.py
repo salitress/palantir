@@ -1830,6 +1830,180 @@ def _selftest_aud_nxc():
     # fin del lote nxc
 
 
+def _selftest_aud_v235():
+    """2.47.0: lo que quedaba en pie de la auditoría de la 2.35.2."""
+    import io
+
+    @contextlib.contextmanager
+    def _patched(**fakes):
+        saved = {k: globals()[k] for k in fakes}
+        globals().update(fakes)
+        try:
+            yield
+        finally:
+            globals().update(saved)
+
+    # relleno del dominio: ni dentro de otra palabra, ni en el dominio NIS, ni en la prosa
+    fp = [{"next": ["ypcat -d DOMINIO_NIS -h 10.0.0.1 passwd.byname", "dig axfr SUBZONA.DOMINIO @10.0.0.1",
+                    "GetNPUsers.py DOMINIO/ -no-pass   # cuentas de DOMINIO, no del SUBDOMINIO",
+                    "certipy req -u 'a@<DOMINIO>' -d DOMINIO"]}]
+    _fill_domain_placeholder(fp, "x\\1.htb")       # el dominio es un literal, no una plantilla de regex
+    assert fp[0]["next"] == ["ypcat -d DOMINIO_NIS -h 10.0.0.1 passwd.byname", "dig axfr SUBZONA.x\\1.htb @10.0.0.1",
+                             "GetNPUsers.py x\\1.htb/ -no-pass   # cuentas de DOMINIO, no del SUBDOMINIO",
+                             "certipy req -u 'a@x\\1.htb' -d x\\1.htb"], fp
+
+    # --jobs: el reintento con -sT de un objetivo no cambia el tipo de escaneo de otro que va a medias
+    old = getattr(_TLS, "connect", None)
+    try:
+        with _patched(CONNECT=False, is_root=lambda: True):
+            _TLS.connect = False
+            seen = []
+
+            def _sibling():
+                _TLS.connect = True
+                seen.append(scan_type())
+            th = threading.Thread(target=_sibling)
+            th.start()
+            th.join()
+            assert seen == ["-sT"] and scan_type() == "-sS"
+            assert "SYN" in str(_scan_meta_footprint("10.0.0.1")["findings"])
+        # y un objetivo mudo no pasa a los siguientes a -sT: solo si el -sT encuentra lo que el SYN no vio
+        for second, want in (([], False), ([22], True)):
+            answers = iter([[], second, []])
+
+            def _stop(*_a, **_k):
+                raise KeyboardInterrupt
+            with tempfile.TemporaryDirectory() as td, _patched(
+                    CONNECT=False, is_root=lambda: True, fast_ports=lambda *a, _it=answers, **k: next(_it), deep_scan=_stop):
+                args = _build_argparser().parse_args(["10.0.0.1", "--outdir", td, "--no-udp"])
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        run_one("10.0.0.1", "", args)
+                    except KeyboardInterrupt:
+                        pass
+                assert CONNECT is want, (second, CONNECT)
+    finally:
+        _TLS.connect = old
+
+    # subdominios: solo hostnames del dominio, y a /etc/hosts solo los que son de ESTE equipo
+    junk = ["Error: no certificates found for corp.local", "otra-empresa.com", "*.mail.corp.local", "admin@corp.local",
+            "evilcorp.local", "CORP.local", "a b.corp.local", "x;id.corp.local"]
+    assert _names_under(junk, "corp.local") == ["corp.local", "mail.corp.local"]
+    with _patched(have=lambda n: True, run_capture=lambda *a, **k: (1, ""), fuzz_subdomains=lambda *a, **k: [
+            {"host": "dc01.corp.local", "ips": ["10.0.0.5"]}, {"host": "web01.corp.local", "ips": ["10.0.0.7"]}]):
+        act = fp_subdomains_active("10.0.0.5", ["corp.local"], None, __file__)
+    assert act["host_ips"] == {"dc01.corp.local": ["10.0.0.5"], "web01.corp.local": ["10.0.0.7"]}
+    zone = ["trick.htb. 604800 IN SOA trick.htb. root.trick.htb. 5 604800 86400 2419200 604800",
+            "preprod.trick.htb.\t604800\tIN\tCNAME\ttrick.htb.", "trick.htb. 604800 IN A 127.0.0.1",
+            "mail1.trick.htb. 604800 IN A 10.0.0.9", "v6.trick.htb. IN AAAA ::1"]
+    assert _dns_zone_ips(zone) == [("trick.htb", "127.0.0.1"), ("mail1.trick.htb", "10.0.0.9"), ("v6.trick.htb", "::1")]
+    text = "\n".join(zone + [zone[0]])
+    res = _fp("dns", "DNS", [53])
+    with _patched(run_capture=lambda cmd, *a, **k: (0, text) if cmd[1] == "axfr" and cmd[2] == "trick.htb" else (9, "")):
+        assert _dns_axfr_against(res, "trick.htb", "10.0.0.5", [])
+    here, other = _split_by_host("10.0.0.5", res["active_subdomains"], res["host_ips"])
+    assert here == ["preprod.trick.htb", "v6.trick.htb"] and other == {"mail1.trick.htb": ["10.0.0.9"]}, (here, other)
+    # visto solo en un certificado: no se sabe de quién es, salvo que el propio objetivo ya lo haya dicho
+    assert _split_by_host("10.0.0.5", ["a.x.htb", "b.x.htb"], {}, known=["b.x.htb"]) == (["b.x.htb"], {"a.x.htb": []})
+
+    # robots.txt de la raíz (antes solo el de los vhosts), sin lo que traen de fábrica los CMS
+    joomla = "".join(f"Disallow: /{d}/\n" for d in ("administrator", "api", "bin", "cache", "cli", "components", "includes",
+                                                    "installation", "language", "layouts", "libraries", "logs", "modules",
+                                                    "plugins", "tmp"))
+    assert _robots_custom(joomla) == ([], "Joomla") and _robots_custom(joomla + "Disallow: /copia/") == (["/copia/"], "Joomla")
+    assert _robots_custom("Disallow: /logs/\nDisallow: /*.bak$\nDisallow: /tmp/x$\nAllow: /") == (["/logs/"], "")
+    site = {"robots.txt": (200, "Disallow: /viejo/\nDisallow: /nada\nDisallow: /cerrado\nAllow: /pub\n"),
+            "viejo/": (200, "panel"), "cerrado": (403, "x"), "pub": (200, "publico")}
+    asked = []
+
+    def _get(url, **k):
+        asked.append((url, k.get("host")))
+        st, body = site.get(url.split("/", 3)[3], (404, "no"))
+        return st, {}, body
+    for host in (None, "v.htb"):
+        res = _fp("web", "Web", [80])
+        with _patched(_http_get=_get):
+            _robots_probe(res, "http://10.0.0.1:80/", host)
+        who = host or "Web 80: "
+        assert res["findings"] == [("alta", f"{who}/viejo/ (vía robots.txt) responde 200: panel"),
+                                   ("info", f"{who}/pub (vía robots.txt) responde 200: publico")], res["findings"]
+        nx = [n for n in res["next"] if "status" in n]
+        assert len(nx) == 1 and "/cerrado" in nx[0] and ("Host: v.htb" in nx[0]) == bool(host), nx
+        assert all(h == host for _u, h in asked), asked
+        asked.clear()
+
+    # CMS colgado de un directorio: del HTML sale DÓNDE, y su página de login lo confirma
+    wp = '<link href="http:\\/\\/blog.x.htb\\/blog\\/wp-includes\\/a.css">'
+    site = {"": (200, "nada"), "blog/": (200, wp), "blog/wp-login.php": (200, '<input id="user_login">'),
+            "old/": (200, '<img src="https://otro.example/blog2/wp-content/a.png">'),
+            "portal/": (200, '<script src="/portal/media/system/js/core.js">'),
+            "portal/administrator/": (200, '<input name="option" value="com_login">'),
+            "d/": (200, "<link href='/d/core/themes/x.css'>"), "d/user/login": (200, '<form id="user-login-form">')}
+    with _patched(_http_get=_get):
+        assert _cms_in_dirs("http://10.0.0.1:80/", ["blog", "old", "portal", "d"]) == [
+            ("wordpress", "/blog/"), ("joomla", "/portal/"), ("drupal", "/d/")]
+        site[""] = (200, '<link href="/wp-content/x.css">')      # en la raíz lo ve whatweb: aquí no se repite
+        assert _cms_in_dirs("http://10.0.0.1:80/", []) == []
+    hits = [{"path": "zeta", "status": 301, "redir": "http://x/zeta/"}, {"path": "css", "status": 301, "redir": "/css/"},
+            {"path": "blog", "status": 301, "redir": "/blog/"}, {"path": "a.php", "status": 200}, {"path": "b/c/", "status": 200},
+            {"path": "login", "status": 302, "redir": "/otra/"}, {"path": "app/", "status": 200}]
+    assert _cms_dirs_to_try(hits) == ["blog", "app", "zeta"], _cms_dirs_to_try(hits)
+
+    class _Queue:
+        def __init__(self):
+            self.jobs = []
+
+        def log_of(self, *a):
+            pass
+
+        def add(self, tool, port, url, fn, seeds=()):
+            self.jobs.append((tool, port, url))
+    found = [("wordpress", "/blog/"), ("wordpress", "/blog2/"), ("joomla", "/portal/")]
+    for what, bins, want, missing in (("", ("wpscan",), [("wpscan", 80, "http://x:80/blog/")], ["joomscan"]),
+                                      ("WordPress[6.6]", ("wpscan", "joomscan"), [("joomscan", 80, "http://x:80/portal/")], [])):
+        q, res = _Queue(), _fp("web", "Web", [80])
+        with _patched(have=lambda n, b=bins: n in b):
+            _queue_cms_dirs(q, {"port": 80}, "http://x:80", found, what, res)
+        assert q.jobs == want and res["missing"] == missing, (q.jobs, res["missing"])
+
+    # nuclei: qué casó y qué sacó (dos aciertos de la misma plantilla salían como dos líneas iguales)
+    rows = [{"template-id": "tech", "matcher-name": m, "info": {"name": "T", "severity": "info"}, "matched-at": "http://x/",
+             "extracted-results": e} for m, e in (("php", ["8.1.2"]), ("nginx", None))]
+
+    class _Job:
+        fp, url, port, seeds = _fp("web", "", [80]), "http://x:80/", 80, []
+        scans = _WebScans(Path("/tmp"), serial=True)
+
+        def scan(self, cmd, timeout, report, note):
+            report(self.fp, 0, "\n".join(json.dumps(r) for r in rows), "")
+            return "", ""
+    for show, tail in ((True, " → 8.1.2"), (False, " → ***")):
+        _Job.fp = _fp("web", "", [80])
+        with _patched(SHOW_SECRETS=show):
+            _fp_web_nuclei(_Job())
+        got = [t for _s, t in _Job.fp["findings"]][1:]
+        assert got == [f"Nuclei 80: [info] tech:{m} — T (http://x/)" + x for m, x in (("nginx", ""), ("php", tail))] or \
+            got == [f"Nuclei 80: [info] tech:{m} — T (http://x/)" + x for m, x in (("php", tail), ("nginx", ""))], got
+
+    # botín: un JSON o XML en una sola línea también se mira; un bundle de JavaScript, no
+    pad = "a" * 400
+    for line, val in (('{"c":"Server=s;User Id=sa;Password=Inventada2025!;","x":"' + pad + '"}', "Inventada2025!"),
+                      ('{"x":"' + pad + '","smtp":{"password": "Inventada-9"}}', "Inventada-9"),
+                      ('<u password="Inventada1" x="' + pad + '">', "Inventada1"),
+                      ("<P><Password><Value>SW52</Value></Password>" + pad + "</P>", "SW52")):
+        hit = _loot_grep(line)
+        assert hit and val in hit[0][1] and len(hit[0][1]) < 200, (line[:60], hit)
+    for line in ('{"password":"Password","token":"string","x":"' + pad + '"}', '{"secret":"${DB}","pwd":"********","x":"' + pad + '"}',
+                 "var a={INVALID_TOKEN:\"invalid-token\",password:t,all:function(){}};" + pad):
+        assert _loot_grep(line) == [], line[:60]
+    js = '{"idToken":"pendingCredential","x":"' + pad + '"}'
+    assert _LOOT_BUNDLE_RE.search("web/app.min.js") and not _LOOT_BUNDLE_RE.search("app.json") and _loot_grep(js, long_lines=False) == []
+
+    # --spray: una coma de la contraseña se escapa; antes eran dos contraseñas y dos intentos por cuenta
+    assert _split_spray("Hola\\,2025!,Otra1") == ["Hola,2025!", "Otra1"] and _split_spray("a,,b,") == ["a", "b"]
+    assert _split_spray("") == _split_spray(None) == _split_spray(",") == []
+
+
 def _selftest_snmp():
     """2.46.0: redes, discos y SNMPv3. Las salidas están copiadas de un snmpd 5.9.4 real de laboratorio."""
     saved = {n: globals()[n] for n in ("run_capture", "have", "SNMP_WORDLIST", "_commands_log")}
@@ -4016,6 +4190,20 @@ def _selftest_aud_creds():
 
             def _cut5d(*a, **k):
                 raise KeyboardInterrupt
+
+            # /etc/hosts: solo los nombres de este objetivo, no los que el DNS sitúa en otro ni los de un certificado
+            pinned: list = []
+            seen = {"proto": "dns", "title": "DNS", "ports": [53], "findings": [], "next": [], "missing": [], "steps": [],
+                    "ctlog_subdomains": ["old.lab.exam"], "active_subdomains": ["web02.lab.exam", "web01.lab.exam"],
+                    "host_ips": {"web02.lab.exam": ["10.0.0.7"], "web01.lab.exam": ["10.0.0.9"]}}
+            smb_fp = {"proto": "smb", "title": "SMB", "ports": [445], "findings": [], "next": [], "missing": [],
+                      "steps": [{"cmd": "nxc smb", "ok": True, "note": "", "output": "(name:WEB01) (domain:lab.exam)"}]}
+            for argv, extra in (([], []), (["--vhost-names", "old.lab.exam"], ["old.lab.exam"])):
+                pinned.clear()
+                _run(["-o", td] + argv, footprint_services=lambda *a, **k: ([dict(smb_fp), dict(seen)], {}),
+                     maybe_add_hosts=lambda i, names, a: pinned.append((i, list(names))),
+                     _make_hostname_symlinks=lambda o, f, names: pinned.append((f, list(names))))
+                assert pinned[:2] == [("10.0.0.9", ["lab.exam"] + extra + ["web01.lab.exam"])] * 2, pinned
 
             _run(["-o", td], creds_check=_default, provided_creds_check=_cut5d)
             got5d: dict = {}
@@ -12346,6 +12534,8 @@ def _selftest_impl():
     try:
         _wfres, _wfww = fp_web_fast("10.0.0.1", {"port": 80, "name": "http", "tunnel": "",
                                      "product": "", "version": "", "extrainfo": "", "scripts": {}}, [], {}, False)
+        _wfpub, _ = fp_web_fast("1.1.1.1", {"port": 80, "name": "http", "tunnel": "",
+                                "product": "", "version": "", "extrainfo": "", "scripts": {}}, [], {}, False)
     finally:
         globals()["have"], globals()["run_capture"], globals()["_http_get"], globals()["_nse_for"] = (
             _real_have_wf, _real_rc_wf, _real_hget_wf, _real_nse_wf)
@@ -12354,7 +12544,8 @@ def _selftest_impl():
     assert any("API doc expuesta" in t and "openapi.json" in t for t in _wft), _wft            # W1
     assert any(_s == "alta" and "CORS" in t for _s, t in _wfres["findings"]), _wft             # W3 (reflejo+creds)
     assert any("favicon hash" in t for t in _wft), _wft                                        # W4
-    assert any("shodan search http.favicon.hash" in n for n in _wfres["next"]), _wfres["next"]  # W4 pivot
+    assert any("shodan search http.favicon.hash" in n for n in _wfpub["next"]), _wfpub["next"]  # W4 pivot
+    assert not any("shodan search" in n for n in _wfres["next"]), _wfres["next"]                # IP privada: no
     assert any("GraphQL" in t for t in _wft), _wft                                             # W6
     # W6: introspección PROFUNDA (queryType/mutationType + fields) y graphql-cop (funciona sin introspección)
     _gq_key = next(t for t in _wft if "GraphQL" in t)
@@ -19339,6 +19530,7 @@ def _selftest_impl():
     _selftest_oscp_safe()
     _selftest_ad_245()
     _selftest_snmp()
+    _selftest_aud_v235()
     _selftest_aud_smb()
     _selftest_aud_nxc()
     _selftest_aud_ldap()

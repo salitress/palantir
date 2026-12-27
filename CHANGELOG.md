@@ -6,6 +6,28 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.47.0] - 2026-12-27
+
+Repaso de la primera auditoría (la de la 2.35.2): casi todo estaba ya arreglado y aquí va lo que seguía en pie.
+
+### Added
+- **CMS en un subdirectorio**: un WordPress, Joomla o Drupal en `/blog/`, `/wordpress/`… se detecta tras
+  `ffuf` y se confirma en su página de login. Sale con su comando y `--cms-scan` lo escanea (antes, solo la raíz).
+- **`robots.txt` del sitio principal**: se piden sus rutas, como ya se hacía con los vhosts. Del que traen de
+  fábrica WordPress, Joomla y Drupal, solo lo que alguien ha añadido.
+- **Botín**: las contraseñas de un JSON o XML escrito en una sola línea larga ya se ven.
+- **nuclei**: cada hallazgo dice qué detectó la plantilla y el dato que extrajo.
+
+### Fixed
+- **`/etc/hosts` con nombres de otras máquinas**: todo subdominio encontrado se apuntaba al objetivo, aunque el
+  DNS lo situara en otro equipo, y ese nombre dejaba de funcionar. Ahora solo van los del objetivo.
+- `crt.sh` y hackertarget: los mensajes de error, correos y dominios ajenos ya no cuentan como subdominios.
+- `--spray` con una contraseña que lleva coma la partía en dos, y cada mitad gastaba un intento por cuenta.
+  Ahora se escribe `\,`.
+- El dominio detectado se colaba donde no tocaba al rellenar comandos (`ypcat -d DOMINIO_NIS`).
+- Un objetivo que no responde ya no pasa a los demás a `-sT`; con `--jobs` tampoco a los que van a medias.
+- La búsqueda en Shodan por el favicon solo se sugiere si el objetivo tiene IP pública.
+
 ## [2.46.0] - 2026-12-27
 
 SNMP cuenta mucho más: qué otras redes ve el equipo y qué usuarios de SNMPv3 existen.

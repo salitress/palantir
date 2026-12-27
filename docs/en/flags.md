@@ -8,7 +8,7 @@
 |---|---|
 | `target` | IP, CIDR (`10.10.10.0/24`), range (`10.10.10.1-20`), hostname, or several separated by commas (space-separated only inside quotes: `'10.10.10.5 10.10.10.6'`). |
 | `--targets FILE` | File with targets (one per line; `#` comments). |
-| `--add-hosts` / `--no-add-hosts` | Add (without asking / never) discovered domains to `/etc/hosts`. Asks by default. |
+| `--add-hosts` / `--no-add-hosts` | Add (without asking / never) discovered domains to `/etc/hosts`. Asks by default. Names pointing at another machine are left out. |
 | `--no-sweep` | Disables **phase 0** (the `nmap -sn` ping sweep over CIDRs/ranges that prunes dead hosts before sweeping them one by one). Use it if targets block ICMP. **ON by default except under `--tunnel`**, where it disables itself (see `--tunnel`). |
 | `--jobs N` / `-j` | Targets to scan **in parallel** (default `1` = sequential). For a `/24` or a large list. Each target in its own thread, with its own `report.html`/`commands.log`, `[ip]`-tagged lines, no interactive prompts. [more](#--jobs) |
 
@@ -44,7 +44,7 @@
 | `--vhost-wordlist FILE` | Subdomain wordlist for vhost fuzzing (phase 7) and for DNS subdomain fuzzing (phase 5). Default: seclists' subdomain list. |
 | `--no-vhost-fuzz` | Skips guessing **names**: vhosts (phase 7) and DNS subdomains (phase 5). Keeps phase 6 (directory fuzzing). For bug-bounty scopes where hostnames are explicitly listed and the rest of the subdomains (`*.domain.com`) are out of scope. |
 | `--nikto` | Actually runs `nikto` against every web service (phase 5e, in the background), not just suggests it. Without its default-password guessing or its PUT/DELETE test, which stay as suggestions. OFF by default: slow (several minutes per service) and noisy. |
-| `--cms-scan` | If `whatweb` detected WordPress/Joomla/Drupal, runs `wpscan`/`joomscan`/`droopescan` (plugins/themes/users/vulns, config backups and DB dumps on WordPress). OFF by default: just as slow/noisy as `--nikto`. |
+| `--cms-scan` | If `whatweb` detected WordPress/Joomla/Drupal (or `ffuf` found one under a directory), runs `wpscan`/`joomscan`/`droopescan` (plugins/themes/users/vulns, config backups and DB dumps on WordPress). OFF by default: just as slow/noisy as `--nikto`. |
 | `--crawl` | Real crawling with `katana`: real links/JS/forms (not guessed). Capped (`-d 3`, max 60 pages). Runs in the background once ffuf is done with that port, over the root and the directories it discovered. OFF by default. |
 | `--nuclei` | Runs `nuclei` (ProjectDiscovery) against every web service: CVE/exposure/misconfig templates, filtered to `low+` severity (runs in the background once ffuf is done with that port, over the root and the directories it discovered). [more](#--nuclei) |
 | `--web-sequential` | Runs those four one at a time and **after** fuzzing, instead of up to 3 at once in the background. For a fragile target. `--stealth` and `--tunnel` already do this. [more](#--web-sequential) |
@@ -143,7 +143,7 @@ Username wordlist for phase 5's `kerbrute userenum` (AD user enum over Kerberos 
 
 **Automatic password spraying** against the AD users palantir discovers **live** (`kerbrute userenum` + SMB/LDAP enum → `ad_users.txt`): sprays **this** password against all of them with `kerbrute passwordspray --safe`. **No `-u` needed** — palantir finds the users on its own.
 
-Several passwords, comma-separated. Only against a **DC with a resolved domain**. An **active** step: a failed pre-auth counts as a failed login and **can lock accounts** — `--safe` aborts as soon as it detects a lockout, and palantir warns beforehand. The password and the hits show **in clear** in the report and in `commands.log`, same as `--pass`; `--hide-secrets` masks the password.
+Several passwords, comma-separated; if the password itself has a comma, write it as `\,` (`--spray 'Hello\,2025!'`). Only against a **DC with a resolved domain**. An **active** step: a failed pre-auth counts as a failed login and **can lock accounts** — `--safe` aborts as soon as it detects a lockout, and palantir warns beforehand. The password and the hits show **in clear** in the report and in `commands.log`, same as `--pass`; `--hide-secrets` masks the password.
 
 A hit is a **critical** finding and is reused against the other protocols. What was sprayed is recorded in `spray_history.json`, so `--resume` doesn't repeat it.
 

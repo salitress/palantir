@@ -8,7 +8,7 @@
 |---|---|
 | `target` | IP, CIDR (`10.10.10.0/24`), rango (`10.10.10.1-20`), hostname, o varios separados por coma (por espacio solo entre comillas: `'10.10.10.5 10.10.10.6'`). |
 | `--targets FICHERO` | Fichero con objetivos (uno por línea; `#` comenta). |
-| `--add-hosts` / `--no-add-hosts` | Añadir (sin preguntar / nunca) los dominios descubiertos a `/etc/hosts`. Por defecto, pregunta. |
+| `--add-hosts` / `--no-add-hosts` | Añadir (sin preguntar / nunca) los dominios descubiertos a `/etc/hosts`. Por defecto, pregunta. Los que apuntan a otra máquina no se añaden. |
 | `--no-sweep` | Desactiva la **Fase 0** (ping-sweep previo en CIDR/rangos). **ON por defecto salvo con `--tunnel`**. |
 | `--jobs N` / `-j` | Objetivos a escanear **en paralelo** (def. `1`). [más](#--jobs) |
 
@@ -138,7 +138,7 @@ Wordlist de usuarios para el `kerbrute userenum` de la Fase 5 (enumera usuarios 
 
 ### --spray
 
-**Password spraying automático** contra los usuarios de AD que palantir descubre **en vivo** (`kerbrute userenum` + enumeración SMB/LDAP → `ad_users.txt`): prueba **esta** contraseña contra todos con `kerbrute passwordspray --safe`. **No hace falta `-u`**. Para varias contraseñas, sepáralas por coma.
+**Password spraying automático** contra los usuarios de AD que palantir descubre **en vivo** (`kerbrute userenum` + enumeración SMB/LDAP → `ad_users.txt`): prueba **esta** contraseña contra todos con `kerbrute passwordspray --safe`. **No hace falta `-u`**. Para varias contraseñas, sepáralas por coma; si la propia contraseña lleva una, escríbela `\,` (`--spray 'Hola\,2025!'`).
 
 Solo contra un **DC con dominio resuelto**. Es un paso **activo**: una pre-autenticación fallida cuenta como login fallido y **puede bloquear cuentas**. `--safe` aborta en cuanto detecta un bloqueo y palantir avisa antes. La contraseña y los aciertos salen **en claro** en el informe y en `commands.log`, como con `--pass`; `--hide-secrets` tapa la contraseña.
 
