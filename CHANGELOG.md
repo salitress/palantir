@@ -6,6 +6,18 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Solo toca el `--selftest`: no cambia nada de lo que hace palantir.
+
+### Fixed
+- **CI intermitente en rojo: causa real del test del proceso huérfano.** No era falta de espera, como
+  se supuso en 2.44.1. Un proceso que muere pasa por `Z` (zombi) y un instante por `X` antes de
+  desaparecer; el test solo contaba `Z` como muerto y volvía a mirar después de verlo muerto, así que
+  si pillaba la `X` lo daba por vivo.
+- El `--selftest` ya no intenta conectarse a la IP inventada `10.9.9.9`: en la CI eso costaba unos
+  46 s por pasada en timeouts.
+
 ## [2.45.0] - 2026-12-27
 
 Cuatro huecos encontrados al comparar palantir con el mapa de pentest de AD de Orange Cyberdefense.

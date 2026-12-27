@@ -17903,6 +17903,9 @@ def _selftest_impl():
             "chown_results": lambda *a, **k: None,
             "have": lambda name: True,
             "is_root": lambda: False,
+            # sin esto se conectaba de verdad a la IP inventada: 8 s de timeout por intento donde el paquete se pierde
+            "_http_get": lambda *a, **k: (None, {}, ""),
+            "_host_ips": lambda name: set(),
         }
         fakes.update(over or {})
         flags = {"RESUME": args.resume, "WEB_SEQUENTIAL": args.web_sequential, "NIKTO": args.nikto, "NUCLEI": args.nuclei, "CRAWL": args.crawl,
@@ -18581,16 +18584,21 @@ def _selftest_impl():
     # ── Fase 5e: escáneres web en 2.º plano ──
     # Con ejecutables de pega de verdad (procesos, señales, ficheros). Cada uno apunta cuándo corre.
     def _alive(pid):
+        # Al morir pasa por Z (zombi) y, mientras init lo recoge, un instante por X: ninguno de los dos es «vivo»
         try:
-            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in "ZXx"
         except OSError:
             return False
 
     def _espera(cond, s=5.0):
         end = time.monotonic() + s
-        while not cond() and time.monotonic() < end:
+        while time.monotonic() < end:
+            if cond():          # vale la primera vez que se cumple: volver a mirar después puede pillar otro estado
+                return True
             time.sleep(0.01)
         return cond()
+    _vistas = iter([False, True, False])
+    assert _espera(lambda: next(_vistas)) is True
 
     def _web_lab(scripts, timeout=None, serial=False, resume=False, td=None, grace=1.0, during=None, status=200, seeds=None,
                  ports=(80,), cms="WordPress[6.4]", hay=None):
@@ -18689,11 +18697,8 @@ def _selftest_impl():
     assert any("Nikto 80: 2 ítem(s)" in t for _s, t in _tf["findings"]), _tf["findings"]
     assert any("Nikto 80: PARCIAL (cortado a los 0.3 s)" in t for _s, t in _tf["findings"]) and len(_web_gaps(_tf)) == 1
     # el hijo huérfano recibe la señal del grupo, pero tarda un instante en morir: se espera a ello con tope
-    # (antes se comprobaba al momento → carrera que ponía la CI en rojo de vez en cuando, no un fallo de palantir)
-    # Visto fallar con 5 s en una CI cargada (el SIGKILL del grupo y su cosecha por init pueden tardar más de
-    # lo normal bajo carga), sin reproducirlo en local: tope amplio (20 s) y, si aun así vuelve, que diga el estado.
     _hijo = (_tdir / "hijo").read_text().strip()
-    assert _espera(lambda: not _alive(_hijo), s=20), f"hijo {_hijo} vivo: {Path(f'/proc/{_hijo}/stat').read_text()[:120]}"
+    assert _espera(lambda: not _alive(_hijo)), f"el hijo {_hijo} sigue vivo"
     assert not (_tdir / "nikto_80.log.done").exists(), _ts.jobs[0].result
 
     # Ctrl-C esperando a los escáneres: los corta (aunque ignoren SIGINT), conserva lo suyo y el run sigue;
