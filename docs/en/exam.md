@@ -26,7 +26,7 @@ The exam guide explicitly forbids *spoofing* ("IP, ARP, DNS, NBNS, etc."), by ha
 
 ## What stays on
 
-nmap `-sV` and detection NSE, ffuf, share listing and looting (the download is read-only), default/anonymous credentials, SNMP community brute force if `public` doesn't answer (`--no-aggressive` turns it off), Kerberoast/AS-REP hash requests (only writes local files), the mod_copy `SITE CPFR` probe (never does `CPTO`), `certipy find` and LDAP enumeration. With a credential of yours, that enumeration also reads secrets the account can already see (LAPS, gMSA, GPP `cpassword`): check it if your scope is stricter.
+nmap `-sV` and detection NSE, ffuf, share listing and looting (the download is read-only), default/anonymous credentials, SNMP community brute force if `public` doesn't answer and an SNMPv3 user-name check, no passwords (`--no-aggressive` turns both off), Kerberoast/AS-REP hash requests (only writes local files), the mod_copy `SITE CPFR` probe (never does `CPTO`), `certipy find` and LDAP enumeration. With a credential of yours, that enumeration also reads secrets the account can already see (LAPS, gMSA, GPP `cpassword`): check it if your scope is stricter.
 
 The flags worth double-checking before an exam are **`--nuclei`**, **`--lfi`** and **`--odat-brute`** — all three opt-in, off by default:
 

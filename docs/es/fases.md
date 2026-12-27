@@ -42,7 +42,7 @@ Cada comando se imprime con su **por qué**. Los protocolos de `nxc` comparten u
 | Kerberos / Docker API | Corrobora DC + **enum de usuarios por Kerberos** (`kerbrute userenum`, no bloquea cuentas) si hay dominio y, con **`--spray PASS`**, **password spraying automático** (`kerbrute passwordspray --safe`) contra los usuarios descubiertos / API sin auth → RCE trivial si responde. |
 | SMTP | `EHLO`+`VRFY`, enum de usuarios/open relay. |
 | IMAP / POP3 / SSH | Banner/algoritmos + siguientes pasos; SSH también marca Terrapin (CVE-2023-48795) y algoritmos CBC/MAC/host-key/KEX débiles, más recomendaciones post-foothold (linpeas/pspy) tras una credencial confirmada. |
-| SNMP | `snmpwalk` + walk a OIDs jugosos. Si `public` no responde, fuerza bruta de community con `onesixtyone` (activa por defecto; `--no-aggressive` la quita). |
+| SNMP | `snmpwalk` + walk a OIDs jugosos (procesos, software, usuarios, otras redes, discos) y usuarios de SNMPv3. Si `public` no responde, fuerza bruta de community con `onesixtyone` (activa por defecto; `--no-aggressive` la quita). |
 | Web / IIS | `whatweb`+`wafw00f`+chequeos de ficheros sensibles + cabeceras de seguridad ausentes (HSTS/CSP/X-Frame-Options/X-Content-Type-Options); `--nikto`/`--cms-scan`/`--crawl`/`--nuclei` opt-in. |
 | MySQL / PostgreSQL / Oracle / IPMI / Redis / rsync | NSE + siguientes pasos. |
 | Elasticsearch / CouchDB / Memcached | Acceso sin autenticación. |

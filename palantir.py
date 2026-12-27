@@ -28,7 +28,7 @@ Fases (cada una alimenta a la siguiente; el número es el orden real en pantalla
      nxc con fallback null→guest→Administrator y, si es DC, enum AD de solo
      lectura: RID cycling, usuarios, grupos, equipos, pass-pol), NFS
      (showmount + nxc), DNS (dig + AXFR), SMTP (VRFY vía smtplib), IMAP/POP3,
-     SNMP (snmpwalk public), MySQL, MSSQL (nxc, 'sa' sin contraseña), Oracle
+     SNMP (snmpwalk public + SNMPv3), MySQL, MSSQL (nxc, 'sa' sin contraseña), Oracle
      TNS, IPMI, Redis, LDAP (nxc con fallback + ldapsearch), WinRM/RDP/VNC/WMI
      (nxc con fallback), SSH, rsync, y mini-recon web/IIS (whatweb + wafw00f +
      nombres cortos 8.3 + WebDAV + .well-known/security.txt y
@@ -175,7 +175,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.45.0"
+__version__ = "2.46.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -9169,9 +9169,27 @@ def fp_imap_pop3(ip, ports, services, host, deep):
 
 # OIDs de alto valor para enumerar cuando una community funciona.
 _SNMP_SYSTEM_OID = "1.3.6.1.2.1.1"
+# Tablas de red: qué otras redes ve el equipo. En todas la IP va en el ÍNDICE del OID, así que basta con
+# una columna de cada una.
+_SNMP_MASK_OID = "1.3.6.1.2.1.4.20.1.3"             # ipAdEntNetMask: índice = IPv4, valor = máscara
+_SNMP_ADDR_OID = "1.3.6.1.2.1.4.34.1.3"             # ipAddressIfIndex: índice = tipo.longitud.octetos
+_SNMP_IFDESCR_OID = "1.3.6.1.2.1.2.2.1.2"
+_SNMP_ROUTE_OID = "1.3.6.1.2.1.4.24.4.1.1"          # ipCidrRouteDest: índice = destino.máscara.tos.siguiente salto
+_SNMP_ROUTE_OLD_OID = "1.3.6.1.2.1.4.21.1.11"       # ipRouteMask (agentes viejos): índice = destino, valor = máscara
+_SNMP_ARP_OID = "1.3.6.1.2.1.4.22.1.2"              # ipNetToMediaPhysAddress: índice = interfaz.IPv4
+_SNMP_STORAGE_OID = "1.3.6.1.2.1.25.2.3.1.3"
+_SNMP_RMOUNT_OID = "1.3.6.1.2.1.25.3.8.1.3"         # hrFSRemoteMountPoint: vacío si el montaje es local
 _SNMP_OIDS = [
     # el grupo system es lo único que enseña una vista limitada ('systemonly' de net-snmp)
     (_SNMP_SYSTEM_OID, "grupo system (sysDescr, sysContact, sysName, sysLocation)"),
+    (_SNMP_MASK_OID, "IP del equipo y sus máscaras (¿tiene otra red detrás?)"),
+    (_SNMP_ADDR_OID, "IP del equipo por interfaz, también IPv6"),
+    (_SNMP_IFDESCR_OID, "nombres de las interfaces de red"),
+    (_SNMP_ROUTE_OID, "tabla de rutas"),
+    (_SNMP_ROUTE_OLD_OID, "tabla de rutas (formato antiguo)"),
+    (_SNMP_ARP_OID, "tabla ARP: equipos vecinos con los que ha hablado"),
+    (_SNMP_STORAGE_OID, "discos y puntos de montaje"),
+    (_SNMP_RMOUNT_OID, "carpetas montadas desde otro servidor (NFS/SMB)"),
     ("1.3.6.1.2.1.25.4.2.1.2", "procesos en ejecución"),
     ("1.3.6.1.2.1.25.4.2.1.5", "parámetros de procesos (¡a veces credenciales en la línea de comando!)"),
     ("1.3.6.1.2.1.25.6.3.1.2", "software instalado"),
@@ -9187,6 +9205,8 @@ _SNMP_OIDS = [
 
 # Respuestas con '=' que NO son datos (snmpwalk hace un GET final cuando el subárbol está vacío)
 _SNMP_NODATA_RE = re.compile(r"= (?:No Such Object|No Such Instance|No more variables)")
+# Anclado al principio de línea: un proceso puede llevar 'Timeout' en sus argumentos. v3 lo dice distinto
+_SNMP_TIMEOUT_RE = re.compile(r"^(?:Timeout: No Response|snmp\w+: Timeout)", re.M)
 _SNMP_EXTEND_OUT_OID = "1.3.6.1.4.1.8072.1.3.2.3.1.2"
 _SNMP_SECRET_RE = re.compile(r"(?i)(pass|pwd|secret|credential|api[_-]?key|token)\w*[\"']?\s*[=:]|BEGIN [A-Z ]*PRIVATE KEY")
 
@@ -9195,23 +9215,46 @@ _SNMP_SECRET_RE = re.compile(r"(?i)(pass|pwd|secret|credential|api[_-]?key|token
 _ONESIXTYONE_RE = re.compile(r"^\S+\s+\[([^\]]*)\]", re.M)
 
 
+def _snmp_who(who, ver):
+    """Argumentos de acceso: la community en v1/v2c, el usuario sin contraseña en v3."""
+    return ["-l", "noAuthNoPriv", "-u", who] if ver == "-v3" else ["-c", who]
+
+
+def _snmp_bulk(ver):
+    return "snmpwalk -v1" if ver == "-v1" else f"snmpbulkwalk {ver}"      # GETBULK no existe en SNMPv1
+
+
 def _snmp_walk_juicy(res, ip, comm, ver="-v2c"):
-    """Walk dirigido a los OIDs jugosos con la community dada (procesos y sus argumentos
+    """Walk dirigido a los OIDs jugosos con la community dada (redes, procesos y sus argumentos
     —a veces con credenciales—, software, usuarios, puertos) y marca si aparecen secretos.
     `ver` es la versión de SNMP que respondió ('-v2c' o '-v1'): un agente solo-v1 (impresoras,
     Cisco viejo) ignora en silencio las peticiones v2c, así que el walk tiene que usar la misma.
+    Con '-v3', `comm` es un usuario que lee sin contraseña.
     Devuelve True si hay datos fuera del grupo system, False si el agente contestó que no los hay
     (vista limitada) y None si algún recorrido quedó sin respuesta: no se sabe."""
-    got_data, silent = False, False
+    got_data, silent, has_routes, mute = False, False, False, 0
+    who = _snmp_who(comm, ver)
+    label = f"usuario v3 '{comm}'" if ver == "-v3" else f"community '{comm}'"
     for oid, desc in _SNMP_OIDS:
+        if oid == _SNMP_ROUTE_OLD_OID and has_routes:
+            continue
         # -On: OIDs NUMÉRICOS (man snmpcmd). Sin él net-snmp imprime 'iso.3.6…' o 'HOST-RESOURCES-MIB::…'
         # y _parse_snmp_loot (que busca '1.3.6.1.…') no casa nada.
-        rc, o2 = run_capture(["snmpwalk", ver, "-On", "-c", comm, "-t", "3", "-r", "1", ip, oid], timeout=40)
+        rc, o2 = run_capture(["snmpwalk", ver, "-On", *who, "-t", "3", "-r", "1", ip, oid], timeout=40)
         vb = [l for l in o2.splitlines() if "=" in l and not _SNMP_NODATA_RE.search(l)]
-        _step(res, f"snmpwalk {ver} -On -c {shlex.quote(comm)} {ip} {oid}", bool(vb), o2, note=desc)
+        _step(res, f"snmpwalk {ver} -On {shlex.join(who)} {ip} {oid}", bool(vb), o2, note=desc)
+        timed_out = rc is None or bool(_SNMP_TIMEOUT_RE.search(o2))
+        if vb and timed_out:
+            _add_gap(res, f"SNMP: {desc}: el agente dejó de responder a mitad, la lista está incompleta.")
+        if oid == _SNMP_ROUTE_OID:
+            has_routes = bool(vb)
         if oid != _SNMP_SYSTEM_OID:
             got_data = got_data or bool(vb)
-            silent = silent or not (vb or _SNMP_NODATA_RE.search(o2) or "End of MIB" in o2)
+            # rc 0 sin salida: en SNMPv1 una tabla vacía no imprime nada, pero el agente ha contestado
+            silent = silent or not (vb or rc == 0 or _SNMP_NODATA_RE.search(o2) or "End of MIB" in o2)
+            mute = mute + 1 if timed_out and not vb else 0
+            if mute == 3:       # tres tablas seguidas sin respuesta: el resto serían 6 s perdidos cada una
+                break
         if oid == _SNMP_EXTEND_OUT_OID:
             ext = [l for l in vb if l.lstrip(".").startswith(oid + ".")]
             if ext:
@@ -9220,7 +9263,7 @@ def _snmp_walk_juicy(res, ip, comm, ver="-v2c"):
                 if secret and not SHOW_SECRETS:
                     shown = "***"
                 res["findings"].append(("alta" if secret else "info",
-                    f"SNMP: salida de comandos extend (community '{comm}')"
+                    f"SNMP: salida de comandos extend ({label})"
                     + (" con posibles credenciales" if secret else "") + f": {shown}"))
         # '-p' solo cuenta si le sigue algo que parezca una clave: no una ruta (pidfile de snmpd), otra
         # opción (svchost '-p -s') ni un puerto. Un número que NO puede ser puerto sí es clave; con '-u'
@@ -9228,18 +9271,16 @@ def _snmp_walk_juicy(res, ip, comm, ver="-v2c"):
         if "parámetros" in desc and any(
                 re.search(r'(?i)(pass|pwd|secret|/user:|\s-p\s+(?![-/"]|(?!0\d|\d{6}|[7-9]\d{4})\d+(?:[\s"]|$))\S)', l)
                 for l in o2.splitlines()):
-            _spc_f = f"SNMP: posibles credenciales en los parámetros de procesos (community '{comm}', OID …25.4.2.1.5)"
+            _spc_f = f"SNMP: posibles credenciales en los parámetros de procesos ({label}, OID …25.4.2.1.5)"
             res["findings"].append(("alta", _spc_f))
-            _bulk = "snmpbulkwalk -v2c" if ver == "-v2c" else "snmpwalk -v1"   # GETBULK no existe en SNMPv1
             _attach_cmd(res, _spc_f, [
-                f"{_bulk} -c {shlex.quote(comm)} {ip} 1.3.6.1.2.1.25.4.2.1.5 | grep -iE 'pass|pwd|secret|/user:|/P:| -p +([^-/\" 0-9]|[0-9]+[^0-9\" ]|0[0-9]|[0-9]{{6}}|[7-9][0-9]{{4}})'"
+                f"{_snmp_bulk(ver)} {shlex.join(who)} {ip} 1.3.6.1.2.1.25.4.2.1.5 | grep -iE 'pass|pwd|secret|/user:|/P:| -p +([^-/\" 0-9]|[0-9]+[^0-9\" ]|0[0-9]|[0-9]{{6}}|[7-9][0-9]{{4}})'"
                 "   # lee los argumentos completos de los procesos: a veces traen user/pass en claro en la línea de comandos"])
     return True if got_data else (None if silent else False)
 
 
 def _snmp_dump_cmd(ip, comm, ver):
-    bulk = "snmpbulkwalk -v2c" if ver == "-v2c" else "snmpwalk -v1"      # GETBULK no existe en v1
-    return (f"{bulk} -c {shlex.quote(comm)} {ip} | tee snmp.txt ; grep -iE 'pass|user|cred|key|extend|@' snmp.txt"
+    return (f"{_snmp_bulk(ver)} {shlex.join(_snmp_who(comm, ver))} {ip} | tee snmp.txt ; grep -iE 'pass|user|cred|key|extend|@' snmp.txt"
             "   # volcar todo y buscar secretos")
 
 
@@ -9304,6 +9345,204 @@ def _snmp_find_community(res, ip, deep=True):
     return comms[0], ver
 
 
+# Nombres habituales de usuario SNMPv3 ('initial' es el que define la RFC 3414).
+SNMP_V3_USERS = ("initial", "public", "private", "admin", "administrator", "root", "snmp", "snmpuser", "snmpv3",
+                 "snmpv3user", "snmpadmin", "snmpro", "snmprw", "monitor", "monitoring", "nagios", "zabbix",
+                 "cacti", "prtg", "librenms", "observium", "solarwinds", "netadmin", "network", "manager",
+                 "operator", "user", "test", "guest", "cisco")
+_SNMP_V3_CONTROL = "noexiste-palantir"
+
+
+def _snmp_v3_state(out):
+    """Qué dice del usuario la respuesta de un snmpget v3 sin contraseña (textos reales de net-snmp).
+    El agente comprueba el usuario ANTES que el nivel de seguridad (RFC 3414, 3.2): por eso se distingue."""
+    if "Unknown user name" in out:
+        return "no existe"
+    if re.search(r"authorizationError|Unsupported security level|Authentication failure", out):
+        return "existe"
+    if _snmp_ok(out) or _SNMP_NODATA_RE.search(out):
+        return "abierto"
+    return None                 # sin respuesta
+
+
+def _snmp_v3_loop(ip, source):
+    """Bucle que se puede copiar: prueba cada usuario de `source` ('for u in …' o 'while read …')."""
+    return (f'{source}; do echo "$u: $(snmpget -v3 -l noAuthNoPriv -u "$u" -t 2 -r 1 -On {ip} '
+            '1.3.6.1.2.1.1.1.0 2>&1 | tail -1)"; done')
+
+
+def _snmp_v3(res, ip, deep, extra=()):
+    """SNMPv3 sin credenciales: ¿contesta?, ¿qué usuarios existen? y ¿alguno lee sin contraseña?
+    Devuelve los usuarios que leen sin contraseña. La lista de nombres solo se prueba con `deep`."""
+    def ask(user):
+        _rc, out = run_capture(["snmpget", "-v3", "-l", "noAuthNoPriv", "-u", user, "-t", "2", "-r", "1", "-On",
+                                ip, "1.3.6.1.2.1.1.1.0"], timeout=20, quiet=True)
+        return _snmp_v3_state(out), (out.splitlines() or [""])[-1]
+    # primero uno inventado: si no lo rechaza, este agente no distingue y todos los nombres «existirían»
+    state, line = ask(_SNMP_V3_CONTROL)
+    _step(res, f"snmpget -v3 -l noAuthNoPriv -u {_SNMP_V3_CONTROL} -On {ip} 1.3.6.1.2.1.1.1.0", bool(state), line,
+          note="¿habla SNMPv3 y distingue los usuarios que no existen?")
+    if state is None:
+        return []
+    if state == "abierto":
+        res["findings"].append(("alta", "SNMPv3: responde sin contraseña a cualquier usuario"))
+        return [_SNMP_V3_CONTROL]
+    if state == "existe":
+        res["findings"].append(("info", "SNMPv3 activo, pero no distingue los usuarios que existen de los que no"))
+        return []
+    bigger = _snmp_v3_loop(ip, "while read -r u") + (" < usuarios.txt | grep -v 'Unknown user'"
+                                                     "   # SNMPv3: qué usuarios existen, con tu propia lista")
+    if not deep:
+        res["findings"].append(("info", "SNMPv3 activo: usuarios sin probar (sin --aggressive)"))
+        res["next"].append(bigger)
+        return []
+    names = list(dict.fromkeys([*extra, *SNMP_V3_USERS]))
+    seen, lines, lost = {}, [], 0
+    for name in names:
+        state, line = ask(name)
+        lines.append(f"{name}: {line}")
+        seen[name] = state
+        lost = lost + 1 if state is None else 0
+        if lost == 3:
+            break
+    _step(res, _snmp_v3_loop(ip, f"for u in {shlex.join(names)}"),
+          any(s in ("existe", "abierto") for s in seen.values()), "\n".join(lines),
+          note=f"SNMPv3 sin contraseña: {len(names)} nombres habituales, ¿cuáles existen?")
+    if len(seen) < len(names) or None in seen.values():
+        _add_gap(res, "SNMPv3: el agente dejó de responder al probar usuarios, faltan nombres por comprobar.")
+    opened = [u for u, s in seen.items() if s == "abierto"]
+    locked = [u for u, s in seen.items() if s == "existe"]
+    if opened:
+        res["findings"].append(("alta", f"SNMPv3: lectura sin contraseña con usuario(s): {', '.join(opened)}"))
+    if locked:
+        text = f"SNMPv3: usuario(s) que existen y piden contraseña: {', '.join(locked)}"
+        res["findings"].append(("media", text))
+        user = shlex.quote(locked[0])
+        _attach_cmd(res, text, [
+            # la contraseña es buena si hay datos o si solo falta el cifrado (authorizationError)
+            f"while read -r p; do for a in SHA MD5 SHA-256 SHA-512; do snmpget -v3 -l authNoPriv -u {user} -a $a -A \"$p\" "
+            f"-On {ip} 1.3.6.1.2.1.1.1.0 2>&1 | grep -qE ' = |authorizationError' && echo \"$a $p\"; done; done "
+            "< claves.txt   # prueba contraseñas (mínimo 8 caracteres). No uses hydra: en SNMPv3 da por buena la primera",
+            f"snmpwalk -v3 -l authPriv -u {user} -a SHA -A '<clave>' -x AES -X '<clave>' -On {ip}"
+            "   # con la contraseña: si no cifra, usa '-l authNoPriv' y quita '-x' y '-X'"])
+    if not opened and not locked:
+        res["findings"].append(("info", f"SNMPv3 activo: ninguno de los {len(seen)} usuarios probados existe"))
+        res["next"].append(bigger)
+    return opened
+
+
+def _snmp_rows(text, oid):
+    """[(índice, valor)] de la columna `oid` en una salida de snmpwalk -On. Windows da los nombres con un
+    NUL al final y net-snmp los imprime entonces como Hex-STRING: se decodifican."""
+    rows = []
+    for idx, kind, val in re.findall(r"^\.?" + re.escape(oid) + r"\.([\d.]+) = (?:([\w-]+): )?(.*)$", text or "", re.M):
+        val = val.strip().strip('"').replace("\\\\", "\\")
+        if kind == "Hex-STRING":
+            try:
+                val = bytes.fromhex(val).decode("utf-8", "replace").rstrip("\0")
+            except ValueError:
+                _dbg("Hex-STRING que no es hexadecimal", val)
+        rows.append((idx, val))
+    return rows
+
+
+def _parse_snmp_net(text):
+    """Red y discos según las tablas SNMP (salida combinada de snmpwalk -On). Puro. Devuelve
+    {"ips": {ip: (máscara, interfaz)}, "routes": {red: siguiente salto}, "arp": [ip], "remote": [...], "disks": [...]}
+    con objetos de `ipaddress`, sin filtrar por objetivo."""
+    names = dict(_snmp_rows(text, _SNMP_IFDESCR_OID))
+    masks = dict(_snmp_rows(text, _SNMP_MASK_OID))
+    out = {"ips": {}, "routes": {}, "arp": [], "remote": [], "disks": []}
+    for idx, ifidx in _snmp_rows(text, _SNMP_ADDR_OID):
+        p = idx.split(".")          # RFC 4293: 1 = IPv4, 2 = IPv6; 3 y 4, lo mismo con la zona detrás
+        size = {"1": 4, "3": 4, "2": 16, "4": 16}.get(p[0], 0)
+        with contextlib.suppress(ValueError):
+            addr = ipaddress.ip_address(bytes(int(x) for x in p[2:2 + size]))
+            out["ips"][addr] = (masks.get(str(addr), ""), names.get(ifidx, ""))
+    for a, mask in masks.items():
+        with contextlib.suppress(ValueError):
+            out["ips"].setdefault(ipaddress.ip_address(a), (mask, ""))
+    routes = [(".".join(p[:4]), ".".join(p[4:8]), ".".join(p[9:13]))
+              for p in (idx.split(".") for idx, _v in _snmp_rows(text, _SNMP_ROUTE_OID)) if len(p) == 13]
+    routes += [(idx, mask, "") for idx, mask in _snmp_rows(text, _SNMP_ROUTE_OLD_OID)]
+    for dest, mask, hop in routes:
+        with contextlib.suppress(ValueError):
+            out["routes"].setdefault(ipaddress.ip_network(f"{dest}/{mask}", strict=False), hop)
+    for idx, _mac in _snmp_rows(text, _SNMP_ARP_OID):
+        with contextlib.suppress(ValueError):
+            addr = ipaddress.ip_address(".".join(idx.split(".")[1:]))
+            if addr not in out["arp"]:
+                out["arp"].append(addr)
+    out["remote"] = list(dict.fromkeys(v for _i, v in _snmp_rows(text, _SNMP_RMOUNT_OID) if v))
+    out["disks"] = list(dict.fromkeys(v for _i, v in _snmp_rows(text, _SNMP_STORAGE_OID)
+                                      if v.startswith("/") or v[1:3] == ":\\"))
+    return out
+
+
+# Redes que crea el propio equipo para sus contenedores y máquinas virtuales
+_VIRT_IF_RE = re.compile(r"^(docker|br-|virbr|veth|lxc|lxd|cni|podman|vmnet|vboxnet)", re.I)
+# Montajes que tiene cualquier Linux/Windows: no dicen nada
+_COMMON_MOUNT_RE = re.compile(r"^(/$|/(proc|sys|dev|run|boot|snap|var/lib/docker|var/snap)(/|$)|[a-z]:\\$|C:)", re.I)
+
+
+def _snmp_net_findings(res, ip, text):
+    """Convierte _parse_snmp_net en hallazgos: otras redes, IPv6, rutas, vecinos y discos."""
+    net = _parse_snmp_net(text)
+    try:
+        target = ipaddress.ip_address(ip)
+    except ValueError:
+        target = None
+
+    def useful(a):      # is_reserved solo en IPv4: para Python también lo es dead:beef::, el rango de Hack The Box
+        return not (a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified
+                    or (a.version == 4 and a.is_reserved))
+    own = {}                                    # IPv4 del equipo → su red
+    for a, (mask, _iface) in net["ips"].items():
+        if a.version == 4 and useful(a):
+            with contextlib.suppress(ValueError):
+                own[a] = ipaddress.ip_network(f"{a}/{mask or 32}", strict=False)
+    home = own.get(target)
+    others = [a for a in own if a != target]
+    if others:
+        shown = [f"{a}/{own[a].prefixlen}" + (f" ({net['ips'][a][1]})" if net["ips"][a][1] else "") for a in others]
+        real = [a for a in others if not _VIRT_IF_RE.match(net["ips"][a][1])]
+        text_ips = f"SNMP: el equipo tiene más IP: {', '.join(shown[:6])}" + (" …" if len(shown) > 6 else "")
+        res["findings"].append(("media" if real else "info", text_ips + " — otra red a la que pivotar desde él"))
+    v6 = [a for a in net["ips"] if a.version == 6 and useful(a) and a != target]
+    if v6:
+        text6 = f"SNMP: IPv6 del equipo: {', '.join(map(str, v6[:4]))} — a veces el cortafuegos solo filtra IPv4"
+        res["findings"].append(("media", text6))
+        _attach_cmd(res, text6, [f"sudo nmap -6 -Pn -p- --min-rate 1000 {v6[0]}"
+                                 "   # si salen puertos que no están en IPv4, lanza palantir contra esta IP"])
+    routes = [(n, hop) for n, hop in net["routes"].items()
+              if n.prefixlen and useful(n.network_address) and not any(n.subnet_of(o) for o in own.values())
+              and not (target and target in n)]
+    if routes:
+        shown = [f"{n}" + (f" por {hop}" if hop and hop != "0.0.0.0" else "") for n, hop in routes]
+        res["findings"].append(("info", f"SNMP: rutas a otras redes: {', '.join(shown[:6])}" + (" …" if len(shown) > 6 else "")))
+    edges = {o.broadcast_address for o in own.values() if o.prefixlen < 31}
+    arp = [a for a in net["arp"] if useful(a) and a not in own and a not in edges and a != target
+           and not (home and a in home)]
+    if arp:
+        text_arp = (f"SNMP: vecinos en sus otras redes (tabla ARP): {', '.join(map(str, arp[:8]))}"
+                    + (" …" if len(arp) > 8 else ""))
+        res["findings"].append(("info", text_arp))
+        _attach_cmd(res, text_arp, [f"sudo palantir {arp[0]} --tunnel   # con el pivote ya montado a través de {ip}"])
+    if net["remote"]:
+        text_rm = f"SNMP: monta carpetas de otro servidor: {', '.join(net['remote'][:5])}"
+        res["findings"].append(("media", text_rm))
+        src = net["remote"][0]
+        smb = re.match(r"//([^/]+)/", src)
+        host_nfs = src.rsplit(":/", 1)[0]
+        _attach_cmd(res, text_rm, [f"smbclient -N -L {shlex.quote('//' + smb.group(1))}   # shares de ese servidor" if smb
+                                   else f"showmount -e {shlex.quote(host_nfs)}   # carpetas NFS que exporta ese servidor"])
+    disks = [d for d in net["disks"] if not _COMMON_MOUNT_RE.match(d)]
+    if disks:
+        shown = [re.sub(r"\s+Serial Number.*", "", d) for d in disks]
+        res["findings"].append(("info", f"SNMP: discos y montajes poco habituales: {', '.join(shown[:8])}"
+                                + (" …" if len(shown) > 8 else "")))
+
+
 def fp_snmp(ip, ports, services, host, deep):
     res = _fp("snmp", "SNMP", [p["port"] for p in ports])
     if not have("snmpwalk"):
@@ -9312,6 +9551,7 @@ def fp_snmp(ip, ports, services, host, deep):
         return res
     comm, snmp_ver = _snmp_find_community(res, ip, deep)   # ('public'/community/None, '-v2c'|'-v1')
     found = res.pop("_snmp_comms", None)        # None: no se ha lanzado onesixtyone
+    seen_data = False
     if comm:
         _vtag = " (solo SNMPv1)" if snmp_ver == "-v1" else ""
         _idx = len(res["findings"])
@@ -9321,7 +9561,7 @@ def fp_snmp(ip, ports, services, host, deep):
         listed = found or []                    # las que ya cita «varias communities»
         if seen_data is None:
             _add_gap(res, f"SNMP: con la community '{comm}' el agente dejó de responder al recorrer el árbol: "
-                          "procesos, software y usuarios sin comprobar.")
+                          "redes, procesos, software y usuarios sin comprobar.")
         if seen_data is False:
             res["findings"][_idx] = ("alta", f"SNMP: community de lectura válida — '{comm}'{_vtag}, pero con vista "
                                              "limitada (solo el grupo system o nada): otra community puede ver más")
@@ -9338,13 +9578,24 @@ def fp_snmp(ip, ports, services, host, deep):
                 _other_f = f"SNMP: otra community de lectura válida — '{other}'"
                 res["findings"].append(("alta", _other_f))
                 _attach_cmd(res, _other_f, [_dump])
-            _snmp_walk_juicy(res, ip, other, _ov)
+            seen_data = _snmp_walk_juicy(res, ip, other, _ov) or seen_data
         _dump = _snmp_dump_cmd(ip, comm, snmp_ver)
         if _dump not in res["next"]:            # ya sale con «varias communities»
             res["next"].append(_dump)
+    else:
+        res["next"].append(f"onesixtyone -c {SNMP_WORDLIST} {ip}   # no se encontró community (prueba otra con --snmp-wordlist)")
+    v3_open = []
+    if seen_data is False:                      # ninguna community lo enseña todo: queda SNMPv3
+        _mails = _parse_snmp_loot("\n".join(s.get("output", "") for s in res["steps"]))["emails"]
+        v3_open = _snmp_v3(res, ip, deep, [m.split("@")[0] for m in _mails])
+        for user in v3_open[:2]:
+            res["next"].append(_snmp_dump_cmd(ip, user, "-v3"))
+            _snmp_walk_juicy(res, ip, user, "-v3")
+    if comm or v3_open:
         # A#3 SNMP loot: parse de los OIDs jugosos que _snmp_walk_juicy capturó en res["steps"]
         _snmp_combined = "\n".join(s.get("output", "") for s in res["steps"]
                                    if "snmpwalk" in s.get("cmd", ""))
+        _snmp_net_findings(res, ip, _snmp_combined)
         _loot = _parse_snmp_loot(_snmp_combined)
         if _loot["emails"]:
             res["findings"].append(("media",
@@ -9370,8 +9621,6 @@ def fp_snmp(ip, ports, services, host, deep):
                 res["findings"].append((_hit["severity"],
                     f"SNMP software: {_sw} — {_hit['desc']} ({_hit['cve']}){_hit['cvss']}"))
                 res["next"].append(f"{_hit['cmd']}   # CVE {_hit['cve']} para {_sw}")
-    else:
-        res["next"].append(f"onesixtyone -c {SNMP_WORDLIST} {ip}   # no se encontró community (prueba otra con --snmp-wordlist)")
     return res
 
 
@@ -10822,7 +11071,7 @@ _MITRE_RULES = [
     (re.compile(r"command inject|inyecci[óo]n de comando|\bRCE\b|ejecuci[óo]n remota", re.I), "T1190", "Exploit Public-Facing Application (RCE)"),
     (re.compile(r"\bXSS\b|cross-site scripting", re.I), "T1059.007", "Command and Scripting Interpreter: JavaScript (XSS)"),
     (re.compile(r"subida de ficher|upload.*(bypass|shell)|webshell", re.I), "T1505.003", "Server Software Component: Web Shell"),
-    (re.compile(r"\bSNMP\b|community string", re.I), "T1602.001", "Data from Configuration Repository: SNMP Settings"),
+    (re.compile(r"\bSNMP(v3)?\b|community string", re.I), "T1602.001", "Data from Configuration Repository: SNMP Settings"),
     (re.compile(r"zone transfer|\bAXFR\b", re.I), "T1590.002", "Gather Victim Network Information: DNS"),
     (re.compile(r"subdomain takeover|takeover de subdominio", re.I), "T1584.001", "Compromise Infrastructure: Domains"),
     (re.compile(r"\bIDOR\b|insecure direct object", re.I), "T1190", "Exploit Public-Facing Application (IDOR)"),
@@ -10963,7 +11212,10 @@ _CONF_CONF_RX = re.compile(
     r"volcad\w*|\bdump\b|expone\b|expuest\w*|habilitad\w*|deshabilitad\w*|permitid\w*|\bpermite\b|"
     r"responde\b|devuelve\b|detectad\w*|encontrad\w*|hallad\w*|abiert\w*|accede\b|entr[óo]\b|"
     r"credencial aportada v[áa]lida|(?<!no )\blegibles?(?:\(s\))?(?!\w)|escribible \(WRITE\)|\bbot[íi]n\b[^\n]*\(cred|^bot[íi]n\b|"
-    r"clave privada SSH descargada|State:\s*VULNERABLE", re.I)
+    r"clave privada SSH descargada|State:\s*VULNERABLE|"
+    # leído de las tablas del agente o contestado por él
+    r"^SNMP(?:v3)?: (?:community de lectura v|el equipo tiene m|IPv6 del|rutas a|vecinos en|monta carpetas|"
+    r"discos y montajes|lectura sin contrase|usuario\(s\) que existen)", re.I)
 # El grafo de ataque DEDUCE sobre lo ya detectado: nunca es algo observado
 _CONF_DEDUCED_RX = re.compile(r"^(?:Camino a Domain Admin|Paso \d+/\d+)")
 
@@ -27724,6 +27976,9 @@ _TIPS = (
      "Una community SNMP legible suele filtrar más de lo que parece: procesos en ejecución (a "
      "veces con contraseñas en los argumentos), interfaces de red, y en routers/switches a "
      "veces hasta el propio community de ESCRITURA."),
+    (re.compile(r"SNMPv3: (lectura sin|usuario\(s\) que existen)", re.I),
+     "SNMPv3 cambia la community por usuario y contraseña, pero el agente dice si un usuario existe "
+     "antes de pedirle la clave. Prueba primero las contraseñas que ya tengas: se suelen repetir."),
     (re.compile(r"acceso (remoto )?gr[áa]fico SIN autenticaci[oó]n", re.I),
      "Es acceso directo a la sesión gráfica activa de un usuario — mira qué hay abierto en "
      "pantalla antes de tocar nada; a veces la propia sesión ya tiene credenciales a la vista."),

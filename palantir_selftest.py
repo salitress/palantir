@@ -1830,6 +1830,161 @@ def _selftest_aud_nxc():
     # fin del lote nxc
 
 
+def _selftest_snmp():
+    """2.46.0: redes, discos y SNMPv3. Las salidas están copiadas de un snmpd 5.9.4 real de laboratorio."""
+    saved = {n: globals()[n] for n in ("run_capture", "have", "SNMP_WORDLIST", "_commands_log")}
+    tables = (
+        '.1.3.6.1.2.1.2.2.1.2.1 = STRING: "lo"\n.1.3.6.1.2.1.2.2.1.2.2 = STRING: "eth0"\n'
+        '.1.3.6.1.2.1.2.2.1.2.3 = Hex-STRING: 65 74 68 31 00 \n.1.3.6.1.2.1.2.2.1.2.4 = STRING: "docker0"\n'
+        ".1.3.6.1.2.1.4.20.1.3.10.10.11.50 = IpAddress: 255.255.254.0\n"
+        ".1.3.6.1.2.1.4.20.1.3.127.0.0.1 = IpAddress: 255.0.0.0\n"
+        ".1.3.6.1.2.1.4.20.1.3.172.16.5.10 = IpAddress: 255.255.255.0\n"
+        ".1.3.6.1.2.1.4.20.1.3.172.17.0.1 = IpAddress: 255.255.0.0\n"
+        ".1.3.6.1.2.1.4.34.1.3.1.4.10.10.11.50 = INTEGER: 2\n.1.3.6.1.2.1.4.34.1.3.1.4.127.0.0.1 = INTEGER: 1\n"
+        ".1.3.6.1.2.1.4.34.1.3.1.4.172.16.5.10 = INTEGER: 3\n.1.3.6.1.2.1.4.34.1.3.1.4.172.17.0.1 = INTEGER: 4\n"
+        ".1.3.6.1.2.1.4.34.1.3.2.16.222.173.190.239.0.0.0.0.0.0.0.0.0.10.0.1 = INTEGER: 2\n"
+        ".1.3.6.1.2.1.4.34.1.3.2.16.254.128.0.0.0.0.0.0.0.0.0.0.0.0.0.5 = INTEGER: 2\n"
+        ".1.3.6.1.2.1.4.24.4.1.1.0.0.0.0.0.0.0.0.0.10.10.10.2 = IpAddress: 0.0.0.0\n"
+        ".1.3.6.1.2.1.4.24.4.1.1.172.16.5.0.255.255.255.0.0.0.0.0.0 = IpAddress: 172.16.5.0\n"
+        ".1.3.6.1.2.1.4.24.4.1.1.192.168.77.0.255.255.255.0.0.172.16.5.1 = IpAddress: 192.168.77.0\n"
+        ".1.3.6.1.2.1.4.22.1.2.3.172.16.5.20 = Hex-STRING: 02 00 00 00 00 20 \n"
+        ".1.3.6.1.2.1.4.22.1.2.3.172.16.5.255 = Hex-STRING: FF FF FF FF FF FF \n"
+        ".1.3.6.1.2.1.4.22.1.2.2.10.10.10.7 = Hex-STRING: 02 00 00 00 00 07 \n"
+        ".1.3.6.1.2.1.4.22.1.2.2.224.0.0.22 = Hex-STRING: 01 00 5E 00 00 16 \n"
+        '.1.3.6.1.2.1.25.2.3.1.3.1 = STRING: "Physical memory"\n.1.3.6.1.2.1.25.2.3.1.3.31 = STRING: "/"\n'
+        '.1.3.6.1.2.1.25.2.3.1.3.52 = STRING: "/dev/shm"\n.1.3.6.1.2.1.25.2.3.1.3.60 = STRING: "/mnt/copias"\n'
+        '.1.3.6.1.2.1.25.2.3.1.3.61 = STRING: "D:\\\\ Label:Datos  Serial Number 9c0d4ae5"\n'
+        '.1.3.6.1.2.1.25.3.8.1.3.1 = ""\n.1.3.6.1.2.1.25.3.8.1.3.5 = STRING: "10.0.0.5:/backup"\n')
+    ok = '.1.3.6.1.2.1.1.1.0 = STRING: "Linux vm"\n'
+    nodata = " = No Such Object available on this agent at this OID\n"
+    denied = "Error in packet\nReason: authorizationError (access denied to that object)\nFailed object: .1.3.6.1.2.1.1.1.0\n"
+
+    def texts(res, sev=None):
+        return [t for s, t in res["findings"] if sev in (None, s)]
+
+    def table(oid):
+        rows = [l for l in tables.splitlines() if l.startswith("." + oid + ".")]
+        return "\n".join(rows) or "." + oid + nodata
+
+    try:
+        # ── tablas → hallazgos
+        net = _parse_snmp_net(tables)
+        assert {str(a): v for a, v in net["ips"].items()}["172.16.5.10"] == ("255.255.255.0", "eth1"), net["ips"]
+        assert _parse_snmp_net("") == {"ips": {}, "routes": {}, "arp": [], "remote": [], "disks": []}
+        assert _parse_snmp_net(".1.3.6.1.2.1.4.34.1.3.2.16.1.2 = INTEGER: 1\n.1.3.6.1.2.1.4.34.1.3.9 = INTEGER: 1\n"
+                               ".1.3.6.1.2.1.4.20.1.3.999.1.1.1 = IpAddress: 255.0.0.0\n"
+                               ".1.3.6.1.2.1.4.24.4.1.1.1.2 = IpAddress: 1.2.3.4\n")["ips"] == {}
+        res = _fp("snmp", "SNMP", [161])
+        _snmp_net_findings(res, "10.10.11.50", tables)
+        assert texts(res) == [
+            "SNMP: el equipo tiene más IP: 172.16.5.10/24 (eth1), 172.17.0.1/16 (docker0) — otra red a la que pivotar desde él",
+            "SNMP: IPv6 del equipo: dead:beef::a:1 — a veces el cortafuegos solo filtra IPv4",
+            "SNMP: rutas a otras redes: 192.168.77.0/24 por 172.16.5.1",
+            "SNMP: vecinos en sus otras redes (tabla ARP): 172.16.5.20",
+            "SNMP: monta carpetas de otro servidor: 10.0.0.5:/backup",
+            "SNMP: discos y montajes poco habituales: /mnt/copias, D:\\ Label:Datos"], texts(res)
+        assert {_confidence_for("media", t) for t in texts(res)} == {"confirmado"} == {_confidence_for("alta", t) for t in (
+            "SNMPv3: lectura sin contraseña con usuario(s): ana", "SNMPv3: usuario(s) que existen y piden contraseña: ana")}
+        cmds = [c.split("   #")[0] for cs in res["_cmd_for"].values() for c in cs]
+        assert cmds == ["sudo nmap -6 -Pn -p- --min-rate 1000 dead:beef::a:1", "sudo palantir 172.16.5.20 --tunnel",
+                        "showmount -e 10.0.0.5"], cmds
+        # solo la red de contenedores: informativo, no una segunda red de verdad
+        res = _fp("snmp", "SNMP", [161])
+        _snmp_net_findings(res, "10.10.11.50", "\n".join(l for l in tables.splitlines() if "docker0" in l or "172.17.0.1" in l))
+        assert [s for s, _t in res["findings"]] == ["info"], res["findings"]
+        res = _fp("snmp", "SNMP", [161])
+        _snmp_net_findings(res, "caja.htb", '.1.3.6.1.2.1.25.3.8.1.3.1 = STRING: "//nas/datos"\n')
+        assert any(c.startswith("smbclient -N -L //nas ") for cs in res["_cmd_for"].values() for c in cs), res["_cmd_for"]
+        # agente viejo: rutas por ipRouteTable
+        old = _parse_snmp_net(".1.3.6.1.2.1.4.21.1.11.192.168.77.0 = IpAddress: 255.255.255.0\n")
+        assert [str(n) for n in old["routes"]] == ["192.168.77.0/24"], old
+
+        # ── recorrido
+        calls = []
+
+        def walk(answer):
+            def run(cmd, timeout=None, **kw):
+                calls.append(cmd)
+                out = answer(cmd)
+                return out if isinstance(out, tuple) else (0, out)
+            globals()["run_capture"] = run
+        walk(lambda cmd: table(cmd[-1]))
+        res = _fp("snmp", "SNMP", [161])
+        assert _snmp_walk_juicy(res, "10.10.11.50", "public") is True and not res.get("gaps"), res
+        assert not any(_SNMP_ROUTE_OLD_OID in c for c in calls), "la tabla antigua sobra si la nueva da rutas"
+        # SNMPv1: la tabla vacía sale con rc 0 y sin texto; no es «dejó de responder»
+        walk(lambda cmd: "")
+        assert _snmp_walk_juicy(_fp("snmp", "SNMP", [161]), "10.10.11.50", "public", "-v1") is False
+        # callado: se para a la tercera tabla y no se sabe nada
+        calls.clear()
+        walk(lambda cmd: (1, "Timeout: No Response from 10.10.11.50"))
+        assert _snmp_walk_juicy(_fp("snmp", "SNMP", [161]), "10.10.11.50", "public") is None and len(calls) < 6, len(calls)
+        # cortado a mitad: hay datos, pero se avisa; y un proceso que se llama «Timeout» no es un corte
+        walk(lambda cmd: (1, table(cmd[-1]) + "\nTimeout: No Response from 10.10.11.50"))
+        res = _fp("snmp", "SNMP", [161])
+        _snmp_walk_juicy(res, "10.10.11.50", "public")
+        assert any("incompleta" in g for g in res.get("gaps", [])), res.get("gaps")
+        walk(lambda cmd: '.1.3.6.1.2.1.25.4.2.1.5.7 = STRING: "--Timeout: No Response"\n')
+        res = _fp("snmp", "SNMP", [161])
+        _snmp_walk_juicy(res, "10.10.11.50", "public")
+        assert not res.get("gaps"), res.get("gaps")
+
+        # ── SNMPv3
+        assert [_snmp_v3_state(o) for o in ("snmpget: Unknown user name", denied, "snmpget: Unsupported security level", ok,
+                                            ".1.3.6.1.2.1.1.1.0" + nodata, "snmpget: Timeout", "")] == [
+            "no existe", "existe", "existe", "abierto", "abierto", None, None]
+        globals().update(have=lambda t: t != "onesixtyone", _commands_log=lambda: None)
+
+        def agent(users, v2=lambda cmd: (1, "Timeout: No Response from 10.10.11.50")):
+            def answer(cmd):
+                if "-v3" not in cmd:
+                    return v2(cmd)
+                state = users.get(cmd[cmd.index("-u") + 1], users.get("*", "no existe"))
+                if state == "abierto":
+                    return ok if cmd[0] == "snmpget" else table(cmd[-1])
+                return (1, "snmpget: Timeout") if state is None else (2, denied if state == "existe" else "snmpget: Unknown user name")
+            return answer
+        port = [{"port": 161, "proto": "udp", "state": "open"}]
+        walk(agent({"monitor": "existe"}))
+        res = fp_snmp("10.10.11.50", port, [], {}, True)
+        assert texts(res) == ["SNMPv3: usuario(s) que existen y piden contraseña: monitor"], res["findings"]
+        assert any("snmpget -v3 -l authNoPriv -u monitor " in n and "authorizationError" in n for n in res["next"]), res["next"]
+        assert not any(n.startswith("hydra") for n in res["next"]) and not res.get("gaps"), res
+        # el correo de sysContact da un nombre que no está en la lista, y ese usuario lee sin contraseña
+        def limited(cmd):
+            if cmd[-1].startswith("1.3.6.1.2.1.1"):
+                return ok + '.1.3.6.1.2.1.1.4.0 = STRING: "Ana <ana.inventada@lab.test>"\n'
+            return "." + cmd[-1] + nodata
+        walk(agent({"ana.inventada": "abierto"}, limited))
+        res = fp_snmp("10.10.11.50", port, [], {}, True)
+        assert any("lectura sin contraseña" in t and "ana.inventada" in t for t in texts(res, "alta")), res["findings"]
+        assert any("172.16.5.10/24 (eth1)" in t for t in texts(res, "media")), res["findings"]
+        assert any(n.startswith("snmpbulkwalk -v3 -l noAuthNoPriv -u ana.inventada 10.10.11.50 ") for n in res["next"]), res["next"]
+        # no distingue usuarios: ningún nombre «existe»
+        walk(agent({"*": "existe"}))
+        res = fp_snmp("10.10.11.50", port, [], {}, True)
+        assert len(texts(res)) == 1 and "no distingue" in texts(res)[0], res["findings"]
+        # sin --aggressive no se prueban nombres; sin SNMPv3 no se dice nada de él
+        calls.clear()
+        walk(agent({"monitor": "existe"}))
+        res = fp_snmp("10.10.11.50", port, [], {}, False)
+        assert sum("-v3" in c for c in calls) == 1 and any("usuarios sin probar" in t for t in texts(res)), calls
+        walk(agent({"*": None}))
+        res = fp_snmp("10.10.11.50", port, [], {}, True)
+        assert not res["findings"] and not res.get("gaps"), res
+        # deja de contestar a media lista: hueco, no «ninguno existe»
+        walk(agent({_SNMP_V3_CONTROL: "no existe", "*": None}))
+        res = fp_snmp("10.10.11.50", port, [], {}, True)
+        assert any("faltan nombres" in g for g in res.get("gaps", [])), res
+        # con una community que lo enseña todo no hace falta v3
+        calls.clear()
+        walk(agent({"monitor": "existe"}, lambda cmd: ok if cmd[-1].startswith("1.3.6.1.2.1.1") else table(cmd[-1])))
+        fp_snmp("10.10.11.50", port, [], {}, True)
+        assert not any("-v3" in c for c in calls), calls
+    finally:
+        globals().update(saved)
+
+
 def _selftest_ad_245():
     """2.45.0: avisos de spoofing, usuario = contraseña, blind kerberoasting y SCCM por LDAP. Los LDIF son
     salida real de ldapsearch contra un DC Samba con las clases mSSMS* publicadas."""
@@ -19183,6 +19338,7 @@ def _selftest_impl():
     _selftest_parsers()
     _selftest_oscp_safe()
     _selftest_ad_245()
+    _selftest_snmp()
     _selftest_aud_smb()
     _selftest_aud_nxc()
     _selftest_aud_ldap()

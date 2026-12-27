@@ -89,6 +89,10 @@ Banner + aviso de correo en claro (sin TLS). **SSH** → algoritmos/métodos/hos
 
 `snmpwalk -c public` y, si responde, **walk dirigido a OIDs jugosos**: procesos y **sus parámetros** (credenciales en la línea de comando), software instalado, usuarios Windows y puertos locales; con `--aggressive`, `onesixtyone` (brute de community).
 
+**Redes y discos:** de las tablas del agente saca las **otras IP del equipo** (segunda red a la que pivotar), su **IPv6** (a veces el cortafuegos solo filtra IPv4), las **rutas**, los **vecinos** de la tabla ARP y los **discos y carpetas montadas** desde otro servidor. Se descarta lo que no aporta: loopback, la ruta por defecto, la red del propio objetivo y los montajes de fábrica.
+
+**SNMPv3:** si ninguna community lo enseña todo, comprueba si el agente habla v3 y, sin contraseña, **qué usuarios existen** (una treintena de nombres habituales, más los que salgan en el correo de contacto) y si alguno **lee sin autenticarse**; en ese caso recorre el árbol con él. Antes prueba un nombre inventado: si el agente no lo rechaza, no distingue y no se da ninguno por bueno. Las contraseñas no se prueban: se deja el comando. No uses `hydra` para eso, porque en SNMPv3 da por buena la primera que prueba. `--no-aggressive` quita la prueba de nombres.
+
 ## Web / IIS
 
 Mini-recon: `whatweb` (fingerprint) + cabeceras NSE + **`wafw00f`** (detecta WAF ANTES de que la Fase 6/7 fuzzeen; si lo hay, sugiere `--stealth`); si es **IIS/ASP.NET**, enumeración de **nombres cortos 8.3** (tilde) y chequeo de **WebDAV**. Además, **comprobación automática de solo lectura**: `OPTIONS` (métodos realmente permitidos + WebDAV) y GET **verificado por contenido** de ficheros sensibles típicos (`trace.axd`, `elmah.axd`, `web.config`, `.git/HEAD`, `server-status`, `.env`, `phpinfo`) **y de `.well-known/security.txt` + `.well-known/openid-configuration`**.

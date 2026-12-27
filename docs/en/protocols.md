@@ -89,6 +89,10 @@ Banner + a plaintext-mail warning (no TLS). **SSH** → algorithms/methods/hostk
 
 `snmpwalk -c public` and, if it answers, a **targeted walk of juicy OIDs**: processes and **their arguments** (credentials on the command line), installed software, Windows users and local ports; with `--aggressive`, `onesixtyone` (community brute force).
 
+**Networks and disks:** from the agent's tables it pulls the host's **other IPs** (a second network to pivot into), its **IPv6** (firewalls sometimes only filter IPv4), the **routes**, the **neighbours** in the ARP table, and **disks and folders mounted** from another server. Whatever adds nothing is dropped: loopback, the default route, the target's own network and stock mounts.
+
+**SNMPv3:** if no community shows everything, it checks whether the agent speaks v3 and, with no password, **which users exist** (about thirty common names, plus any found in the contact email) and whether any of them **reads without authenticating**; if so, it walks the tree with that user. It tries a made-up name first: if the agent doesn't reject it, it can't tell users apart and none is reported as valid. Passwords are not tried: the command is printed instead. Don't use `hydra` for that, because in SNMPv3 it reports the first one it tries as valid. `--no-aggressive` skips the name check.
+
 ## Web / IIS
 
 A quick recon pass: `whatweb` (fingerprint) + NSE headers + **`wafw00f`** (WAF detection BEFORE phase 6/7 fuzz; if there's one, suggests `--stealth`); if it's **IIS/ASP.NET**, **8.3 short-name** enumeration and a **WebDAV** check. Plus an **automatic read-only check**: `OPTIONS` (which methods are actually allowed + WebDAV) and a content-**verified** GET of typical sensitive files (`trace.axd`, `elmah.axd`, `web.config`, `.git/HEAD`, `server-status`, `.env`, `phpinfo`) **and of `.well-known/security.txt` + `.well-known/openid-configuration`** — the content check avoids the false positive of a server that answers 200 to everything.

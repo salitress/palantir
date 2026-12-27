@@ -42,7 +42,7 @@ Every command is printed with its *why*. `nxc` protocols share a **default- cred
 | Kerberos / Docker API | Confirms it's a DC + **real user enumeration over Kerberos** (`kerbrute userenum`, no lockout risk) if a domain is known, plus, with **`--spray PASS`**, **automatic password spraying** (`kerbrute passwordspray --safe`) against the discovered accounts; unauthenticated Docker API → trivial RCE if it answers. |
 | SMTP | `EHLO`+`VRFY`, user enumeration/open relay. |
 | IMAP / POP3 / SSH | Banner/algorithms + next steps; SSH also flags Terrapin (CVE-2023-48795) and weak CBC/MAC/host-key/KEX algorithms, plus post-foothold recs (linpeas/pspy) after a confirmed credential. |
-| SNMP | `snmpwalk` + a targeted walk of juicy OIDs. If `public` doesn't answer, community brute force with `onesixtyone` (on by default; `--no-aggressive` turns it off). |
+| SNMP | `snmpwalk` + a targeted walk of juicy OIDs (processes, software, users, other networks, disks) and SNMPv3 users. If `public` doesn't answer, community brute force with `onesixtyone` (on by default; `--no-aggressive` turns it off). |
 | Web / IIS | `whatweb`+`wafw00f`+sensitive-file checks + missing security headers (HSTS/CSP/X-Frame-Options/X-Content-Type-Options); `--nikto`/`--cms-scan`/`--crawl`/`--nuclei` opt-in. |
 | MySQL / PostgreSQL / Oracle / IPMI / Redis / rsync | NSE + next steps. |
 | Elasticsearch / CouchDB / Memcached | Unauthenticated access. |

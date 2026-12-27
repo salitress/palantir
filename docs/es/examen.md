@@ -26,7 +26,7 @@ La guía del examen prohíbe expresamente el *spoofing* ("IP, ARP, DNS, NBNS, et
 
 ## Qué sigue activo
 
-nmap `-sV` y NSE de detección, ffuf, listado y botín de shares (la descarga es de solo lectura), credenciales por defecto/anónimas, fuerza bruta de community SNMP si `public` no responde (`--no-aggressive` la quita), petición de hashes Kerberoast/AS-REP (solo escribe ficheros locales), sonda `SITE CPFR` de mod_copy (nunca hace `CPTO`), `certipy find` y enumeración LDAP. Con una credencial tuya, esa enumeración también lee secretos que la cuenta ya puede ver (LAPS, gMSA, GPP `cpassword`): revísalo si tu scope es más estricto.
+nmap `-sV` y NSE de detección, ffuf, listado y botín de shares (la descarga es de solo lectura), credenciales por defecto/anónimas, fuerza bruta de community SNMP si `public` no responde y prueba de nombres de usuario SNMPv3, sin contraseñas (`--no-aggressive` quita las dos), petición de hashes Kerberoast/AS-REP (solo escribe ficheros locales), sonda `SITE CPFR` de mod_copy (nunca hace `CPTO`), `certipy find` y enumeración LDAP. Con una credencial tuya, esa enumeración también lee secretos que la cuenta ya puede ver (LAPS, gMSA, GPP `cpassword`): revísalo si tu scope es más estricto.
 
 Los flags a revisar dos veces antes de un examen son **`--nuclei`**, **`--lfi`** y **`--odat-brute`** — los tres opt-in, apagados por defecto:
 

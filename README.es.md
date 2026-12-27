@@ -165,7 +165,7 @@ Con todos los matices, en [fases](docs/es/fases.md).
 | **MSSQL, MySQL, PostgreSQL, Oracle** | Cuentas de fábrica y versión. |
 | **Redis, Elasticsearch, CouchDB, Memcached** | Si dejan entrar sin contraseña. |
 | **DNS** | Transferencia de zona y protección del correo. Con un dominio, también WHOIS, certificados públicos y DNS pasivo. |
-| **SNMP** | Comunidades por defecto e información del sistema. |
+| **SNMP** | Comunidades por defecto, información del sistema, otras redes del equipo y usuarios de SNMPv3. |
 | **NFS / rsync** | Qué carpetas se comparten y con qué permisos. |
 | **SMTP, IMAP, POP3** | Usuarios, reenvío abierto y correo sin cifrar. |
 | **MongoDB, Cassandra, Docker, distccd, X11, git, CUPS, Finger, SIP, IPMI…** | Accesos sin autenticar y siguientes pasos. |

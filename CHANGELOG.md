@@ -6,11 +6,26 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.46.0] - 2026-12-27
 
-Solo toca el `--selftest`: no cambia nada de lo que hace palantir.
+SNMP cuenta mucho más: qué otras redes ve el equipo y qué usuarios de SNMPv3 existen.
+Probado contra un `snmpd` real de laboratorio, no contra una máquina de Hack The Box.
+
+### Added
+- **Redes del equipo por SNMP**: otras IP (con su interfaz), IPv6, rutas y vecinos de la tabla ARP, sin
+  repetir la red del objetivo ni lo que tiene cualquier equipo. Las redes de contenedores salen como `info`.
+- **Discos y montajes**: los poco habituales, y las carpetas montadas desde otro servidor (NFS/SMB) con el
+  comando para mirarlo.
+- **SNMPv3 sin credenciales**: detecta si el agente lo habla, qué usuarios existen y si alguno lee sin
+  contraseña (y entonces recorre el árbol con él). Prueba también los nombres del correo de contacto. Las
+  contraseñas no se prueban: deja el comando. `hydra` no se sugiere porque en SNMPv3 da por buena la primera.
+
+### Changed
+- Si el agente SNMP calla en tres tablas seguidas, se deja de insistir (eran 6 s perdidos por tabla).
 
 ### Fixed
+- Una tabla SNMP que se corta a mitad ya se declara incompleta en la cobertura.
+- En SNMPv1, una tabla vacía ya no se toma por «el agente dejó de responder».
 - **CI intermitente en rojo: causa real del test del proceso huérfano.** No era falta de espera, como
   se supuso en 2.44.1. Un proceso que muere pasa por `Z` (zombi) y un instante por `X` antes de
   desaparecer; el test solo contaba `Z` como muerto y volvía a mirar después de verlo muerto, así que
