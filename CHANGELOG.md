@@ -6,6 +6,20 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.44.1] - 2026-12-27
+
+Solo toca el `--selftest`: no cambia nada de lo que hace palantir.
+
+### Fixed
+- **CI intermitente en rojo (no era un fallo de palantir).** Tres asserts del
+  `--selftest` dependían del ancho del terminal: bajo `script`/PTY la CI informa a
+  veces un terminal estrecho y `box()` recortaba con «…» el título «RESUMEN · …», el
+  «por qué» de `phase()`, etc., de modo que la subcadena esperada dejaba de estar.
+  Ahora el `--selftest` fija `$COLUMNS` al arrancar (los tests que ejercitan a
+  propósito un terminal estrecho reemplazan `get_terminal_size`, así que no les afecta).
+- La espera a que muera el proceso huérfano tras un timeout de grupo sube de 5 s a 20 s:
+  bajo carga, el `SIGKILL` del grupo y su cosecha por init pueden tardar más.
+
 ## [2.44.0] - 2026-12-27
 
 Módulos de solo lectura de NetExec 1.6.0 y tres cabos sueltos de la auditoría 2.41.0.

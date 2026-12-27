@@ -4292,6 +4292,14 @@ def _selftest_impl():
     # el early-return de OSCP-safe y reventarían ~20 asserts que esperan la ejecución.
     globals()["OSCP_SAFE"] = False
 
+    # Ancho de terminal FIJO para todo el selftest: muchos asserts comprueban que una subcadena larga
+    # (el título «RESUMEN · …», el «por qué» de phase(), etc.) sale ENTERA en una caja. Bajo `script`/PTY
+    # la CI informa a veces un terminal estrecho (shutil.get_terminal_size lee $COLUMNS primero) y box()
+    # recortaba con «…» → rojo intermitente, no un fallo de palantir. Fijarlo aquí lo hace determinista;
+    # los tests que ejercitan a propósito un terminal estrecho REEMPLAZAN get_terminal_size (no leen
+    # $COLUMNS), así que no les afecta.
+    os.environ["COLUMNS"], os.environ["LINES"] = "120", "50"
+
     def _nxl(mod, msg, proto_port="445", host="DC01"):
         """Línea con el formato REAL del logger de nxc (nxc/logger.py v1.5.1): nombre del módulo en
         MAYÚSCULAS, cortado a 8 car. + '...' si mide más de 11, luego IP, puerto, host y mensaje."""
@@ -18555,9 +18563,10 @@ def _selftest_impl():
     assert any("Nikto 80: PARCIAL (cortado a los 0.3 s)" in t for _s, t in _tf["findings"]) and len(_web_gaps(_tf)) == 1
     # el hijo huérfano recibe la señal del grupo, pero tarda un instante en morir: se espera a ello con tope
     # (antes se comprobaba al momento → carrera que ponía la CI en rojo de vez en cuando, no un fallo de palantir)
-    # Visto fallar UNA vez en la CI aun con los 5 s, sin reproducirlo en local: si vuelve, que diga el estado del proceso.
+    # Visto fallar con 5 s en una CI cargada (el SIGKILL del grupo y su cosecha por init pueden tardar más de
+    # lo normal bajo carga), sin reproducirlo en local: tope amplio (20 s) y, si aun así vuelve, que diga el estado.
     _hijo = (_tdir / "hijo").read_text().strip()
-    assert _espera(lambda: not _alive(_hijo)), f"hijo {_hijo} vivo: {Path(f'/proc/{_hijo}/stat').read_text()[:120]}"
+    assert _espera(lambda: not _alive(_hijo), s=20), f"hijo {_hijo} vivo: {Path(f'/proc/{_hijo}/stat').read_text()[:120]}"
     assert not (_tdir / "nikto_80.log.done").exists(), _ts.jobs[0].result
 
     # Ctrl-C esperando a los escáneres: los corta (aunque ignoren SIGINT), conserva lo suyo y el run sigue;
