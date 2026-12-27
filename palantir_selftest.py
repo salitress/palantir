@@ -14992,6 +14992,9 @@ def _selftest_impl():
         assert all(_vis_len(_r) <= 24 for _r in _nrows), \
             f"box más ancha que la terminal real (24 cols): {[_vis_len(_r) for _r in _nrows]}"
         assert len({_vis_len(_r) for _r in _nrows}) == 1, "box descuadra en terminal estrecha"
+        # 0 columnas (terminal que no sabe su tamaño, tal cual lo devuelve Python 3.10) → ancho por defecto
+        shutil.get_terminal_size = lambda fallback=(100, 24): os.terminal_size((0, 0))
+        assert (_box_inner(), _term_cols()) == (96, 100), (_box_inner(), _term_cols())
     finally:
         shutil.get_terminal_size = _real_gts
     # wrap=True (quick wins): una línea larguísima se PARTE en varias (no se trunca),

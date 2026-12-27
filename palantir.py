@@ -342,8 +342,10 @@ def _box_inner():
     ancha que la pantalla, la terminal la envolvía sola y el marco se descuadraba exactamente
     igual que el bug de los emoji anchos (mismo síntoma, causa distinta). El suelo de 10 aquí es
     solo defensivo, para no dejar `inner` en 0/negativo si algo informa un tamaño absurdo — con
-    una terminal así de estrecha de verdad no hay mucho más que hacer salvo no reventar."""
-    cols = min(shutil.get_terminal_size((100, 24)).columns, _BOX_MAXW_CAP)
+    una terminal así de estrecha de verdad no hay mucho más que hacer salvo no reventar.
+    0 columnas = el terminal no sabe su tamaño (CI, consola serie, algunos `docker -t`): Python 3.10
+    devuelve ese 0 en vez del valor de reserva, y las cajas salían de 10 caracteres."""
+    cols = min(shutil.get_terminal_size((100, 24)).columns or 100, _BOX_MAXW_CAP)
     return max(10, cols - 4)
 
 
@@ -33417,7 +33419,7 @@ def _load_rc_args(path=None):
 def _term_cols():
     """Ancho de terminal para la ayuda (tope 130: más allá, las líneas se estiran y cuesta leerlas)."""
     try:
-        return max(40, min(shutil.get_terminal_size((100, 24)).columns, 130))
+        return max(40, min(shutil.get_terminal_size((100, 24)).columns or 100, 130))
     except OSError:
         return 100
 

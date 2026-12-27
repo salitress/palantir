@@ -27,6 +27,9 @@ documentación contra el código. Lo que palantir lanza contra un objetivo **no 
   con Kerberos (`-k` y el FQDN del DC). Con `--hide-secrets` siguen tapados.
 - **`palantir --selftest` en un terminal se quedaba colgado**: una prueba esperaba una
   tecla sin enseñar la pregunta. Las pruebas corren ahora sin teclado.
+- **Terminal que no sabe su tamaño** (0 columnas: CI, consola serie, algún `docker -t`)
+  con Python 3.10: las cajas salían de 10 caracteres de ancho. Ahora usan el ancho por
+  defecto, como ya pasaba con Python 3.11 o posterior.
 - Textos de `--help` que no coincidían con el código: `--install-missing` (no instala
   `mongosh`), `--no-preflight` (sí lista lo que falta), `--userenum-wordlist`,
   `--min-rate`, `--local-auth` y `--no-oscp-safe`.
