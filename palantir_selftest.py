@@ -1979,6 +1979,79 @@ def _selftest_aud_ldap():
     assert ("oculto", "workstation01", "?") in _rows, _rows
     assert len(_rows) == 2, _rows   # la fila SIN nombre ('?,?,?') se sigue descartando
 
+    # ── Módulos de solo lectura de NetExec 1.6.0 (formatos CONFIRMADOS contra un DC Samba real) ──
+    # _nxc_missing_mods: con una sola ejecución, quita TODOS los -M que la lista «choose from» no trae
+    # (antes _run_nxc_mods relanzaba nxc una vez por módulo ausente).
+    _ic = ("nxc: error: argument -M/--module: invalid choice: 'get-scriptpath' "
+           "(choose from 'enum_av', 'enum_cve', 'spooler')")
+    assert _nxc_missing_mods(_ic, ("get-scriptpath", "wds_mdt", "enum_av")) == ["get-scriptpath", "wds_mdt"], \
+        _nxc_missing_mods(_ic, ("get-scriptpath", "wds_mdt", "enum_av"))
+    assert _nxc_missing_mods("otro error cualquiera", ("enum_av",)) == []   # sin lista fiable: no adivina
+
+    # get-scriptpath: 'User: <cuenta> ScriptPath: <ruta>' (la ruta puede traer espacios y backslashes)
+    _sp = _parse_scriptpath(_nxl("get-scriptpath", "User: Administrator        ScriptPath: \\\\srv02\\netlogon scripts\\map.vbs") + "\n"
+                            + _nxl("get-scriptpath", "User: amy.lee              ScriptPath: ventas\\logon.bat"))
+    assert _sp == {"\\\\srv02\\netlogon scripts\\map.vbs": ["Administrator"], "ventas\\logon.bat": ["amy.lee"]}, _sp
+
+    # wds_mdt por LDAP: servidores WDS publicados (preferir el 'DNS name' al 'Server DN')
+    _wsrv = _parse_wds_servers(_nxl("wds_mdt", "Server DN: CN=DC,OU=Domain Controllers,DC=lab,DC=test") + "\n"
+                               + _nxl("wds_mdt", "Connection point: CN=DC-Remote-Installation-Services,CN=DC,DC=lab,DC=test") + "\n"
+                               + _nxl("wds_mdt", "DNS name: dc.lab.test (10.9.9.10)"))
+    assert _wsrv == ["dc.lab.test (10.9.9.10)"], _wsrv
+
+    # wds_mdt por SMB: credenciales de los ficheros de despliegue (una contraseña con '=' y espacios,
+    # el AdministratorPassword sin usuario → Administrator, dedup entre imágenes idénticas)
+    _wblk = _parse_wds_mdt(
+        _nxl("wds_mdt", "[+] Found deployment settings in DeploymentShare$\\Control\\CustomSettings.ini") + "\n"
+        + _nxl("wds_mdt", "  DomainAdmin=joiner") + "\n"
+        + _nxl("wds_mdt", "  DomainAdminPassword=Join Pass=9") + "\n"
+        + _nxl("wds_mdt", "  DomainAdminDomain=lab.test") + "\n"
+        + _nxl("wds_mdt", "  AdminPassword=LocalPass!") + "\n"
+        + _nxl("wds_mdt", "  SafeModeAdminPassword=%DSRM%") + "\n"   # variable MDT sin resolver → se ignora
+        + _nxl("wds_mdt", "[+] Found deployment settings in REMINST\\...\\unattend.xml") + "\n"
+        + _nxl("wds_mdt", "  DomainAdmin=joiner") + "\n"
+        + _nxl("wds_mdt", "  DomainAdminDomain=lab.test") + "\n"
+        + _nxl("wds_mdt", "  DomainAdminPassword=Join Pass=9"))   # misma credencial, no se duplica
+    _wcreds = _wds_mdt_creds(_wblk)
+    assert ("lab.test", "joiner", "Join Pass=9") in [(d, u2, p) for d, u2, p, _w, _s in _wcreds], _wcreds
+    assert ("", "Administrator", "LocalPass!") in [(d, u2, p) for d, u2, p, _w, _s in _wcreds], _wcreds
+    assert not any(p == "%DSRM%" for _d, _u, p, _w, _s in _wcreds), _wcreds   # variable sin resolver, fuera
+    assert sum(u2 == "joiner" for _d, u2, _p, _w, _s in _wcreds) == 1, _wcreds   # dedup entre imágenes
+
+    # onelogon: SDDL con los SID/alias que pueden tomar el canal de Netlogon; sin GPO que case → []
+    _ol = _parse_onelogon(
+        "ONELOGON 10.0.0.1 445 DC [+] Found vulnerable channel allow list in policy '{GPO1}': "
+        "'O:BAG:BAD:(A;;RC;;;S-1-5-21-1-2-3-1107)(A;;RC;;;DC)'")
+    assert _ol == [("{GPO1}", ["S-1-5-21-1-2-3-1107", "DC"])], _ol
+    assert _parse_onelogon("ONELOGON 10.0.0.1 445 DC [-] No matching policies found in SYSVOL Share.") == []
+    assert _parse_onelogon("") is None   # ni miró SYSVOL (login fallido/timeout): NO comprobado
+
+    # rclone: remoto con usuario+contraseña (reutilizable), remoto crypt con clave de cifrado, config cifrado
+    _rc_out = ("RCLONE 10.0.0.1 445 DC [+] [maria] rclone.conf found!\n"
+               "RCLONE 10.0.0.1 445 DC [backup]\n"
+               "RCLONE 10.0.0.1 445 DC type = sftp\n"
+               "RCLONE 10.0.0.1 445 DC user = respaldo\n"
+               "RCLONE 10.0.0.1 445 DC pass = Secreto Inventado9!\n"
+               "RCLONE 10.0.0.1 445 DC [cifrado]\n"
+               "RCLONE 10.0.0.1 445 DC type = crypt\n"
+               "RCLONE 10.0.0.1 445 DC password = ClaveCifr4!\n"
+               "RCLONE 10.0.0.1 445 DC [-] [ana] Encrypted config — skipping.\n")
+    _rem, _lck = _parse_rclone(_rc_out)
+    _by_name = {r[1]: r[2] for r in _rem}
+    assert _by_name["backup"].get("user") == "respaldo" and _by_name["backup"].get("pass") == "Secreto Inventado9!", _rem
+    assert _by_name["cifrado"].get("type") == "crypt" and _by_name["cifrado"].get("password") == "ClaveCifr4!", _rem
+    assert _lck == ["ana"], _lck
+
+    # Integración LDAP (is_dc): get-scriptpath → hallazgo media + comando, wds_mdt → servidor WDS alta
+    _r = _run_ldap([(lambda s: "-M get-scriptpath" in s and "-M wds_mdt" in s,
+                     (0, _nxl("get-scriptpath", "User: svc_bkp              ScriptPath: logon\\bkp.bat") + "\n"
+                         + _nxl("wds_mdt", "Server DN: CN=WDS01,DC=lab,DC=local") + "\n"
+                         + _nxl("wds_mdt", "DNS name: wds01.lab.local (10.0.0.9)")))],
+                   is_dc=True)
+    assert any(sev == "media" and "logon script" in t and "logon\\bkp.bat" in t for sev, t in _r["findings"]), _r["findings"]
+    assert any(sev == "alta" and "servidor(es) WDS publicado" in t and "wds01.lab.local" in t
+               for sev, t in _r["findings"]), _r["findings"]
+
     # fin del lote ldap
 
 
@@ -8392,20 +8465,29 @@ def _selftest_impl():
 
     # _run_nxc_mods: un módulo que el nxc instalado no trae abortaba el LOTE ENTERO (argparse:
     # "invalid choice"); con la release v1.5.1 'enum_cve' tumbaba los 11 chequeos de postura y
-    # 'mssql_cbt' los 4 de MSSQL. Ahora se quita el rechazado y se repite.
+    # 'mssql_cbt' los 4 de MSSQL. Ahora se quitan DE UNA VEZ todos los que la lista «(choose
+    # from …)» no trae (antes se relanzaba nxc uno a uno), y se repite el lote ya saneado.
     _rm_calls = []
 
     def _fake_mods(cmd, timeout=None, quiet=False, **kw):
         _rm_calls.append(cmd)
+        # Esta versión trae adcs/uac/spooler pero NO enum_cve ni otro_dev: argparse los nombra
+        # (el primero) y la lista «choose from» es la completa de módulos válidos.
         for bad in ("enum_cve", "otro_dev"):
             if bad in cmd:
-                return 2, f"usage: nxc [-M MODULE]\nnxc: error: argument -M/--module: invalid choice: '{bad}' (choose from 'adcs', 'uac')"
+                return 2, f"usage: nxc [-M MODULE]\nnxc: error: argument -M/--module: invalid choice: '{bad}' (choose from 'adcs', 'uac', 'spooler')"
         return 0, "SMB 10.0.0.1 445 DC01 [+] ok\nUAC 10.0.0.1 445 DC01 UAC Status: 1"
     _rm_res = _fp("smb", "x", [445])
     _rm_rc, _rm_out, _rm_missing = _run_nxc_mods(_rm_res, ["FAKE_NXC", "smb", "10.0.0.1"], ("uac", "enum_cve", "otro_dev", "spooler"), 30, runner=_fake_mods)
     assert _rm_missing == ["enum_cve", "otro_dev"] and _rm_rc == 0 and "UAC Status: 1" in _rm_out, (_rm_missing, _rm_out)
-    assert len(_rm_calls) == 3 and _rm_calls[-1][3:] == ["-M", "uac", "-M", "spooler"], _rm_calls
-    assert any("enum_cve" in st["cmd"] and st["ok"] is False and "NO se pudo hacer" in st["note"] for st in _rm_res["steps"]), _rm_res["steps"]
+    # UNA sola relanzada (no tres): la lista «choose from» delata enum_cve y otro_dev de golpe.
+    assert len(_rm_calls) == 2 and _rm_calls[-1][3:] == ["-M", "uac", "-M", "spooler"], _rm_calls
+    assert any("enum_cve" in st["cmd"] and "otro_dev" in st["cmd"] and st["ok"] is False
+               and "NO se pudo hacer" in st["note"] for st in _rm_res["steps"]), _rm_res["steps"]
+    # _nxc_missing_mods puro: con una lista «choose from» fiable quita todos los ausentes; si el error
+    # no la trae (p.ej. un fallo de red disfrazado), devuelve [] para no inventarse módulos ausentes.
+    assert _nxc_missing_mods("invalid choice: 'x' (choose from 'uac', 'adcs')", ("uac", "x", "y")) == ["x", "y"]
+    assert _nxc_missing_mods("Connection refused", ("uac", "x")) == []
     _rm_res2 = _fp("smb", "x", [445])
     assert _run_nxc_mods(_rm_res2, ["FAKE_NXC", "smb", "10.0.0.1"], ("uac", "spooler"), 30, runner=_fake_mods)[2] == [] and not _rm_res2["steps"]
 
@@ -15883,6 +15965,31 @@ def _selftest_impl():
     _r151s = _low(out151="")
     assert any("ntlm_reflection calla" in t for _s, t in _r151s["findings"]) and not _r151s.get("gaps"), _r151s
 
+    # onelogon + ntlmsign (NetExec 1.6.0) en la postura SMB sin admin: onelogon (GPO de Netlogon con
+    # VulnerableChannelAllowList) → hallazgo alta; ntlmsign ('NOT enforced') → relay NTLM, hallazgo media.
+    _r16n = _low(_removed
+                 + "           INFO     Not vulnerable to NTLM reflection (UBR   enum_cve.py:104\n"
+                   "                    9000 >= 8148)\n"
+                 + "ONELOGON 10.0.0.5 445 DC [+] Found vulnerable channel allow list in policy "
+                   "'{GPO-A}': 'O:BAG:BAD:(A;;RC;;;S-1-5-11)'\n"
+                 + "NTLMSIGN 10.0.0.5 445 DC - NTLM signing NOT enforced (signed and unsigned logins both accepted)\n")
+    assert any(sv == "alta" and "Onelogon" in t and "{GPO-A}" in t for sv, t in _r16n["findings"]), _r16n["findings"]
+    assert any(sv == "media" and "firma NTLM NO se exige" in t for sv, t in _r16n["findings"]), _r16n["findings"]
+    assert not _r16n.get("gaps"), _r16n.get("gaps")   # enum_cve limpio: la postura no inventa huecos
+
+    # ntlmsign con sesión Kerberos: NO se lanza (hace dos autenticaciones NTLM; el módulo se niega con -k)
+    def _rc_krb(cmd, timeout=None, **kw):
+        assert "ntlmsign" not in cmd, cmd   # jamás debe intentarse por Kerberos
+        return 0, "SMB 10.0.0.5 445 DC [+] lab.test\\ana:x\n"
+    _saved_rc = globals()["run_capture"]
+    globals()["run_capture"] = _rc_krb
+    try:
+        _rk = _fp("smb", "SMB", [445])
+        _smb_lowpriv_posture(_rk, "nxc", "10.0.0.5", "ana", set(), lambda: ["-u", "ana", "-k"],
+                             "-u ana -k", lambda o: o, use_krb=True)
+    finally:
+        globals()["run_capture"] = _saved_rc
+
 
     # dump-computers / get-info-users / get-userPassword / subnets
     # dump-computers (v1.5.1): f"{dNSHostName} ({operatingSystem})" — sin IP
@@ -18686,6 +18793,20 @@ def _selftest_impl():
     # … y su hueco sigue en el ledger de cobertura aunque el --resume no repita ese escáner
     _cov5 = _coverage_from_run(_build_argparser().parse_args(["h"]), [{"port": 80, "proto": "tcp", "name": "http", "product": "", "version": "", "scripts": {}}], [_p5])
     assert any(s == "media" and "Katana 80: NO se pudo comprobar" in t for s, t in _cov5["findings"]), _cov5["findings"]
+    # El ledger de cobertura nombra lo que los opt-in de explotación activa (apagados por OSCP-safe)
+    # dejaron sin comprobar: candidatos a LFI vistos en un .js, y el passwordguesser de Oracle.
+    _cov_lfi = _fp("web", "Web", [80])
+    _cov_lfi["findings"].append(("media", "Katana 80: 2 parámetro(s) en .js candidato(s) a "
+                                          "LFI/path-traversal, NO comprobado(s) (--lfi los prueba) — ?file=, ?page="))
+    _cov_ora = _fp("creds-oracle", "Credenciales por defecto — Oracle TNS", [1521])
+    _cov_ora["next"].append("odat passwordguesser -s 10.0.0.1 -p 1521 -d XE   # NO probado (añade "
+                            "--odat-brute): cuentas/contraseñas por defecto de Oracle contra el SID")
+    _cov_optin = _coverage_from_run(_build_argparser().parse_args(["h"]), [], [_cov_lfi, _cov_ora])["findings"]
+    assert any("Candidatos a LFI" in t and "--lfi" in t for _s, t in _cov_optin), _cov_optin
+    assert any("por defecto de Oracle NO probadas" in t and "--odat-brute" in t for _s, t in _cov_optin), _cov_optin
+    # Con los flags activados NO se nombran (ya se probaron): no se confunde «hecho» con «pendiente».
+    _cov_on = _coverage_from_run(_build_argparser().parse_args(["h", "--lfi", "--odat-brute"]), [], [_cov_lfi, _cov_ora])["findings"]
+    assert not any("Candidatos a LFI" in t or "por defecto de Oracle NO probadas" in t for _s, t in _cov_on), _cov_on
     # repetido y cortado a mitad CON algo: lo que un run anterior terminó entero no se pierde, tampoco al segundo corte
     _m5 = _fp("web", "Web", [80])
     _merge_tool(_m5, "nikto", {"findings": [("media", "Nikto 80: 9 ítem(s)")], "next": [], "steps": []}, "")

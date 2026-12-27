@@ -8,7 +8,7 @@
 
 En cada caso palantir **reporta el hallazgo e imprime el comando exacto** para que lo lances a mano:
 
-- **Volcado de credenciales tras un `(Pwn3d!)` por SMB** (fase 5d): no lanza `--sam`, `--lsa`, `-M lsassy`, `-M iis` ni los dos lotes de módulos de botín y postura (gpp_autologin, eventlog_creds, veeam, keepass_discover, winscp/putty, printnightmare, msol, bitlocker, etc.).
+- **Volcado de credenciales tras un `(Pwn3d!)` por SMB** (fase 5d): no lanza `--sam`, `--lsa`, `-M lsassy`, `-M iis` ni los dos lotes de módulos de botín y postura (gpp_autologin, eventlog_creds, veeam, keepass_discover, winscp/putty, rclone, printnightmare, msol, bitlocker, etc.).
 - **DCSync de la cuenta `krbtgt`** (`impacket-secretsdump -just-dc-user krbtgt`): en su lugar sugiere comprobar el derecho en solo lectura con `nxc ldap ... -M daclread ... RIGHTS=DCSync`; el `secretsdump` queda como paso manual.
 - **Scripts NSE que explotan**: `http-shellshock`, `http-vuln-cve2017-5638` (Struts2), `http-put`, `ftp-vsftpd-backdoor`, `ftp-proftpd-backdoor` y `ssl-heartbleed`. Los de solo detección (ms17-010, double-pulsar, MS15-034, smtp-open-relay, ssl-poodle/ccs, ms12-020) siguen corriendo con `--aggressive`.
 - **Zerologon** (`nxc -M zerologon`): el módulo ejecuta el bypass de autenticación de CVE-2020-1472 (hasta 2000 logins Netlogon falsificados) para "detectar".

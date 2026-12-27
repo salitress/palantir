@@ -175,7 +175,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.43.3"
+__version__ = "2.44.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1591,6 +1591,14 @@ def _coverage_from_run(args, services, footprints, domains=(), vulns=None, udp_o
         extra.append("Sin enumeración de usuarios por Kerberos (--no-userenum).")
     if args.no_loot and any(f.get("proto") == "smb" for f in footprints):
         extra.append("No se revisó el contenido de los shares legibles (--no-loot).")
+    # opt-in de explotación activa apagados: lo que dejan sin comprobar, dicho también aquí (antes solo
+    # salía como hallazgo suelto de la web/Oracle, no en el resumen de cobertura).
+    if not args.lfi and any(_WEB_GAP_LFI_RE.search(str(t)) for f in footprints for _s, t in f.get("findings", [])):
+        extra.append("Candidatos a LFI vistos en un .js NO sondeados (--lfi los prueba; OSCP-safe: apagado por defecto).")
+    if not args.odat_brute and any(f.get("proto") == "creds-oracle"
+                                   and any("passwordguesser" in n and "NO probado" in n for n in f.get("next", []))
+                                   for f in footprints):
+        extra.append("Cuentas/contraseñas por defecto de Oracle NO probadas (--odat-brute; OSCP-safe: apagado por defecto).")
 
     return _coverage_ledger(services, has_creds=_creds_confirmed(footprints), crawl="katana" in ran,
                             nikto="nikto" in ran or _had("Nikto "), cms_scan=cms,
@@ -5701,6 +5709,14 @@ def _nxc_bad_module(out, mods):
     return next((x for x in mods if x.lower() == name), None)
 
 
+def _nxc_missing_mods(out, mods):
+    """Los de `mods` que no están en la lista «(choose from …)» con la que argparse rechaza un -M: así
+    se quitan todos de una vez, sin relanzar nxc por cada uno. [] si no hay lista fiable. Puro."""
+    m = re.search(r"invalid choice: '?[\w+-]+'?\s+\(choose\s+from\s+([^)]*)\)", out or "")
+    listed = set(re.findall(r"[\w+-]+", m.group(1))) if m else set()
+    return [x for x in mods if x not in listed] if any(x in listed for x in mods) else []
+
+
 def _run_nxc_mods(res, base_cmd, mods, timeout, runner=None):
     """Lanza 'nxc … -M a -M b …' (lote de módulos) tolerando que el NetExec instalado NO traiga
     alguno. nxc valida -M con argparse: UN solo módulo desconocido aborta el comando ENTERO
@@ -5716,8 +5732,9 @@ def _run_nxc_mods(res, base_cmd, mods, timeout, runner=None):
         bad = _nxc_bad_module(out, mods)
         if not bad or len(mods) == 1:
             break
-        mods.remove(bad)
-        missing.append(bad)
+        gone = _nxc_missing_mods(out, mods) or [bad]
+        missing += gone
+        mods = [m for m in mods if m not in gone]
     if missing and res is not None:
         _step(res, f"{base_cmd[0]} {base_cmd[1]} -M {' -M '.join(missing)}", False, "",
               note="este NetExec rechazó " + ", ".join(f"'{m}'" for m in missing)
@@ -13828,6 +13845,9 @@ _WEB_TOOLS = {"nikto": "Nikto", "nuclei": "Nuclei", "wpscan": "WPScan", "joomsca
 _WEB_SICK = "la web DEJÓ DE RESPONDER o está saturada; lo de ffuf a esa hora tampoco es fiable: repite con --resume --web-sequential"
 # Hallazgo de un escáner que NO terminó (ver _scan_gap y _WebScans.finish): va también al ledger de cobertura.
 _WEB_GAP_RE = re.compile(rf"(?:{'|'.join(_WEB_TOOLS.values())}) \d+: (?:PARCIAL|NO se |ABORTADO)")
+# Candidatos a LFI vistos en un .js que NO se sondearon por ir sin --lfi (ver _fp_web_crawl): el
+# ledger de cobertura los nombra para que «pocos hallazgos» no se lea como «web limpia».
+_WEB_GAP_LFI_RE = re.compile(r"candidato\(s\) a LFI/path-traversal, NO comprobado")
 
 
 def _signal_group(proc, sig):
@@ -19378,6 +19398,130 @@ def _parse_putty_sessions(out):
             for b in _putty_blocks(out) if b["kind"] == "key" and b.get("Sessionname") and b.get("Host")]
 
 
+def _parse_rclone(out):
+    """nxc/modules/rclone.py (NetExec 1.6.0): por perfil, success '[usuario] rclone.conf found!' y un
+    highlight por línea del fichero ('[remoto]', 'clave = valor'), con pass/password/password2 ya
+    descifradas; un fichero cifrado con clave maestra da '[-] [usuario] Encrypted config — skipping.'.
+    Devuelve ([(perfil, remoto, {clave: valor})], [perfiles_cifrados]). Puro."""
+    remotes, locked, owner, cur = [], [], "", None
+    for payload in _nxc_payload_lines(out, keep_marked=True):
+        m = re.match(r"^\[[+-]\]\s+\[(.+)\]\s+(rclone\.conf found!|Encrypted config)", payload)
+        if m:
+            owner, cur = m.group(1), None
+            if m.group(2).startswith("Encrypted"):
+                locked.append(owner)
+            continue
+        m = re.match(r"^\[([^\]]+)\]$", payload)
+        if m:
+            cur = (owner, m.group(1), {})
+            remotes.append(cur)
+            continue
+        key, sep, val = payload.partition(" = ")
+        if sep and cur and not payload.startswith("["):
+            cur[2][key.strip().lower()] = val.strip()
+    return remotes, locked
+
+
+# Claves de rclone.conf que son un secreto por sí solas (remotos de nube, sin usuario/contraseña)
+_RCLONE_TOKENS = ("secret_access_key", "token", "client_secret", "sas_url", "bearer_token", "api_key",
+                  "application_key", "access_token", "key", "key_pem")
+
+
+def _parse_wds_mdt(out):
+    """nxc smb -M wds_mdt (NetExec 1.6.0): por cada fichero con datos, success 'Found deployment settings
+    in <origen>' y un highlight '  clave=valor' por ajuste (claves de MDT en Bootstrap/CustomSettings.ini;
+    username/name, domain y password en un unattend.xml). Devuelve [(origen, {clave: valor})]. Puro."""
+    blocks, cur = [], None
+    for payload in _nxc_payload_lines(out, keep_marked=True):
+        m = re.match(r"^\[\+\]\s+Found deployment settings in (.+)$", payload)
+        if m:
+            cur = {}
+            blocks.append((m.group(1).strip(), cur))
+        elif re.match(r"^\[[-+*!]\]\s", payload):
+            cur = None
+        elif cur is not None and "=" in payload:
+            key, _, val = payload.partition("=")
+            cur[key.strip()] = val
+    return blocks
+
+
+_WDS_ACCOUNTS = (       # (usuario, contraseña, dominio, para qué sirve) — como ini_accounts del módulo
+    ("UserID", "UserPassword", "UserDomain", "cuenta que abre el share de despliegue"),
+    ("DomainAdmin", "DomainAdminPassword", "DomainAdminDomain", "cuenta que une equipos al dominio"),
+    ("ADDSUserName", "ADDSPassword", "ADDSUserDomain", "cuenta que promociona controladores de dominio"),
+    ("SMSTSRunCommandLineUserName", "SMSTSRunCommandLineUserPassword", "", "cuenta de la secuencia de tareas"),
+    ("DBID", "DBPwd", "", "login SQL de la base de datos de MDT"),
+    ("", "AdminPassword", "", "administrador LOCAL de los equipos desplegados"),
+    ("", "SafeModeAdminPassword", "", "modo de restauración (DSRM) de los DC desplegados"),
+    ("username", "password", "domain", "unattend.xml"),
+    ("name", "password", "domain", "cuenta local de unattend.xml"),
+    ("", "password", "", "administrador LOCAL según unattend.xml"),
+)
+
+
+def _wds_mdt_creds(blocks):
+    """[(dominio, usuario, contraseña, para_qué, origen)] de los bloques de _parse_wds_mdt, sin repetir
+    la misma credencial aunque salga en varias imágenes. Descarta los valores que no son una contraseña
+    (vacíos, variables %X% de MDT, el relleno que deja Windows tras instalar). Puro."""
+    creds, known = [], set()
+    for src, kv in blocks:
+        used = set()
+        for ukey, pkey, dkey, what in _WDS_ACCOUNTS:
+            pw = kv.get(pkey, "")
+            if (pkey in used or (ukey and not kv.get(ukey)) or not pw.strip() or pw == "<no value>"
+                    or re.fullmatch(r"%\w+%|\*SENSITIVE\*DATA\*DELETED\*", pw)):
+                continue
+            used.add(pkey)
+            user, dom = (kv[ukey] if ukey else "Administrator"), kv.get(dkey, "") if dkey else ""
+            if "\\" in user:
+                dom, user = user.split("\\", 1)
+            if (dom.lower(), user.lower(), pw) not in known:
+                known.add((dom.lower(), user.lower(), pw))
+                creds.append((dom, user, pw, what, src))
+    return creds
+
+
+def _parse_wds_servers(out):
+    """nxc ldap -M wds_mdt: por servidor WDS publicado en AD, highlights 'Server DN: …', 'Connection
+    point: …' y 'DNS name: <host> (<ip>)' (esta última falta si no es un equipo). Devuelve nombres DNS o,
+    a falta de ellos, el DN. Puro."""
+    servers = []
+    for payload in _nxc_payload_lines(out):
+        key, sep, val = payload.partition(": ")
+        if sep and key == "Server DN":
+            servers.append(val.strip())
+        elif sep and key == "DNS name" and servers:
+            servers[-1] = val.strip()
+    return list(dict.fromkeys(servers))
+
+
+def _parse_scriptpath(out):
+    """nxc ldap -M get-scriptpath (NetExec 1.6.0): highlight 'User: <cuenta a 20 columnas> ScriptPath:
+    <ruta>'. Devuelve {ruta: [cuentas]}, en el orden de aparición. Puro."""
+    scripts = {}
+    for payload in _nxc_payload_lines(out):
+        m = re.match(r"^User: (.+?)\s+ScriptPath: (.+)$", payload)
+        if m:
+            scripts.setdefault(m.group(2).strip(), []).append(m.group(1).strip())
+    return scripts
+
+
+def _parse_onelogon(out):
+    """nxc smb -M onelogon (NetExec 1.6.0), parte de SYSVOL: success "Found vulnerable channel allow list
+    in policy '<GPO>': '<SDDL>'" por GPO, o fail 'No matching policies found in SYSVOL Share.'. Devuelve
+    [(gpo, [cuentas con permiso en el SDDL])] o None si no llegó a mirar SYSVOL. Puro."""
+    hits = re.findall(r"Found vulnerable channel allow list in policy '([^']*)': '([^']*)'", out or "")
+    if not hits and "No matching policies found in SYSVOL" not in (out or ""):
+        return None
+    return [(gpo, [x for x in re.findall(r"\(A;[^;]*;[^;]*;[^;]*;[^;]*;([^;)]+)", sddl) if x.strip()])
+            for gpo, sddl in hits]
+
+
+# Alias de SDDL que pueden salir en la lista de Netlogon en vez de un SID
+_SDDL_ALIAS = {"WD": "Everyone", "AU": "Authenticated Users", "DU": "Domain Users", "DC": "Domain Computers",
+               "DD": "Domain Controllers", "BA": "Administrators", "BU": "Users", "DA": "Domain Admins"}
+
+
 def _parse_putty_proxy(out):
     """Credenciales de PROXY guardadas en PuTTY ('[+] Found proxy credentials for user …' +
     'Proxy Host:' / 'Proxy Username:' / 'Proxy Password:'). Devuelve
@@ -20920,7 +21064,7 @@ def _dump_creds_batch1(res, base_cmd, shown_base, ip, p, pool):
     # connection.execute, y winscp/putty cargan/descargan NTUSER.DAT en HKU del registro remoto
     # (confirmado en el fuente). Si falta el programa en el objetivo, nxc falla limpio por módulo.
     _loot_mods = ("gpp_autologin", "reg-winlogon", "eventlog_creds", "powershell_history",
-                  "veeam", "mremoteng", "rdcman", "winscp", "putty", "keepass_discover")
+                  "veeam", "mremoteng", "rdcman", "winscp", "putty", "keepass_discover", "rclone")
     rc5, out5, _ = _run_nxc_mods(res, base_cmd, _loot_mods, 240)
     out5 = out5 or ""
     safe_out5 = _mask_out(out5, p)
@@ -20930,7 +21074,7 @@ def _dump_creds_batch1(res, base_cmd, shown_base, ip, p, pool):
     _step(res, _loot_shown, False, safe_out5,   # 'False' provisional, se actualiza abajo
           note="Pwn3d! por SMB → batched: cofres de credenciales en SYSVOL/registro/aplicaciones "
                "(GPP autologon, Winlogon, event log, PowerShell history, Veeam, mRemoteNG, RDCMan, "
-               "WinSCP, PuTTY, KeePass) — NO es solo lectura: eventlog_creds (wevtutil), veeam y keepass_discover "
+               "WinSCP, PuTTY, KeePass, rclone) — NO es solo lectura: eventlog_creds (wevtutil), veeam y keepass_discover "
                "(PowerShell) EJECUTAN comandos en el host, y winscp/putty cargan NTUSER.DAT de cada usuario en "
                "HKU del registro remoto; el resto lee SYSVOL/registro/ficheros. Si falta en el objetivo, falla limpio")
     # gpp_autologin
@@ -21049,6 +21193,36 @@ def _dump_creds_batch1(res, base_cmd, shown_base, ip, p, pool):
             "   # la clave que baja nxc es formato PuTTY (PPK), no OpenSSH: hay que convertirla antes\n"
             f"ssh -i {shlex.quote(_pu_sess)}.pem -p {_pu_port or '22'} <USUARIO-remoto-desconocido>@{_pu_hostonly}"
             "   # 'Sessionname' es la etiqueta PuTTY, no el usuario remoto — pruébalo con el perfil Windows dueño de la sesión y variantes típicas"])
+    # rclone (NetExec 1.6.0): rclone.conf de cada perfil, con las contraseñas ya descifradas
+    _rc_remotes, _rc_locked = _parse_rclone(per5["rclone"])
+    for _rc_own, _rc_name, _rc_kv in _rc_remotes:
+        _rc_pw = _rc_kv.get("pass") or _rc_kv.get("password") or ""
+        _rc_user, _rc_host = _rc_kv.get("user", ""), _rc_kv.get("host") or _rc_kv.get("url") or ""
+        _rc_where = f"remoto [{_rc_name}] ({' '.join(x for x in (_rc_kv.get('type', '?'), _rc_host) if x)})"
+        _rc_tok = [k for k in _RCLONE_TOKENS if _rc_kv.get(k)]
+        if _rc_pw and _rc_user:
+            _loot_hit = True
+            _register_secret(_rc_pw)   # enmascárala en commands.log/--verbose si --hide-secrets
+            _rc_f = (f"rclone: credencial en rclone.conf de «{_rc_own}» — "
+                     f"«{_rc_user}:{_rc_pw if SHOW_SECRETS else '***'}», {_rc_where}")
+            res["findings"].append(("critica", _rc_f))
+            _attach_cmd(res, _rc_f, [_loot_reuse_cmd(_rc_user, _rc_pw, ip, note=f"credencial de rclone, {_rc_where}")])
+            if pool is not None:
+                _pool_add(pool, _rc_user, _rc_pw, False)
+        elif _rc_pw or _rc_tok:
+            _loot_hit = True
+            res["findings"].append(("alta",
+                f"rclone: rclone.conf de «{_rc_own}», {_rc_where}: guarda "
+                + ("la clave de cifrado del remoto" if _rc_kv.get("type") == "crypt"
+                   else ", ".join(_rc_tok) or "una contraseña sin usuario")
+                + " (el valor está en la salida cruda del paso)"))
+    if _rc_locked:
+        _rc_f = (f"rclone: rclone.conf cifrado con contraseña maestra en el perfil de {', '.join(_rc_locked[:5])} "
+                 "— el módulo no lo abre; se puede bajar y atacar offline")
+        res["findings"].append(("media", _rc_f))
+        _rc_rel = f"Users\\{_rc_locked[0]}\\AppData\\Roaming\\rclone\\rclone.conf"
+        _attach_cmd(res, _rc_f, [f"{shown_base} --share 'C$' --get-file {shlex.quote(_rc_rel)} rclone.conf"
+                                 "   # luego: rclone --config rclone.conf config show (pide la contraseña maestra)"])
     # keepass_discover: proceso encontrado = precondición de keepass_trigger (paso MANUAL)
     kp = _parse_keepass_discover(per5["keepass_discover"])
     kp_running = bool(kp["processes"])
@@ -22507,18 +22681,21 @@ def _parse_gpp_password(out):
     return list(dict.fromkeys(found))
 
 
-def _smb_lowpriv_posture(res, nxc, ip, u, seen, A, shown_auth, mask):
+def _smb_lowpriv_posture(res, nxc, ip, u, seen, A, shown_auth, mask, use_krb=False):
     """Chequeos de solo lectura que piden sesión pero no admin, una vez por equipo (primera credencial
     que entra): en anónimo suelen no poder correr y antes solo se repetían tras Pwn3d!."""
     if seen is not None and "postura SMB sin admin" in seen:
         return
-    # ntlm_reflection (1.5.1) pasó a enum_cve en 1.6.0; _run_nxc_mods quita el que no exista
-    mods = ("webdav", "enum_av", "ntlm_reflection", "enum_cve")
+    # ntlm_reflection (1.5.1) pasó a enum_cve en 1.6.0; _run_nxc_mods quita el que no exista.
+    # onelogon (1.6.0): GPO/registro con la VulnerableChannelAllowList de Netlogon (CVE-2025-Onelogon),
+    # solo lectura de SYSVOL. ntlmsign se añade APARTE: hace dos autenticaciones NTLM (firmada y sin
+    # firmar) y el módulo se niega si la sesión es por Kerberos, guest o sin contraseña.
+    mods = ("webdav", "enum_av", "ntlm_reflection", "enum_cve", "onelogon")
     rc, out, missing = _run_nxc_mods(res, [nxc, "smb", ip] + A(), mods, 120)
     ran = [m for m in mods if m not in missing]
     per = _nxc_split_by_module(out or "", mods)
     _step(res, f"{nxc} smb {ip} {shown_auth} " + " ".join(f"-M {m}" for m in ran), _nxc_ok(out or ""),
-          mask(out), note="WebClient, antivirus/EDR y CVE por build, incl. CVE-2025-33073 (lee el registro) — SOLO LECTURA")
+          mask(out), note="WebClient, antivirus/EDR, CVE por build (incl. CVE-2025-33073) y Onelogon (Netlogon) — SOLO LECTURA de registro/SYSVOL")
     if not _smb_module_ran(rc, out):
         _add_gap(res, f"SMB (cred {u}): {', '.join(ran)} NO comprobados (timeout o sin sesión).")
         return
@@ -22551,6 +22728,29 @@ def _smb_lowpriv_posture(res, nxc, ip, u, seen, A, shown_auth, mask):
     _enum_cve_findings(res, ip, cves)
     if why:
         _add_gap(res, f"SMB (cred {u}): enum_cve (CVE por build) NO comprobado: {why}.")
+    _onel = _parse_onelogon(per.get("onelogon", "") or "")
+    for _gpo, _princ in (_onel or []):
+        _nice = [_SDDL_ALIAS.get(x, x) for x in _princ]
+        _olf = (f"SMB (cred {u}): Onelogon — la GPO '{_gpo}' deja una VulnerableChannelAllowList de Netlogon "
+                "que permite un canal seguro inseguro (toma de control de cuentas de equipo vía Netlogon)"
+                + (" — alcanza a: " + ", ".join(_nice[:6]) if _nice else ""))
+        _add_once(res, "alta", _olf, f"onelogon {_gpo}", seen)
+
+    # ntlmsign (1.6.0): NO va en el lote de arriba — hace dos autenticaciones NTLM completas y el módulo
+    # aborta si la sesión es por Kerberos/guest/sin contraseña (ver su on_login). Solo con contraseña/hash
+    # y sin -k; informa de si el objetivo EXIGE la firma NTLM (KB5005413/registro), no explota nada.
+    if not use_krb and "ntlmsign postura" not in (seen or set()):
+        if seen is not None:
+            seen.add("ntlmsign postura")
+        _rc_ns, _ns_out, _ns_miss = _run_nxc_mods(res, [nxc, "smb", ip] + A(), ("ntlmsign",), 90)
+        if "ntlmsign" not in _ns_miss:
+            _ns_line = " ".join(_nxc_payload_lines(_nxc_split_by_module(_ns_out or "", ("ntlmsign",))["ntlmsign"], keep_marked=True))
+            _step(res, f"{nxc} smb {ip} {shown_auth} -M ntlmsign", "signing" in _ns_line.lower(), mask(_ns_out),
+                  note="¿el objetivo EXIGE la firma NTLM (KB5005413)? — dos autenticaciones NTLM de prueba, SOLO LECTURA")
+            if "NOT enforced" in _ns_line:
+                _add_once(res, "media",
+                          "SMB: la firma NTLM NO se exige (firma y no-firma aceptadas) — autenticaciones NTLM "
+                          "relayables (NTLM relay a SMB/LDAP/HTTP)", "ntlmsign", seen)
 
 
 def _creds_enum_smb(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, domain, use_krb, base, _scope, A, shown_auth, mask, pool=None):
@@ -22563,6 +22763,26 @@ def _creds_enum_smb(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, doma
     read_f = f"SMB (cred {u}): share(s) legible(s) — {', '.join(readable[:8])}"
     if readable:
         res["findings"].append(("alta", read_f))
+    # WDS/MDT: si un share de despliegue es legible con esta credencial, -M wds_mdt (1.6.0) saca las
+    # credenciales de Bootstrap.ini/CustomSettings.ini/unattend.xml (también dentro de los .wim, sin
+    # descargarlos) — es leer ficheros que la cuenta ya puede ver, como el botín de shares (OSCP-safe).
+    if _deploy_shares(readable):
+        _rc_w, _w_out, _w_miss = _run_nxc_mods(res, [nxc, "smb", ip] + A(), ("wds_mdt",), 180)
+        if "wds_mdt" not in _w_miss:
+            _w_blocks = _parse_wds_mdt(_w_out or "")
+            _w_creds = _wds_mdt_creds(_w_blocks)
+            for _wpw in {c[2] for c in _w_creds}:
+                _register_secret(_wpw)   # enmascárala en commands.log/--verbose si --hide-secrets
+            _step(res, f"{nxc} smb {ip} {shown_auth} -M wds_mdt", bool(_w_creds), mask(_w_out or ""),
+                  note="WDS/MDT: credenciales de despliegue de los ficheros de configuración (incl. dentro de los .wim) — SOLO LECTURA")
+            for _wdom, _wuser, _wpw, _wwhat, _wsrc in _w_creds:
+                _register_secret(_wpw)
+                _wf = (f"SMB (cred {u}): WDS/MDT — credencial de despliegue «"
+                       + (f"{_wdom}\\" if _wdom else "") + f"{_wuser}:{_wpw if SHOW_SECRETS else '***'}» ({_wwhat})")
+                res["findings"].append(("critica", _wf))
+                _attach_cmd(res, _wf, [_loot_reuse_cmd(_wuser, _wpw, ip, note=f"credencial de despliegue WDS/MDT ({_wwhat})")])
+                if pool is not None and _wuser and _wpw:
+                    _pool_add(pool, _wuser.split("\\")[-1], _wpw, False)
     # ADMIN$/C$ escribibles = ya eres admin (lo dice Pwn3d!): solo se nombran los demás
     writable = [sh for sh in _smb_writable_shares(out) if sh not in _ADMIN_SHARES]
     if writable:
@@ -22765,7 +22985,7 @@ def _creds_enum_smb(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, doma
                 "administrator -use-ldap   # explota noPac (confirmado arriba) — paso MANUAL")
     # solo si --shares abrió sesión; con admin, el volcado de postura ya cubre el equipo
     if _nxc_ok(_shares_out) and "(Pwn3d!)" not in _shares_out:
-        _smb_lowpriv_posture(res, nxc, ip, u, seen, A, shown_auth, mask)
+        _smb_lowpriv_posture(res, nxc, ip, u, seen, A, shown_auth, mask, use_krb=use_krb)
 
 
 def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, domain, use_krb, base, sec_file, A, shown_sec, shown_auth, kb, mask, ldap_pw=None, pool=None):
@@ -23664,13 +23884,14 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
         # delante el resto del lote (dump-computers incluido). adcs no entra: certipy ya cubre
         # lo mismo y mejor cuando está disponible (ver bloque de certipy).
         _ldap_mods = ("dump-computers", "get-info-users", "get-userPassword",
-                      "get-unixUserPassword", "subnets", "dns-nonsecure", "entra-id")
+                      "get-unixUserPassword", "subnets", "dns-nonsecure", "entra-id",
+                      "get-scriptpath", "wds_mdt")
         rc, _lout, _ = _run_nxc_mods(res, [nxc, "ldap", ip] + A(), _ldap_mods, 180, runner=_run_capture_retry)
         _lshown = f"{nxc} ldap {ip} {shown_auth} " + " ".join(f"-M {m}" for m in _ldap_mods)
         _lper = _nxc_split_by_module(_lout or "", _ldap_mods)
         _lhit = False
         _step(res, _lshown, False, mask(_lout),
-              note=f"LDAP (cred {u}) batched: computers/info/userPassword/unixUserPassword/subnets/dns-nonsecure/entra-id — SOLO LECTURA")
+              note=f"LDAP (cred {u}) batched: computers/info/userPassword/unixUserPassword/subnets/dns-nonsecure/entra-id/scriptPath/WDS — SOLO LECTURA")
         # dns-nonsecure: zona(s) DNS con 'dynamic update' SIN firmar — cualquiera en la red puede
         # crear/pisar un registro (spoofing) sin credenciales. Formato confirmado en el código
         # fuente real (nxc/modules/dns-nonsecure.py): '[+] Domain/Forest DNS zone(s) allowing
@@ -23700,6 +23921,31 @@ def _creds_enum_ldap(res, nxc, ip, u, secret, is_hash, is_dc, dc_host, seen, dom
                         + ", ".join(_entra_payloads[:5])
                         + " — su cuenta de servicio (MSOL_.../ADSyncMSA...) suele tener DCSync; objetivo de alto valor")
             _add_once(res, "alta", _entra_f, "entra-id", seen)
+        # get-scriptpath (1.6.0): el scriptPath de cada cuenta → logon script en SYSVOL/NETLOGON, que
+        # a menudo trae un 'net use ... /user:cuenta contraseña' en claro (fallo de higiene clásico).
+        _scripts = _parse_scriptpath(_lper.get("get-scriptpath", "") or "")
+        if _scripts:
+            _lhit = True
+            _nscr = sum(len(v) for v in _scripts.values())
+            _spf = (f"LDAP (cred {u}): {_nscr} cuenta(s) con logon script (get-scriptpath): "
+                    + ", ".join(sorted(_scripts)[:5]) + (" …" if len(_scripts) > 5 else ""))
+            if _add_once(res, "media", _spf, "get-scriptpath", seen):
+                _attach_cmd(res, _spf, [
+                    f"{nxc} smb {ip} {shown_auth} --share NETLOGON -M spider_plus"
+                    "   # baja los logon scripts (SYSVOL\\scripts / NETLOGON) y grepéalos: suelen traer "
+                    "'net use ... /user:cuenta contrasena' en claro"])
+        # wds_mdt (1.6.0) por LDAP: servidores WDS publicados en AD (objeto connectionPoint). Barato,
+        # solo lectura; el saqueo real de sus shares va por SMB más abajo si el equipo está en el run.
+        _wds_srv = _parse_wds_servers(_lper.get("wds_mdt", "") or "")
+        if _wds_srv:
+            _lhit = True
+            _wsf = (f"LDAP (cred {u}): {len(_wds_srv)} servidor(es) WDS publicado(s) en AD: "
+                    + ", ".join(_wds_srv[:5]) + (" …" if len(_wds_srv) > 5 else "")
+                    + " — sus shares de despliegue (REMINST/MDT) suelen guardar la cuenta de unión al dominio")
+            if _add_once(res, "alta", _wsf, "wds-ldap", seen):
+                _attach_cmd(res, _wsf, [
+                    f"{nxc} smb {_wds_srv[0]} {shown_auth} -M wds_mdt"
+                    "   # saca las credenciales de despliegue (Bootstrap.ini/CustomSettings.ini/unattend.xml, incl. dentro de los .wim)"])
         # dump-computers
         comps = _parse_dump_computers(_lper["dump-computers"])
         if comps:
@@ -25308,9 +25554,9 @@ def _brutespray_bulk(res, proto, ip, port, scheme, pairs, bulk):
                 if pw:
                     safe_out = _mask_out(safe_out, pw)
             _step(res, shown, bool(hits), safe_out,
-                  note=f"fuerza bruta de diccionario por {proto.upper()} con brutespray ({n} combinación(es)) "
-                       "— protocolo sin módulo nxc/hydra propio, antes sin ningún camino de credenciales "
-                       "aportadas en Fase 5d")
+                  note=f"prueba por {proto.upper()} con brutespray {('las ' + str(n) + ' combinación(es) de -U×-P') if kind == 'cross' else (str(n) + ' par(es) usuario:contraseña')} "
+                       "— NO es diccionario propio: solo las credenciales que aportaste (o los pares ya descubiertos); "
+                       "protocolo sin módulo nxc/hydra propio, antes sin camino de credenciales aportadas en Fase 5d")
             hits_all += hits
         finally:
             shutil.rmtree(outdir, ignore_errors=True)
@@ -32513,10 +32759,26 @@ def run_one(ip, name, args, folder=None):
     # --no-creds ya lo respeta sin nada más: con él, creds_check ni se llama, así que el pool
     # queda vacío y Fase 5d no arranca solo por esto (ver su guard de abajo).
     _default_cred_pool = []
-    if _reuse_prev_phase(prev_phases, "creds_default", args.no_creds, need_fresh=args.odat_brute):
+    if _reuse_prev_phase(prev_phases, "creds_default", args.no_creds):
         footprints += [_norm_fp(f) for f in prev.get("footprints", []) if f.get("phase") == "creds_default"]
         creds_default_ok = "creds_default" in prev_phases
         creds_default_partial = not creds_default_ok
+        # --resume --odat-brute: NO se rehace toda la Fase 5c (eso re-lanzaba SSH/SMB/MySQL/… y podía
+        # perder lo ya confirmado) — se re-lanza SOLO Oracle, lo único que --odat-brute cambia, y se
+        # sustituye su footprint cacheado por el nuevo (que ahora sí trae el passwordguesser).
+        if args.odat_brute and not args.no_creds:
+            _ora_ports = [p for p in services if _confirmed_open(p) and classify(p) == "oracle"]
+            if _ora_ports:
+                footprints = [f for f in footprints
+                              if not (f.get("phase") == "creds_default" and f.get("proto") == "creds-oracle")]
+                try:
+                    with scans.live():
+                        _ora_fp = cc_oracle(ip, _ora_ports, args.aggressive, pool=_default_cred_pool)
+                    _ora_fp["phase"] = "creds_default"
+                    _ora_fp["pool"] = [dict(c) for c in _default_cred_pool]
+                    footprints.append(_ora_fp)
+                except Exception as e:
+                    _phase_fail("credenciales por defecto (Oracle, --odat-brute)", e, base)
         # Cortado antes de acabar la 5d: lo que la 5c confirmó aún no se ha probado en el resto
         for f in footprints:
             if f.get("phase") == "creds_default" and not f.get("pool_reused") and not args.no_creds:

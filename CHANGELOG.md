@@ -6,6 +6,44 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.44.0] - 2026-12-27
+
+Módulos de solo lectura de NetExec 1.6.0 y tres cabos sueltos de la auditoría 2.41.0.
+
+### Added
+- **Módulos nuevos de NetExec 1.6.0 (solo lectura, OSCP-safe).** Con una credencial
+  de dominio y el equipo en el run:
+  - **get-scriptpath** (LDAP, si es DC): el `scriptPath` de cada cuenta → logon
+    scripts en SYSVOL/NETLOGON que suelen traer un `net use … /user:cuenta contraseña`
+    en claro (hallazgo `media` + comando para bajarlos y grepearlos).
+  - **wds_mdt** (LDAP + SMB): por LDAP, los servidores WDS publicados en AD
+    (`connectionPoint`); por SMB, si un share de despliegue (REMINST/`DeploymentShare$`)
+    es legible, saca las credenciales de Bootstrap.ini/CustomSettings.ini/unattend.xml,
+    **también dentro de los `.wim`** (cuenta de unión al dominio, admin local, DSRM…).
+  - **onelogon** (SMB, con sesión): GPO de SYSVOL con una `VulnerableChannelAllowList`
+    de Netlogon que deje un canal seguro inseguro → toma de control de cuentas de equipo.
+  - **ntlmsign** (SMB): ¿el objetivo EXIGE la firma NTLM (KB5005413)? Hace dos
+    autenticaciones NTLM de prueba, así que **no se lanza por Kerberos ni con guest**;
+    si no se exige, las autenticaciones son relayables (hallazgo `media`).
+  - **rclone** (SMB, solo con `--no-oscp-safe`, en el cofre de credenciales tras
+    `(Pwn3d!)`): lee `rclone.conf` y descifra `pass`/`password`/`password2`.
+
+### Changed
+- `_run_nxc_mods` quita **de una vez** todos los módulos que la versión de NetExec
+  instalada no trae (según la lista «choose from» con la que argparse rechaza el `-M`),
+  en vez de relanzar `nxc` uno a uno.
+- **brutespray**: la nota del informe ya no dice «fuerza bruta de diccionario» — deja
+  claro que solo prueba las credenciales que aportas (o los pares ya descubiertos),
+  sin diccionario propio.
+
+### Fixed
+- `--resume --odat-brute` ya **no rehace toda la Fase 5c** de credenciales por defecto
+  (eso re-lanzaba SSH/SMB/MySQL/… y podía perder lo ya confirmado): reutiliza lo
+  cacheado y re-lanza **solo** Oracle, lo único que `--odat-brute` cambia.
+- El ledger de cobertura ahora nombra explícitamente lo que los opt-in de explotación
+  activa (apagados por OSCP-safe) dejaron sin comprobar: candidatos a LFI vistos en un
+  `.js` (`--lfi`) y el passwordguesser de Oracle (`--odat-brute`).
+
 ## [2.43.3] - 2026-12-27
 
 Solo cambia cómo se ve la ayuda.
