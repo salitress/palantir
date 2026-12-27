@@ -18434,7 +18434,10 @@ def _selftest_impl():
     assert any("Nikto 80: PARCIAL (cortado a los 0.3 s)" in t for _s, t in _tf["findings"]) and len(_web_gaps(_tf)) == 1
     # el hijo huérfano recibe la señal del grupo, pero tarda un instante en morir: se espera a ello con tope
     # (antes se comprobaba al momento → carrera que ponía la CI en rojo de vez en cuando, no un fallo de palantir)
-    assert _espera(lambda: not _alive((_tdir / "hijo").read_text().strip())) and not (_tdir / "nikto_80.log.done").exists()
+    # Visto fallar UNA vez en la CI aun con los 5 s, sin reproducirlo en local: si vuelve, que diga el estado del proceso.
+    _hijo = (_tdir / "hijo").read_text().strip()
+    assert _espera(lambda: not _alive(_hijo)), f"hijo {_hijo} vivo: {Path(f'/proc/{_hijo}/stat').read_text()[:120]}"
+    assert not (_tdir / "nikto_80.log.done").exists(), _ts.jobs[0].result
 
     # Ctrl-C esperando a los escáneres: los corta (aunque ignoren SIGINT), conserva lo suyo y el run sigue;
     # el segundo aborta. Van en otra sesión: el Ctrl-C del terminal que corta ffuf no les llega.
