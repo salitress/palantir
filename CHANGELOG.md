@@ -6,6 +6,19 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.43.3] - 2026-12-27
+
+Solo cambia cómo se ve la ayuda.
+
+### Corregido
+- **`-h` con las columnas separadas**: las opciones largas (`--profile`,
+  `--userenum-wordlist`, `--tunnel`, `--hide-secrets`) bajaban de línea y otras quedaban
+  pegadas a su texto. La columna mide ahora lo que la opción más larga, con 4 espacios de
+  separación, y los resúmenes son algo más cortos: a partir de 120 columnas, cada opción
+  ocupa una sola línea. En terminales de menos de 98 columnas las largas siguen bajando,
+  para dejar sitio al texto.
+- `--help` usa la misma columna ancha.
+
 ## [2.43.2] - 2026-12-27
 
 Arregla la ayuda, que había perdido el color y parte del texto, y repasa toda la

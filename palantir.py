@@ -175,7 +175,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.43.2"
+__version__ = "2.43.3"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -33430,7 +33430,8 @@ class _PalantirHelpFormatter(argparse.RawDescriptionHelpFormatter):
     El color lo pone argparse solo desde Python 3.14: no meter aquí códigos propios, lo pisarían."""
 
     def __init__(self, prog):
-        super().__init__(prog, max_help_position=28, width=_term_cols())
+        cols = _term_cols()            # con sitio de sobra, que ninguna opción baje de línea
+        super().__init__(prog, max_help_position=38 if cols >= 98 else 28, width=cols)
 
     def _format_action(self, action):
         text = super()._format_action(action)
@@ -33440,54 +33441,63 @@ class _PalantirHelpFormatter(argparse.RawDescriptionHelpFormatter):
 
 
 # Resumen de `-h` para las opciones cuyo help= empieza por una frase larga o deja el valor por defecto
-# para más adelante. Sin esto `-h` las cortaba con «…» a media frase. Máximo 92 caracteres (lo comprueba
-# --selftest, igual que los valores por defecto que citan). Clave: la opción larga, o 'target'.
+# para más adelante. Sin esto `-h` las cortaba con «…» a media frase. Máximo 80 caracteres, para que quepan
+# en una línea a 120 columnas (lo comprueba --selftest, igual que los valores por defecto que citan). Clave: la opción larga, o 'target'.
 _HELP_RESUMEN = {
-    "target": "IP, CIDR (10.10.10.0/24), rango (10.10.10.1-20) o hostname; varios, separados por coma.",
+    "target": "IP, CIDR (10.10.10.0/24), rango (10.10.10.1-20) o hostname; varios, con comas.",
     "--profile": "Tamaño de la wordlist web: rápida, equilibrada o exhaustiva (def. big).",
-    "--no-big-wordlist": "No sumar dirb/big.txt (~20k líneas) a las wordlists elegidas (por defecto se suma).",
-    "--fuzz-budget": "Minutos totales de ffuf por puerto web (def. 30; 60 con --tunnel, 90 con --stealth).",
+    "--no-big-wordlist": "No sumar dirb/big.txt (~20k líneas) a las wordlists (por defecto se suma).",
+    "--fuzz-budget": "Minutos de ffuf por puerto web (def. 30; 60 con --tunnel, 90 con --stealth).",
     "--vhost": "Fuerza vhost fuzzing + AXFR DNS (si no, se autodescubre el dominio). Alias: -D.",
     "--domain": "Alias de --vhost para boxes de solo DNS/AD: AXFR, subzonas, WHOIS y crt.sh.",
     "--vhost-wordlist": "Wordlist de subdominios para los vhosts y el DNS (def.: la de seclists).",
-    "--vhost-names": "Vhosts que YA conoces, separados por coma: se confirman sin pasar por el fuzzing.",
-    "--userenum-wordlist": "Wordlist del kerbrute userenum (def.: jsmith.txt si está; si no, una pequeña de seclists).",
-    "--spray": "Prueba esta contraseña con cada usuario AD que se descubra. OJO: puede bloquear cuentas.",
+    "--vhost-names": "Vhosts que YA conoces, separados por coma: se confirman sin fuzzing.",
+    "--userenum-wordlist": "Usuarios para kerbrute (def.: jsmith.txt o, si falta, una corta de seclists).",
+    "--spray": "Prueba esta contraseña con cada usuario AD hallado. OJO: puede bloquear cuentas.",
     "--port": "Escanea solo estos puertos (80,443,8000-8100) en vez de todos. Ignora --top.",
-    "--min-rate": "Paquetes/segundo mínimos de nmap: más alto, más rápido y más ruidoso (def. 5000).",
+    "--min-rate": "Paquetes/segundo mínimos de nmap: más alto, más rápido y ruidoso (def. 5000).",
     "--no-sweep": "No hacer ping-sweep en CIDR/rangos: escanea todas las IPs, respondan o no.",
-    "--no-aggressive": "Sin scripts vuln ni footprint profundo (activos por defecto): más rápido y silencioso.",
+    "--no-aggressive": "Sin scripts vuln ni footprint profundo (activos por defecto): rápido y discreto.",
     "--no-udp": "Sin el barrido UDP de puertos clave (SNMP, IPMI…), activo por defecto como root.",
-    "--no-oscp-safe": "Vuelve a explotar y volcar credenciales automáticamente. Por defecto solo enumera.",
-    "--source-port": "Puerto de origen de nmap y del banner grabbing, para evadir firewalls (p. ej. 53).",
-    "--resume": "Reutiliza el escaneo anterior (nmap, ffuf y las fases ya hechas) en vez de repetirlo.",
+    "--no-oscp-safe": "Vuelve a explotar y volcar credenciales por su cuenta. Por defecto solo enumera.",
+    "--source-port": "Puerto de origen de nmap y banner grabbing, para evadir firewalls (p. ej. 53).",
+    "--resume": "Reutiliza lo ya hecho en el run anterior (nmap, ffuf, fases) sin repetirlo.",
     "--no-banner": "Salta la Fase 4 (banner grabbing de los puertos que nmap dejó como 'unknown').",
-    "--default-creds": "SOLO credenciales por defecto: omite footprint, searchsploit, fuzzing y scripts vuln.",
+    "--default-creds": "SOLO credenciales por defecto: sin footprint, searchsploit, fuzzing ni NSE vuln.",
     "--user": "Fase 5d: usuario a probar en TODOS los servicios detectados, con --pass o -P.",
-    "--no-bruteforce": "Con -U y -P a la vez: empareja línea a línea en vez de cruzar todas las combinaciones.",
-    "--creds-file": "Fase 5d: fichero 'usuario:contraseña' (uno por línea) para probar en cada servicio.",
+    "--no-bruteforce": "Con -U y -P: empareja línea a línea en vez de cruzar todas las combinaciones.",
+    "--creds-file": "Fase 5d: fichero con 'usuario:contraseña' por línea, a probar en cada servicio.",
     "--local-auth": "Fase 5d: la credencial es una cuenta LOCAL de un equipo unido a un dominio.",
     "--hide-secrets": "Tapa con '***' en el informe las credenciales que aportas (por defecto se ven).",
     "--no-loot": "No descargar ni revisar el contenido de los shares SMB (por defecto se hace).",
-    "--loot": "Tamaño máximo POR FICHERO del botín de shares, en MB (def. 2; ya va activo sin esto).",
+    "--loot": "Tope en MB POR FICHERO del botín de shares (def. 2; ya va activo sin esto).",
     "--spider": "Con --no-loot: busca dentro de los shares con el spider de nxc (método antiguo).",
     "--pattern": "Patrones para --spider, separados por coma (def.: passw, secret, cred y claves).",
-    "--install-missing": "Instala lo que falte sin preguntar (apt, pip, GitHub). Sin objetivo: instala y sale.",
+    "--install-missing": "Instala sin preguntar lo que falte (apt/pip/GitHub). Sin objetivo: solo instala.",
     "--no-vhost-fuzz": "Sin fuzzing de nombres (vhosts y subdominios DNS); el de directorios sigue.",
     "--nikto": "Lanza nikto contra cada web, en 2.º plano (OFF por defecto: lento y ruidoso).",
     "--cms-scan": "WordPress/Joomla/Drupal: lanza wpscan/joomscan/droopescan (OFF por defecto).",
-    "--crawl": "Crawling con katana: sigue enlaces, JS y formularios de verdad (OFF por defecto).",
+    "--crawl": "Crawling con katana: sigue enlaces, JS y formularios (OFF por defecto).",
     "--lfi": "Con --crawl: PRUEBA los candidatos a LFI, enviando payloads (OFF por defecto).",
-    "--odat-brute": "Oracle: ~550 cuentas de fábrica por SID con odat (OFF por defecto: lento y ruidoso).",
-    "--nuclei": "Lanza nuclei contra cada web: CVEs, exposiciones y malas configs (OFF por defecto).",
+    "--odat-brute": "Oracle: ~550 cuentas de fábrica por SID (OFF por defecto: lento y ruidoso).",
+    "--nuclei": "Nuclei contra cada web: CVEs, exposiciones y malas configs (OFF por defecto).",
     "--web-sequential": "Escáneres web de uno en uno y después del fuzzing, para objetivos frágiles.",
-    "--cve": "Busca en NVD los CVEs de cada producto y versión (OFF por defecto: usa internet).",
+    "--cve": "CVEs de cada producto y versión según NVD (OFF por defecto: usa internet).",
     "--nvd-key": "Clave de API de NVD (gratis): con --cve, sube de 5 a 50 peticiones cada 30 s.",
     "--no-html": "No generar NINGÚN informe: ni HTML, ni Markdown, ni findings.json, ni el índice.",
     "--verbose": "Muestra en vivo cada comando y su salida cruda, para diagnosticar un run raro.",
     "--diff": "Compara dos escaneos ya hechos y muestra qué cambió, sin escanear nada.",
-    "--winpeas": "Resume un volcado de winPEAS en vectores de privesc con su comando. No escanea nada.",
-    "--linpeas": "Resume un volcado de linPEAS en vectores de privesc con su comando. No escanea nada.",
+    "--winpeas": "Resume un volcado de winPEAS en vectores de privesc con su comando. No escanea.",
+    "--linpeas": "Resume un volcado de linPEAS en vectores de privesc con su comando. No escanea.",
+    "--snmp-wordlist": "Community strings para el brute SNMP con onesixtyone (def.: la de seclists).",
+    "--no-userenum": "Sin kerbrute userenum automático en la Fase 5 (lo deja como sugerencia).",
+    "--tcp-connect": "Fuerza connect scan (nmap -sT) aunque seas root; por defecto, SYN scan (-sS).",
+    "--tunnel": "Escaneo para PIVOTING/túnel (ligolo-ng, chisel, SOCKS, Meterpreter, WSL2+VPN…).",
+    "--no-scripts": "Fase 2 sin scripts NSE de enumeración (solo -sV): más rápido y silencioso.",
+    "--check-tools": "Lista las herramientas que faltan y cómo instalarlas. No instala ni escanea.",
+    "--add-hosts": "Añade los dominios/hostnames hallados a /etc/hosts sin preguntar (pide root).",
+    "--targets": "Fichero con objetivos, uno por línea (IP/CIDR/rango/hostname; '#' comenta).",
+    "--help": "Muestra la ayuda COMPLETA (cada opción con su detalle, más ejemplos) y sale.",
 }
 
 
@@ -33546,7 +33556,11 @@ def _compact_help(parser):
         if acts:
             groups.append((g.title, acts))
     invs = {id(a): _help_invocation(a) for _t, acts in groups for a in acts}
-    col = min(max((len(v) for v in invs.values()), default=0), 24)
+    # La columna mide lo que la opción más larga: ninguna baja de línea ni queda pegada a su texto. En un
+    # terminal estrecho eso dejaría el texto sin sitio: ahí se limita a 24 y las largas van en su línea.
+    col = max((len(v) for v in invs.values()), default=0)
+    if cols - col < 66:
+        col = min(col, 24)
     # `-h` no pasa por el formateador de argparse, así que su color (Python 3.14+) hay que ponerlo aquí
     # con la misma paleta. El relleno se calcula con la longitud SIN códigos: las columnas cuadran.
     out = [f"{C_BOLD}{C_MAGENTA}palantir{C_RESET} {__version__} — recon guiado por Nmap (Kali)", ""]
@@ -33557,10 +33571,10 @@ def _compact_help(parser):
         for a in acts:
             inv = invs[id(a)]
             inv_c = _help_invocation(a, color=True)
-            indent = col + 4
+            indent = col + 6                    # 2 de margen + 4 de separación
             lines = textwrap.wrap(_help_resumen(a), max(24, cols - indent)) or [""]
             if len(inv) <= col:
-                out.append("  " + inv_c + " " * (col - len(inv)) + "  " + lines[0])
+                out.append("  " + inv_c + " " * (indent - 2 - len(inv)) + lines[0])
             else:
                 out += ["  " + inv_c, " " * indent + lines[0]]
             out += [" " * indent + extra for extra in lines[1:]]

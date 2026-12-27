@@ -5601,7 +5601,7 @@ def _selftest_impl():
     for _a in _ap_sv._actions:
         if _a.help is not argparse.SUPPRESS:
             _r = _help_resumen(_a)
-            assert _r and len(_r) <= 92 and _r.endswith("."), (_help_invocation(_a), len(_r), _r)
+            assert _r and len(_r) <= 80 and _r.endswith("."), (_help_invocation(_a), len(_r), _r)
     assert set(_HELP_RESUMEN) <= set(_acc), set(_HELP_RESUMEN) - set(_acc)
     assert not [k for k in _HELP_RESUMEN if _acc[k].help is argparse.SUPPRESS]
     for _k, _v in (("--profile", "def. big"), ("--min-rate", "def. 5000")):
@@ -5610,6 +5610,20 @@ def _selftest_impl():
     for _k in ("--nikto", "--cms-scan", "--crawl", "--lfi", "--odat-brute", "--nuclei", "--cve"):
         assert "OFF por defecto" in _HELP_RESUMEN[_k] and _acc[_k].default is False, _k
     assert _help_invocation(_acc["--profile"]) == "--profile {quick,medium,big}"
+    # A 120 columnas cada opción va en UNA línea, con la descripción alineada y 4 espacios o más de separación
+    # (la 2.43.2 bajaba de línea las largas y pegaba otras a su texto). Nunca se pasa del ancho del terminal.
+    _gts_save = shutil.get_terminal_size
+    try:
+        for _w in (60, 80, 97, 98, 120, 200):
+            shutil.get_terminal_size = lambda fallback=None, _w=_w: os.terminal_size((_w, 40))
+            _hl = _sin_color(_compact_help(_ap_sv), _c_save).split("\n")
+            assert _w < 80 or max(map(len, _hl)) <= _w, (_w, max(_hl, key=len))
+            if _w >= 120:
+                _fila = {_help_invocation(a): _help_resumen(a) for a in _visible}
+                _cols = {_l.index(_d) for _i, _d in _fila.items() for _l in _hl if _l.startswith(f"  {_i}    ") and _l.endswith(_d)}
+                assert len(_cols) == 1 and sum(_l.startswith("  ") for _l in _hl) == len(_fila), (_w, _cols, len(_fila))
+    finally:
+        shutil.get_terminal_size = _gts_save
 
     # _help_short: recorta a una frase/longitud y quita el escape '%%' de argparse
     assert _help_short("Primera. Segunda frase larga.") == "Primera."
