@@ -38,6 +38,8 @@ También comprueba **LAPS** (`-M laps`: ¿puede esa credencial leer la contrase�
 
 Si es DC, el lote LDAP añade dos lecturas baratas de **NetExec 1.6.0**: **get-scriptpath** (`-M get-scriptpath`, el `scriptPath` de cada cuenta — el logon script en SYSVOL/NETLOGON suele traer un `net use … /user:cuenta contraseña` en claro) y **wds_mdt** por LDAP (`-M wds_mdt`, servidores WDS publicados en AD como objeto `connectionPoint`; sus shares de despliegue se saquean luego por SMB, ver arriba). LAPS, gMSA y GPP cpassword leen atributos/ficheros que la credencial ya está autorizada a ver: es **enumeración** (permitida en OSCP), no explotación, así que corren por defecto; revísalo si tu alcance es más estricto.
 
+**SCCM/MECM**: con contraseña en claro, una consulta `ldapsearch` acotada al contenedor `CN=System Management,CN=System` dice si hay SCCM en el dominio, con el código de sitio y sus *management points* (hallazgo `media`). Los pasos siguientes salen como comando (`nxc -M sccm`, `sccmhunter find`/`smb`). Si el contenedor no existe no se menciona; si no se pudo mirar (hash, sin `ldapsearch`), queda la comprobación manual marcada como NO hecha.
+
 Esa misma Fase 5d, con `certipy` instalado y el dominio AD ya resuelto, lanza además `certipy find -vulnerable` (AD CS: SOLO LECTURA, enumera CAs/plantillas por LDAP) — si marca algún **ESC1-16**, es hallazgo CRÍTICO con el siguiente paso (`certipy req`, pedir el certificado) como **sugerencia manual**, nunca encadenado solo (pedir/fabricar un certificado es una escalada activa, igual de cualitativa que el volcado de NTDS — ver Notas).
 
 ## WinRM / RDP / VNC / WMI (MSRPC)
@@ -67,6 +69,11 @@ Después, si se conoce el dominio AD (descubierto o `--vhost`/`-D`) y `kerbrute`
 Es **solo lectura y sin riesgo de bloqueo**: manda un AS-REQ por nombre y mira si el KDC responde "principal desconocido" o "requiere pre-auth" — **no prueba contraseñas, no incrementa `badPwdCount`, no bloquea cuentas** (a diferencia de `passwordspray`). En automático prueba primero **`jsmith.txt`** ([insidetrust/statistically-likely-usernames](https://github.com/insidetrust/statistically-likely-usernames): patrones `first.last`/`flast`/`lastf`… de los nombres/apellidos más comunes — adivina cuentas de **empleados reales**, no solo las obvias tipo `administrator` que ya suele dar el RID cycling/enum anónima) si está en `/usr/share/wordlists/statistically-likely-usernames/jsmith.txt` (no viene en seclists; `--install-missing` la descarga sola — ver más abajo — o se instala a mano); si no, cae a una wordlist **pequeña** de seclists (segundos; jsmith.txt tarda minutos, no segundos, pero lejísimos de las horas de una xato-10M — el cap de tiempo se ajusta solo según cuál de las dos se use).
 
 Con **`--userenum-wordlist`** le pasas una grande (p. ej. xato-10M) si quieres barrer a fondo, y **`--no-userenum`** lo desactiva. Los usuarios hallados se vuelcan a `ad_users.txt` (listos para AS-REP roast / spray) y las cuentas **sin pre-auth** se marcan como **AS-REP roastables** (hash crackeable sin credenciales).
+
+Sin credenciales, palantir deja además dos comandos listos para lanzar **a mano**:
+
+- **Usuario = contraseña** (`kerbrute passwordspray --user-as-pass`): un intento por cuenta. Cada fallo cuenta para el bloqueo de cuentas, así que mira antes la política. La lista va filtrada: `krbtgt` y `Guest` nacen deshabilitadas y harían abortar a `--safe` antes de probar el resto.
+- **Blind Kerberoasting** (`GetUserSPNs -no-preauth CUENTA -usersfile ad_users.txt`): si alguna cuenta no exige preautenticación, sirve para pedir sin contraseña los tickets de servicio de las demás. Las que tengan SPN devuelven un hash crackeable (hashcat 13100/19700). Lleva `-dc-host` y no `-dc-ip`, porque impacket 0.13.1 ignora `-dc-ip` en ese modo.
 
 Con **`--spray PASS`** (ver tabla de opciones) palantir rocía automáticamente esa contraseña contra esos mismos `ad_users.txt` con `kerbrute passwordspray --safe` tras el footprint — sin que tengas que dar `-u`. **Docker API (2375/2376)** → GET de solo lectura a `/version`; si responde sin autenticar, hallazgo CRÍTICO con el comando de montaje del host (RCE trivial).
 

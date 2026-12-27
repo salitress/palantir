@@ -6,6 +6,35 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.45.0] - 2026-12-27
+
+Cuatro huecos encontrados al comparar palantir con el mapa de pentest de AD de Orange Cyberdefense.
+
+### Added
+- **SCCM/MECM por LDAP.** Con contraseña en claro, una consulta acotada al contenedor
+  `System Management` dice si hay SCCM, su código de sitio y sus management points
+  (hallazgo `media`), con los comandos para seguir (`nxc -M sccm`, `sccmhunter find`/`smb`).
+  Si el contenedor no existe ya no se sugiere nada; si no se pudo mirar, queda el paso manual.
+- **Blind Kerberoasting** (sugerencia, sin credenciales): con una cuenta sin preautenticación
+  se piden los tickets de servicio de las demás. Usa `-dc-host`: en ese modo impacket 0.13.1
+  ignora `-dc-ip` y el comando «típico» falla si el DNS no apunta al DC.
+- **Usuario = contraseña** (sugerencia): `kerbrute passwordspray --user-as-pass`, con el aviso
+  de bloqueo de cuentas.
+- **Sección de spoofing en la guía de examen** (es/en).
+
+### Changed
+- **Todo comando que roza el spoofing avisa de que está prohibido en el examen OSCP**
+  (Responder, captura de correo sin cifrar, registros DNS falsos). Responder se sugiere en modo
+  escucha (`-A`), que no envenena la red.
+
+### Fixed
+- **NTLMv1**: se sugería `responder --lm`, que levanta un SMB que solo habla SMB1 y no captura a un
+  Windows moderno. Ahora `--disable-ess`, con el `Challenge` fijo que necesita crack.sh.
+- **Spray manual**: el comando sugerido pasaba `ad_users.txt` tal cual y kerbrute abortaba al
+  llegar a `Guest`/`krbtgt` (deshabilitadas, las toma por bloqueadas). Ahora filtra la lista.
+- **sccmhunter con hash**: se sugería `-H`, que no existe; es `-hashes`.
+- El consejo de «sin bloqueo de cuentas» decía que kerbrute no sube `badPwdCount`: sí lo sube.
+
 ## [2.44.1] - 2026-12-27
 
 Solo toca el `--selftest`: no cambia nada de lo que hace palantir.

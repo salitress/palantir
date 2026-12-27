@@ -1830,6 +1830,133 @@ def _selftest_aud_nxc():
     # fin del lote nxc
 
 
+def _selftest_ad_245():
+    """2.45.0: avisos de spoofing, usuario = contraseña, blind kerberoasting y SCCM por LDAP. Los LDIF son
+    salida real de ldapsearch contra un DC Samba con las clases mSSMS* publicadas."""
+    import contextlib
+    import tempfile
+
+    @contextlib.contextmanager
+    def _patched(**fakes):
+        saved = {k: globals()[k] for k in fakes if k in globals()}
+        globals().update(fakes)
+        try:
+            yield
+        finally:
+            globals().update(saved)
+
+    def _nuevo():
+        return {"findings": [], "next": [], "gaps": [], "missing": [], "steps": []}
+
+    # ── 1. Nada sugiere envenenar/suplantar sin decir que en el examen está prohibido ──
+    r = _nuevo()
+    ntlmv1 = "NTLMV1      10.0.0.5        445    SRV01            NTLMv1 allowed on: 10.0.0.5 - LmCompatibilityLevel = 2"
+    with _patched(run_capture=lambda *a, **k: (0, ntlmv1)):
+        _dump_posture_batch2(r, ["nxc", "smb", "10.0.0.5"], "nxc smb 10.0.0.5", "10.0.0.5", "a", "b", False)
+    resp = [n for n in r["next"] if "responder" in n]
+    assert len(resp) == 1 and resp[0].startswith("sudo responder -I <iface> -A --disable-ess   #"), resp
+    assert "--lm" not in resp[0], "--lm levanta un SMB que solo habla SMB1"
+    assert _SPOOF_EXAM in resp[0], resp
+    with _patched(grab_banner=lambda *a, **k: ""):
+        m = fp_imap_pop3("1.2.3.4", [{"port": 143}], [{"port": 143, "proto": "tcp", "tunnel": "", "scripts": {
+            "imap-capabilities": "Capabilities: AUTH=PLAIN IMAP4rev1"}}], {}, False)
+    td = [n for n in m["next"] if "tcpdump" in n]
+    assert td and all(_SPOOF_EXAM in n for n in td) and not any("ettercap" in n for n in m["next"]), m["next"]
+
+    # ── 2 y 3. Kerberos sin credenciales ──
+    dc = [{"port": 88, "name": "kerberos-sec", "scripts": {}}]
+    with tempfile.TemporaryDirectory() as td_, _patched(
+            have=lambda n: False, _kerbrute_bin=lambda: None, _impacket_suggest_bin=lambda n: f"impacket-{n}"):
+        base = Path(td_)
+        (base / "ad_users.txt").write_text("Guest\nkrbtgt\nkrbtgt_1234\nDC01$\njdoe\nsvc_web\n", encoding="utf-8")
+        k = fp_kerberos("10.0.0.1", [{"port": 88}], dc, {}, False, domain="corp.local", base=base)
+        spray = [n for n in k["next"] if "kerbrute passwordspray" in n]
+        assert len(spray) == 2 and "--user-as-pass -   #" in spray[0] and "- Welcome1   #" in spray[1], spray
+        assert "bloqueo de cuentas" in spray[0] and all("--safe" in n for n in spray), spray
+        # el filtro del comando deja fuera lo que haría abortar a --safe (misma idea que _NO_SPRAY_RE)
+        filtro = re.search(r"grep -viE '([^']+)'", spray[0]).group(1)
+        lista = (base / "ad_users.txt").read_text(encoding="utf-8").split()
+        assert [u for u in lista if not re.search(filtro, u, re.I)] == ["jdoe", "svc_web"]
+        assert [u for u in lista if not _NO_SPRAY_RE.search(u)] == ["jdoe", "svc_web"]
+        blind = [n for n in k["next"] if " -no-preauth " in n]
+        assert len(blind) == 1 and "CUENTA_SIN_PREAUTH" in blind[0], blind
+        # impacket 0.13.1 en este modo ignora -dc-ip: tiene que ir -dc-host
+        assert "-dc-host 10.0.0.1 corp.local/ " in blind[0] and "-dc-ip" not in blind[0], blind
+        assert str(base / "ad_users.txt") in blind[0] and str(base / "kerb_blind.txt") in blind[0], blind
+        # con credenciales el Kerberoasting normal ya los saca: no se repite la vía a ciegas
+        k2 = fp_kerberos("10.0.0.1", [{"port": 88}], dc, {}, False, domain="corp.local", base=base, has_creds=True)
+        assert not any(" -no-preauth " in n for n in k2["next"]), k2["next"]
+
+        # kerbrute (compilado de master) SÍ dice qué cuenta no pide pre-auth → comando ya relleno, una sola vez
+        (base / "ad_users.txt").unlink()
+        salida = ("[+] legacy.app has no pre auth required. Dumping hash to crack offline:\n"
+                  "[+] VALID USERNAME:\t legacy.app@corp.local\n[+] VALID USERNAME:\t svc_web@corp.local\n"
+                  "Done! Tested 2 usernames (2 valid) in 0.1 seconds\n")
+        with _patched(_kerbrute_bin=lambda: "kb", _userenum_wordlist=lambda w: "/x/l.txt", NO_USERENUM=False,
+                      USERENUM_WORDLIST=None, _JSMITH_USERLISTS=(), run_capture=lambda *a, **k: (0, salida)):
+            k3 = fp_kerberos("10.0.0.1", [{"port": 88}], dc, {}, False, domain="corp.local", base=base)
+        blind = [n for n in k3["next"] if " -no-preauth " in n]
+        assert len(blind) == 1 and "-no-preauth legacy.app " in blind[0], blind
+
+    # ── 4. SCCM/MECM ──
+    cont = ("# System Management, System, lab.test\ndn: CN=System Management,CN=System,DC=lab,DC=test\n"
+            "objectClass: top\nobjectClass: container\ncn: System Management\n\n")
+    ok = "# search result\nsearch: 2\nresult: 0 Success\n\n# numResponses: 5\n# numEntries: 4\n"
+    mp = ("dn: CN=SMS-MP-P01-{0}.LAB.TEST,CN=System Management,CN=System,DC=lab,DC=test\nobjectClass: top\n"
+          "objectClass: mSSMSManagementPoint\ncn: SMS-MP-P01-{0}.LAB.TEST\ndNSHostName: {1}.lab.test\n"
+          "mSSMSSiteCode: P01\nmSSMSDefaultMP: {2}\n\n")
+    sitio = ("dn: CN=SMS-Site-P01,CN=System Management,CN=System,DC=lab,DC=test\nobjectClass: top\n"
+             "objectClass: mSSMSSite\ncn: SMS-Site-P01\nmSSMSSiteCode: P01\n\n")
+    publicado = mp.format("MP02", "mp02", "FALSE") + cont + sitio + mp.format("SCCM01", "sccm01", "TRUE") + ok
+    no_hay = "# search result\nsearch: 2\nresult: 32 No such object\ntext: acl_read: Error retrieving instanceType\n\n# numResponses: 1\n"
+    assert _parse_ldap_sccm(publicado) == {"container": True, "sites": ["P01"],
+                                           "mps": [("sccm01.lab.test", "P01"), ("mp02.lab.test", "P01")]}
+    assert _parse_ldap_sccm(cont + ok) == {"container": True, "sites": [], "mps": []}
+    assert _parse_ldap_sccm(no_hay) == {"container": False, "sites": [], "mps": []}
+    for malo in ("", None, "ldap_bind: Invalid credentials (49)\n", cont + "result: 4 Size limit exceeded\n",
+                 "result: 1 Operations error\n"):
+        assert _parse_ldap_sccm(malo) is None, malo
+
+    def _enum(sccm_ret, user="jon", secret="Welcome1", is_hash=False):
+        vistos = []
+
+        def _rc(cmd, *a, **kw):
+            if cmd[0] == "ldapsearch":
+                if any("CN=System Management" in str(c) for c in cmd):
+                    vistos.append(cmd)
+                    return sccm_ret
+                return 0, "result: 0 Success\n"
+            return 0, "LDAP 10.0.0.1 389 DC01 [+] corp.local\\jon:Welcome1"
+        res = _fp("reuse-ldap", "x", [389])
+        with _patched(run_capture=_rc, have=lambda n: True, nxc_bin=lambda: "FAKE_NXC", certipy_bin=lambda: None):
+            _creds_enum(res, "FAKE_NXC", "ldap", "10.0.0.1", user, secret, is_hash, False, True, 389, 389, None,
+                        domain="corp.local")
+        return res, vistos
+    r, vistos = _enum((0, publicado))
+    assert len(vistos) == 1 and "CN=System Management,CN=System,dc=corp,dc=local" in vistos[0], vistos
+    assert "Welcome1" not in " ".join(vistos[0]), "la contraseña va por fichero (-y), nunca en el argv"
+    f = [(s, t) for s, t in r["findings"] if "SCCM" in t]
+    assert len(f) == 1 and f[0][0] == "media" and "P01" in f[0][1] and "sccm01.lab.test, mp02.lab.test" in f[0][1], f
+    cmds = r["_cmd_for"][f[0][1]]
+    assert len(cmds) == 3 and "-M sccm" in cmds[0] and "-u jon -p Welcome1" in cmds[0], cmds
+    assert cmds[1].startswith("python3 sccmhunter.py find -u jon -p Welcome1 -d corp.local -dc-ip 10.0.0.1"), cmds
+    assert sum("-M sccm" in n for n in r["next"]) == 1, r["next"]
+    r, _v = _enum((0, cont + ok))
+    f = [(s, t) for s, t in r["findings"] if "SCCM" in t]
+    assert len(f) == 1 and f[0][0] == "info" and "sin sitios" in f[0][1], f
+    r, _v = _enum((32, no_hay))   # respuesta normal sin SCCM: ni hallazgo, ni sugerencia, ni consulta «fallida»
+    assert not any("SCCM" in t for _s, t in r["findings"]) and not any("sccm" in n for n in r["next"]), r["next"]
+    assert not any("ldapsearch NO se pudieron" in t for _s, t in r["findings"]), r["findings"]
+    r, _v = _enum((None, ""))     # timeout: queda como NO comprobado y con el comando a mano
+    assert any("-M sccm" in n and "NO comprobado" in n for n in r["next"]), r["next"]
+    nt = "0123456789abcdef0123456789abcdef"
+    r, vistos = _enum((0, publicado), secret=nt, is_hash=True)   # con hash no hay ldapsearch
+    man = [n for n in r["next"] if "-M sccm" in n]
+    assert not vistos and len(man) == 1, (vistos, man)
+    assert f"sccmhunter.py find -u jon -hashes :{nt} -d" in man[0], man   # sccmhunter no tiene '-H'
+    assert _sccmhunter_auth("jon", "aad3b435b51404eeaad3b435b51404ee:" + nt, True, True) == f"-u jon -hashes :{nt} -k"
+
+
 def _selftest_aud_ldap():
     """Regresiones de la auditoría 2.39.2: lote ldap."""
     import contextlib
@@ -19050,6 +19177,7 @@ def _selftest_impl():
     _selftest_informe()
     _selftest_parsers()
     _selftest_oscp_safe()
+    _selftest_ad_245()
     _selftest_aud_smb()
     _selftest_aud_nxc()
     _selftest_aud_ldap()

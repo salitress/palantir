@@ -16,6 +16,14 @@ In each case palantir **reports the finding and prints the exact command** for y
 
 **`--no-oscp-safe`** brings back the classic automatic behavior for all of the above, for operators who want it **outside an exam**.
 
+## Spoofing and poisoning
+
+The exam guide explicitly forbids *spoofing* ("IP, ARP, DNS, NBNS, etc."), by hand too. palantir **never** poisons or spoofs anything, not even with `--no-oscp-safe`. Suggested commands that come close to that line say so:
+
+- **Responder** is always suggested with `-A`, which listens without poisoning LLMNR/NBT-NS/mDNS. Without `-A` it is forbidden in the exam.
+- **Unencrypted mail**: it only captures logins if that traffic already goes through your machine. Forcing it with ARP spoofing is forbidden.
+- **DNS zones that accept unsigned updates**: the flaw is reported; creating or overwriting records is DNS spoofing.
+
 ## What stays on
 
 nmap `-sV` and detection NSE, ffuf, share listing and looting (the download is read-only), default/anonymous credentials, SNMP community brute force if `public` doesn't answer (`--no-aggressive` turns it off), Kerberoast/AS-REP hash requests (only writes local files), the mod_copy `SITE CPFR` probe (never does `CPTO`), `certipy find` and LDAP enumeration. With a credential of yours, that enumeration also reads secrets the account can already see (LAPS, gMSA, GPP `cpassword`): check it if your scope is stricter.

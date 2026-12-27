@@ -16,6 +16,14 @@ En cada caso palantir **reporta el hallazgo e imprime el comando exacto** para q
 
 **`--no-oscp-safe`** recupera el comportamiento automático clásico para todo lo anterior, para quien lo quiera **fuera de un examen**.
 
+## Suplantación y envenenamiento (spoofing)
+
+La guía del examen prohíbe expresamente el *spoofing* ("IP, ARP, DNS, NBNS, etc."), también a mano. palantir **nunca** envenena ni suplanta nada, tampoco con `--no-oscp-safe`. Los comandos sugeridos que rozan ese límite lo avisan:
+
+- **Responder** se sugiere siempre con `-A`, que escucha sin envenenar LLMNR/NBT-NS/mDNS. Sin `-A` está prohibido en el examen.
+- **Correo sin cifrar**: solo sirve para capturar logins si ese tráfico ya pasa por tu máquina. Forzarlo con ARP spoofing está prohibido.
+- **Zonas DNS que aceptan cambios sin firmar**: se reporta el fallo; crear o pisar registros es DNS spoofing.
+
 ## Qué sigue activo
 
 nmap `-sV` y NSE de detección, ffuf, listado y botín de shares (la descarga es de solo lectura), credenciales por defecto/anónimas, fuerza bruta de community SNMP si `public` no responde (`--no-aggressive` la quita), petición de hashes Kerberoast/AS-REP (solo escribe ficheros locales), sonda `SITE CPFR` de mod_copy (nunca hace `CPTO`), `certipy find` y enumeración LDAP. Con una credencial tuya, esa enumeración también lee secretos que la cuenta ya puede ver (LAPS, gMSA, GPP `cpassword`): revísalo si tu scope es más estricto.
