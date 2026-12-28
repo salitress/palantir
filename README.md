@@ -20,7 +20,7 @@ Give it an IP and you get ports, services, per-protocol enumeration, known explo
 
 ![palantir's HTML report: sidebar, summary cards and Quick wins with the command ready to copy](img/report-overview.png)
 
-<sub>Every screenshot uses made-up data. The tool's own output is in Spanish, on purpose; this README is a full translation of [README.es.md](README.es.md).</sub>
+<sub>Every screenshot uses made-up data. The tool's own output is in Spanish; this README is a full translation of [README.es.md](README.es.md).</sub>
 
 ## Contents
 
@@ -34,7 +34,7 @@ Recon on a lab box tends to end the same way: dozens of `nmap`, `nxc` and `ffuf`
 
 - **Order:** always the same checks, in the same order.
 - **Memory:** everything that ran, with its output, ends up in the report.
-- **Honesty:** if something couldn't be checked, it says so instead of calling it clean.
+- **Visible gaps:** if something couldn't be checked, it says so instead of calling it clean.
 
 ## Quick start
 
@@ -122,7 +122,7 @@ The index becomes a menu and the cards rearrange themselves.
 ### 3. Enumerates each protocol
 
 - It does what you'd do by hand on each service: anonymous session, listings, users, configuration.
-- It only reads, and it tries each default account just once.
+- It only reads, and it tries each factory user:password pair just once.
 - The detail is in [what it checks on each service](#what-it-checks-on-each-service).
 
 ### 4. Looks for exploits and CVEs
@@ -185,7 +185,7 @@ sudo palantir 10.129.21.27 --resume -u user -p 'password'
 - **New ones are reused:** every credential that turns up is tried on the rest, with limits so it never becomes a password attack.
 - **Got a hash?** Use `-H` instead of `-p`.
 - **Several pairs?** `--creds-file` reads a file with one `user:password` per line.
-- **Lists of users and passwords?** `-U` and `-P` cross them. Careful: that can lock accounts; with large lists it warns you and asks for confirmation.
+- **Lists of users and passwords?** `-U` and `-P` cross them. That can lock accounts; with large lists it warns you and asks for confirmation.
 - **Sharing the report?** `--hide-secrets` masks the password you gave. The ones palantir finds stay visible.
 
 ## Flags
@@ -251,7 +251,7 @@ More detail in [pivoting](docs/en/pivoting.md).
 
 | When | What |
 |---|---|
-| **Does on its own** | Scan (including `nmap`'s detection-only `vuln` scripts), enumerate by reading, try the factory accounts once, look up exploits by version and fuzz the web. |
+| **Does on its own** | Scan (including `nmap`'s detection-only `vuln` scripts), enumerate by reading, try a short list of factory credentials, look up exploits by version and fuzz the web. |
 | **Only if you ask** | `--spray`, crossing lists with `-U` and `-P`, `--nuclei`, `--lfi`, `--odat-brute`, `--nikto`, `--cms-scan`, `--crawl`, `--cve` and `--no-oscp-safe`. |
 | **Doesn't do by default** | Dump credentials after a `(Pwn3d!)`, DCSync `krbtgt`, run the exploiting NSE scripts or check Zerologon: only with `--no-oscp-safe`. |
 | **Never does** | Impersonate a user, request certificates or dump the whole domain. It leaves you the command and you decide. |
@@ -262,7 +262,8 @@ Worth knowing beforehand:
 - **`--lfi`:** it's the only crawl probe that sends a payload (`?param=/etc/passwd`). Without it, LFI candidates seen in a `.js` are only listed as NOT checked, with the ready `curl`.
 - **`--odat-brute`:** tries Oracle's full default-account list (`odat passwordguesser`). SID discovery still always runs; this is kept separate for noise/time.
 - **With an administrator credential** (`(Pwn3d!)` over SMB) it doesn't dump SAM, LSA or lsass memory, and it doesn't replicate `krbtgt` either: it leaves the finding and the commands. With `--no-oscp-safe` it does so on its own (never the whole domain).
-- **On your own machine** it may adjust `/etc/krb5.conf` (with a backup) and the clock, because Kerberos needs it.
+- **On your own machine** it may adjust `/etc/krb5.conf` (with a backup), add the DC to `/etc/hosts` and set the
+  clock, because Kerberos needs it.
 
 The edge cases, one by one, are in [exam](docs/en/exam.md). Always check the current rules.
 
@@ -289,7 +290,7 @@ How to install the ones that aren't in `apt` is in [requirements](docs/en/requir
 
 ## Tips
 
-- **Your usual options:** write them in `~/.palantirrc` and they apply on their own. Whatever you put on the command line wins.
+- **Your usual options:** write them in `~/.palantirrc` and they apply on their own. A value given on the command line wins over the one in the file.
 - **Don't overwrite a scan:** if the folder already has results and you forget `--resume`, it asks before overwriting it. With no terminal or with `--jobs` it only warns and carries on.
 - **After you get in:** `--winpeas` and `--linpeas` read a dump you already saved and keep what matters, without connecting to anything.
 - **Looks stuck?** `-v` shows every command and its output live.

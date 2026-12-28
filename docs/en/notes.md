@@ -2,48 +2,123 @@
 
 [← Back to the README](../../README.md)
 
-- Every target is resolved/validated (IP, CIDR, range or hostname) before being handed to nmap (avoids traversal/option injection). The list gets **deduplicated by `(ip, name)`**, not by bare IP: two different hostnames that resolve to the same IP (e.g. behind a CDN) are **both** scanned. **Multi-target**: by default **sequential** (one at a time, clean output and prompts); with **`--jobs N`**, up to N **in parallel** (one thread per target, `[ip]`-tagged output, no prompts).
+## Targets and results
 
-  Results normally go to `<outdir>/<ip>/`; if **several targets in the same run share an IP** (the case above), the named ones get namespaced to `<outdir>/<ip>_<hostname>/` so they don't clobber each other — the normal case (one target per IP) still uses plain `<outdir>/<ip>/`. **The real folder never gets renamed** (that would break `--resume`): as soon as its own hostname is discovered (e.g. `file01.nexura.htb`), palantir additionally creates a **convenience symlink** `<outdir>/<hostname> -> <outdir>/<ip>/` so you can `cd` by name if you prefer — never for the bare base domain (`nexura.htb`), which every box in the same AD domain shares and would clobber.
+- Every target (IP, CIDR, range or hostname) is resolved and validated before it is handed to nmap, to avoid
+  path traversal and option injection.
+- The list is deduplicated by `(ip, name)`, not by bare IP: two hostnames that resolve to the same IP (e.g.
+  behind a CDN) are both scanned.
+- By default they run one at a time (clean output and prompts). With `--jobs N`, up to N in parallel: one
+  thread per target, `[ip]` tag and no prompts.
+- Results go to `<outdir>/<ip>/`. If several targets in the same run share an IP, the named ones go to
+  `<outdir>/<ip>_<hostname>/` so they don't clobber each other.
+- The real folder is never renamed (that would break `--resume`). When it discovers the target's hostname
+  (e.g. `file01.nexura.htb`), palantir also creates the link `<outdir>/<hostname>` to that folder, so you can
+  get in by name. Never for the base domain (`nexura.htb`), which every machine in the domain shares.
+- Under `sudo`, `~/htb/<ip>/` is handed back to the real user (`SUDO_UID`): folders as they are created (you
+  can read or delete them even if you Ctrl-C) and files when it finishes (you can edit reports without
+  `sudo`).
 
-- **Tool check (pre-flight):** before touching the target, if tools **needed by your flags** are missing, it warns once (listing what would be skipped, and WHERE each one would be installed/downloaded from) and lets you choose: **[i]nstall**, **[c]ontinue** without them (those services just get skipped, the rest of the scan runs the same), or **[a]bort**.
+## Tool check
 
-  In a non-interactive shell it continues without asking. `--install-missing` installs without asking; `--no-preflight` only lists what's missing and carries on. `[i]nstall` covers two paths: `apt` for what's in the repos (nmap, nxc, seclists...), and automatic download/install for what isn't — `pip`/`pipx` (certipy, creds, adidnsdump, bloodyAD) or a GitHub download: a pinned version checked by SHA-256 for the binaries (kerbrute, crt.sh, brutespray), and the wordlists (jsmith.txt) — always showing the exact source (URL or package) BEFORE asking, never after.
+Before touching the target, if tools your flags need are missing, it warns once (what would be skipped and
+where each one would come from) and lets you choose:
 
-  If a download fails (or even raises an exception), it warns with the reason and the rest of the check continues the same — it never crashes the scan. Whatever isn't automated with confidence stays manual instructions, same as before: `droopescan` (a PyPI package, not in apt) and `mongosh` (installing via npm would need sudo without privilege, but under sudo root's restricted PATH probably doesn't see an npm installed via nvm — and even if it installed fine, nothing in the file knows how to find it afterward: unlike certipy/kerbrute, `mongosh` has no resolver with a `.local/bin` fallback).
+- **[i]nstall**
+- **[c]ontinue** without them (those services are skipped and the rest runs the same)
+- **[a]bort**
 
-- **Does everything recommended by default:** just `sudo ./palantir.py <ip>` already runs scan + vuln scripts (detection only) + deep footprint + **default credentials (phase 5c)** + searchsploit + fuzzing + UDP (if root). It prints the *active phases* on startup. To go lighter, disable with `--no-aggressive`, `--no-udp`, `--no-creds`, `--no-fuzz`, etc. `--default-creds` does the opposite: ONLY default credentials.
+With no terminal it continues without asking. `--install-missing` installs without asking; `--no-preflight`
+only lists what is missing and carries on.
 
-- Footprinting is **read-only and default-credentials-only** (anonymous/null/guest/`Administrator`/`sa`, all with no password): **a single attempt per account** to catch misconfigurations — not brute force, not password spraying, and never a write to the target. Validating username/password lists always stays a **manual suggestion** in the report, never executed.
+To install it uses `apt` for what is in the repos. The rest comes from `pip`/`pipx` (certipy, creds,
+adidnsdump, bloodyAD) or GitHub: the binaries (kerbrute, crt.sh, brutespray) at a pinned version checked by
+SHA-256, and the wordlists (jsmith.txt). The source (URL or package) is shown before asking.
 
-  The **one deliberate exception** is `--user-list`/`-U` + `--pass-list`/`-P` together (phase 5d): that really does cross both lists — you ask for it explicitly, with your own files, and with large lists palantir warns about lockout risk and asks you to confirm before starting. The **other** one, **only with `--no-oscp-safe`**, is the automatic credential dump (SAM/LSA/lsass…, also phase 5d) once a credential **you** provided (`--user`/`-U`/`--creds-file`) returns `(Pwn3d!)` over SMB. Use only against authorized targets (HTB/CPTS labs, engagements with permission).
+If a download fails, it warns with the reason and carries on: it never crashes the scan. `droopescan` and
+`mongosh` are installed by hand, because they are not in apt and there is no reliable way to automate them.
 
-- **Phase 2 can "lose" a port phase 1 found open** — they're two separate nmap runs, and phase 2 **replaces** phase 1's port list, it doesn't merge with it: if the target flaps between the two (rate limiting after two back-to-back 65535-port sweeps, a stateful firewall...) and a port no longer shows "open" on the re-scan, it silently drops out of the rest of the recon.
+## Configuration (`~/.palantirrc`)
 
-  If this happens, palantir explicitly warns which port(s) disappeared and why, with the command to check by hand — **`--resume` won't help here**, it would just reuse that same already-"filtered" XML.
+- If it exists, its lines are default flags (one or more per line, `#` comments) and are prepended to the
+  command-line ones: a value given on the command line wins (a switch set in the
+  file with no opposite flag, such as `--stealth`, can't be turned off from the command line).
+- A `#` inside quotes or glued to a word (`-p Pa#ss`) is literal, not a comment.
+- If the file can't be read in full (unclosed quotes, not UTF-8), palantir stops and names the line instead of
+  scanning without some of your flags.
+- Under `sudo` it reads the real user's file.
+- Example: with a line `--profile big --no-udp` you always scan with that profile.
 
-- **Educational mode:** every command is printed with its *why* (a `↳ why:` line on screen and in the HTML), so the report doubles as a learning aid for why each thing runs.
+## What it does by default
 
-- **`~/.palantirrc` config:** if it exists, its lines are treated as default flags (one or more per line, `#` comments) and get prepended to the CLI ones → a value given on the command line wins. A `#` inside quotes or glued to a word (`-p Pa#ss`) is literal, not a comment. If the file can't be read in full (unclosed quotes, not UTF-8), palantir stops and names the line instead of scanning without some of your flags. Under `sudo` it reads the real user's file. Example: a line with `--profile big --no-udp` and you always scan with that profile without repeating it.
+- Just `sudo ./palantir.py <ip>` already runs the scan, vuln scripts (detection only), deep footprinting,
+  default credentials (phase 5c), searchsploit, fuzzing and UDP (if root). It prints the active phases on
+  startup.
+- To go lighter: `--no-aggressive`, `--no-udp`, `--no-creds`, `--no-fuzz`, etc. `--default-creds` does the
+  opposite: only default credentials.
+- Footprinting is **read-only and default-credentials-only** (anonymous, null, guest, `Administrator`,
+  `sa`…): **one attempt per user:password pair** (some services get several passwords for the same
+  user), with no brute force, no password spraying and no writes to the
+  target. Validating username and password lists stays a manual suggestion.
+- There are two exceptions:
+  - `--user-list`/`-U` and `--pass-list`/`-P` together: they cross both lists (spraying). You ask for it with
+    your own files, and with large lists it warns about the lockout risk and asks you to confirm.
+  - Only with `--no-oscp-safe`, the automatic credential dump (SAM/LSA/lsass…) when a credential you provided
+    (`--user`/`-U`/`--creds-file`) returns `(Pwn3d!)` over SMB.
+- Use it only against authorized targets (HTB/CPTS labs, engagements with permission).
 
-- **`--resume`:** reuses the `*.xml` files already in `<outdir>/<ip>/nmap/` instead of rescanning (if the XML isn't there, it scans normally). **On top of that**, if the detected ports/services are EXACTLY the same as in the previous run's `findings.json` (and no nmap run had to actually rescan), it **doesn't repeat** footprinting (phase 5, incl. `whois`/`crt.sh`)/searchsploit (5b)/default credentials (5c) — reuses them from the previous run and says so on screen.
+## Resuming and not overwriting scans
 
-  **Provided credentials** (phase 5d, `-u/-p/-H/-U/-P`) are the exception: they never get skipped, they're exactly what you usually want to re-run with `--resume` after finding a new credential. If you changed flags that affect the footprint (`--nikto`/`--nuclei`/`--cms-scan`/`--crawl`, which need a fresh `whatweb`) or the ports don't match, it reruns those phases anyway — it's a shortcut, never at the cost of showing stale data. A web scanner that finished with the same command is reused (`web/<tool>_<port>.log.done`); a partial one runs again.
+`--resume` reuses the `*.xml` files in `<outdir>/<ip>/nmap/` instead of rescanning (if the XML isn't there, it
+scans normally).
 
-- **Forgetting `--resume` on a folder that already has a scan:** if `<outdir>/<ip>/findings.json` already exists from a previous run and this run does **not** have `--resume`, palantir warns loudly **before** nmap touches anything — overwriting starts with nmap's own XML, well before any report gets rewritten, so a `Ctrl-C` once you notice is already too late (operator-reported, twice in a row: "I forget `--resume` and it wipes everything").
+- If the ports (number and protocol) are exactly the same as in the previous `findings.json` (and no nmap had to rescan), it
+  doesn't repeat footprinting (phase 5, including `whois`/`crt.sh`), searchsploit (5b) or default credentials
+  (5c): it reuses them and says so.
+- Credentials you provide (phase 5d, `-u/-p/-H/-U/-P`) are never skipped.
+- If you add `--nikto`/`--nuclei`/`--cms-scan`/`--crawl` (they need a fresh `whatweb`) or the ports don't
+  match, those phases run again.
+- A web scanner that finished with the same command is reused (`web/<tool>_<port>.log.done`); a partial one
+  runs again.
 
-  From a terminal it asks for explicit confirmation (default: abort); non-interactive runs (no TTY, or `--jobs`) just get the warning and continue, same as every other confirmation prompt in palantir.
+If you forget `--resume` on a folder that already has a scan, palantir warns **before** nmap overwrites
+anything. The nmap XML is the first thing to be overwritten, so a Ctrl-C once you notice is already too late.
+From a terminal it asks for confirmation (by default it aborts that target); with no terminal or with `--jobs`
+it only warns and carries on.
 
-- `searchsploit` is an **offline** query against a local exploit-db copy: it never downloads or runs anything. Version-based matching gives false positives — **verify every EDB-ID by hand** (`searchsploit -x EDB-ID` to read it, `-m EDB-ID` to copy it).
+## Other details
 
-- If run with `sudo`, ownership of `~/htb/<ip>/` gets handed back to the real user (`SUDO_UID`): the **folders** right as they're created (so you can delete/read their contents even if you Ctrl-C), and the **files** (nmap, logs, reports) once it's done — so you can edit reports without `sudo`.
+- **Phase 2 can "lose" a port** that phase 1 saw. They are two separate nmap runs and the second one wins: if
+  the target fails between them (rate limiting after two full sweeps in a row, a stateful firewall), the port
+  drops out of the rest of the recon. palantir says which ones, with the command to check them by hand.
+  `--resume` doesn't help there: it would reuse the same XML.
+- **Educational mode:** every command is printed with its *why*, on screen and in the HTML.
+- `searchsploit` is an offline query: it never downloads or runs anything. Matching by version gives false
+  positives: verify every `EDB-ID` by hand (`searchsploit -x EDB-ID` to read it, `-m EDB-ID` to copy it).
+- **Correct `Host:` header behind a WAF/CDN with SNI** (Cloudflare, CloudFront…): all the web work (`whatweb`,
+  `wafw00f`, the `.git`/`.env` checks, nikto, wpscan, joomscan, katana, ffuf and the `http-*` NSE scripts)
+  uses the real hostname, not the bare IP. Without the right `Host` the WAF blocks everything (403) and the
+  recon comes back "clean" by mistake. If you gave only the IP (no known hostname), it uses the IP.
+- If you suspect vhost fuzzing is hiding a result (a known `-ac` bug in ffuf), rerun by hand with
+  `-fs <default response size>`.
+- **Recursion:** ffuf goes into the directories it finds on its own, up to 3 levels
+  (`-recursion -recursion-depth 3`), except under `--stealth`.
 
-- **Correct `Host:` header behind a WAF/CDN with SNI** (Cloudflare, Cloudfront...): the whole web pipeline (`whatweb`, `wafw00f`, the `.git`/`.env`/etc. checks, nikto, wpscan, joomscan, katana, ffuf and the `http-*` NSE scripts) uses the target's **real hostname**, not the bare IP — hitting the IP without the right Host gives a generic 403/block for EVERYTHING and the recon comes back "clean" by mistake. If the target was given as a bare IP (no known hostname), it still uses the IP like before.
+## OSCP use
 
-- If you suspect vhost fuzzing is hiding a hit (a known `-ac` bug in ffuf, issue #387), rerun by hand with `-fs <default response size>`.
+palantir is **OSCP-safe by default**: it enumerates, but doesn't auto-exploit or harvest credentials. It
+leaves out the dump after a `(Pwn3d!)`, the `krbtgt` DCSync, the exploiting NSE scripts and the Zerologon
+check (you get the finding and the command). `--no-oscp-safe` turns them back on.
 
-- **Recursion:** ffuf goes into the directories it finds on its own, up to 3 levels (`-recursion -recursion-depth 3`), except under `--stealth`.
+The other flags to watch, all three opt-in and off by default:
 
-- **OSCP use**: palantir is **OSCP-safe by default** — it enumerates, but doesn't auto-exploit or harvest credentials: it leaves out the dump after a `(Pwn3d!)`, the `krbtgt` DCSync, the exploiting NSE scripts and the Zerologon check (you get the finding and the command). **`--no-oscp-safe`** turns them back on. The other flags to watch are **`--nuclei`**, **`--lfi`** and **`--odat-brute`** (all three opt-in, off by default): `--nuclei` can run the full PoC of some templates; `--lfi` is the only crawl probe that sends a payload (`?param=/etc/passwd`) — without it, LFI candidates are only listed as NOT checked; `--odat-brute` tries Oracle's full default-account list with `odat passwordguesser`. See [exam use](exam.md).
+- `--nuclei` can run the full PoC of some templates.
+- `--lfi` is the only crawl probe that sends a payload (`?param=/etc/passwd`). Without it, LFI candidates are
+  only listed as NOT checked.
+- `--odat-brute` tries Oracle's full default-account list with `odat passwordguesser`.
 
-  What IS an active escalation (requesting/forging a certificate, impersonating with `noPac.py`, a full NTDS dump) is always left as a manual suggestion, never run on its own, not even with `--no-oscp-safe` — see [CHANGELOG.md](../../CHANGELOG.md).
+See [exam use](exam.md).
+
+Active escalations (requesting or forging a certificate, impersonating with `noPac.py`, a full NTDS dump) are
+always left as manual suggestions: they never run on their own, not even with `--no-oscp-safe`. See
+[CHANGELOG.md](../../CHANGELOG.md).

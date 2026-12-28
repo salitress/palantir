@@ -34,7 +34,7 @@ El recon de un laboratorio suele acabar igual: decenas de comandos de `nmap`, `n
 
 - **Orden:** siempre las mismas comprobaciones, en el mismo orden.
 - **Memoria:** todo lo que se lanzó, con su salida, queda en el informe.
-- **Honestidad:** si algo no se pudo comprobar, lo dice en vez de darlo por limpio.
+- **Huecos a la vista:** si algo no se pudo comprobar, lo dice en vez de darlo por limpio.
 
 ## Empezar
 
@@ -122,7 +122,7 @@ El índice se convierte en un menú y las tarjetas se recolocan.
 ### 3. Enumera cada protocolo
 
 - Hace lo que harías a mano en cada servicio: sesión anónima, listados, usuarios, configuración.
-- Solo lee, y prueba cada cuenta por defecto una única vez.
+- Solo lee, y prueba cada pareja usuario:contraseña de fábrica una sola vez.
 - El detalle está en [qué mira en cada servicio](#qué-mira-en-cada-servicio).
 
 ### 4. Busca exploits y CVE
@@ -185,7 +185,7 @@ sudo palantir 10.129.21.27 --resume -u usuario -p 'contraseña'
 - **Lo nuevo se reaprovecha:** cada credencial que aparece se prueba en el resto, con límites para que no se convierta en un ataque de contraseñas.
 - **¿Tienes un hash?** Usa `-H` en lugar de `-p`.
 - **¿Varias parejas?** `--creds-file` lee un fichero con `usuario:contraseña` por línea.
-- **¿Listas de usuarios y contraseñas?** `-U` y `-P` las cruzan. Ojo: eso puede bloquear cuentas; con listas grandes te avisa y pide confirmación.
+- **¿Listas de usuarios y contraseñas?** `-U` y `-P` las cruzan. Eso puede bloquear cuentas; con listas grandes te avisa y pide confirmación.
 - **¿Vas a compartir el informe?** `--hide-secrets` tapa la contraseña que diste. Las que encuentra palantir siguen a la vista.
 
 ## Flags
@@ -251,7 +251,7 @@ Más detalle, en [pivoting](docs/es/pivoting.md).
 
 | Cuándo | Qué |
 |---|---|
-| **Lo hace solo** | Escanear (también con los scripts `vuln` de `nmap` que solo detectan), enumerar en modo lectura, probar una vez las cuentas de fábrica, buscar exploits por versión y hacer fuzzing web. |
+| **Lo hace solo** | Escanear (también con los scripts `vuln` de `nmap` que solo detectan), enumerar en modo lectura, probar una lista corta de credenciales de fábrica, buscar exploits por versión y hacer fuzzing web. |
 | **Solo si lo pides** | `--spray`, cruzar listas con `-U` y `-P`, `--nuclei`, `--lfi`, `--odat-brute`, `--nikto`, `--cms-scan`, `--crawl`, `--cve` y `--no-oscp-safe`. |
 | **No lo hace por defecto** | Volcar credenciales tras un `(Pwn3d!)`, hacer DCSync de `krbtgt`, lanzar los NSE que explotan ni comprobar Zerologon: solo con `--no-oscp-safe`. |
 | **Nunca lo hace** | Suplantar a un usuario, pedir certificados o volcar el dominio entero. Te deja el comando y decides tú. |
@@ -262,7 +262,8 @@ Cosas que conviene saber antes:
 - **`--lfi`:** es el único sondeo del crawl que manda un payload (`?param=/etc/passwd`). Sin él, los candidatos a LFI vistos en un `.js` solo se listan como NO comprobados, con el `curl` listo.
 - **`--odat-brute`:** prueba la lista entera de cuentas por defecto de Oracle (`odat passwordguesser`). El descubrimiento del SID sí corre siempre; esto va aparte por ruido/tiempo.
 - **Con una credencial de administrador** (`(Pwn3d!)` por SMB) no vuelca SAM, LSA ni la memoria de lsass, y tampoco replica `krbtgt`: deja el hallazgo y los comandos. Con `--no-oscp-safe` lo hace solo (nunca el dominio entero).
-- **En tu propio equipo** puede ajustar `/etc/krb5.conf` (con copia de seguridad) y el reloj, porque Kerberos lo necesita.
+- **En tu propio equipo** puede ajustar `/etc/krb5.conf` (con copia de seguridad), añadir el DC a `/etc/hosts` y
+  poner en hora el reloj, porque Kerberos lo necesita.
 
 Los casos límite, uno a uno, están en [examen](docs/es/examen.md). Comprueba siempre las normas vigentes.
 
@@ -289,7 +290,7 @@ Cómo instalar las que no están en `apt`, en [requisitos](docs/es/requisitos.md
 
 ## Trucos
 
-- **Tus opciones de siempre:** escríbelas en `~/.palantirrc` y se aplican solas. Lo que pongas en la línea de comandos manda.
+- **Tus opciones de siempre:** escríbelas en `~/.palantirrc` y se aplican solas. Un valor puesto en la línea de comandos manda sobre el del fichero.
 - **No pises un escaneo:** si la carpeta ya tiene resultados y olvidas `--resume`, te pregunta antes de sobrescribirlo. Sin terminal o con `--jobs` solo avisa y sigue.
 - **Después de entrar:** `--winpeas` y `--linpeas` leen un volcado que ya tengas guardado y se quedan con lo importante, sin conectarse a nada.
 - **¿Parece colgado?** `-v` enseña cada comando y su salida en directo.

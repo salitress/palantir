@@ -6,6 +6,22 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.49.1] - 2026-12-28
+
+### Changed
+- **Limpieza de texto.** Comentarios y docstrings de `palantir.py` y del selftest reescritos sin relato histórico ni
+  muletillas, y corregidos los que contradecían al código. Guías y README con menos bloques de texto y menos negrita.
+  Sin cambios de comportamiento.
+
+### Fixed
+- **Textos que decían algo falso.** El hallazgo de firma SMB no requerida hablaba de reenviar la autenticación al
+  propio equipo; la nota de Zerologon decía que la comprobación no intentaba nada, cuando prueba el bypass de
+  autenticación (hasta 2000 logins Netlogon); `brutespray` no listaba MongoDB.
+- **Documentación que no coincidía con la herramienta:** un intento por pareja usuario:contraseña (no por cuenta),
+  `--aggressive` activo por defecto, la línea que se añade a `/etc/hosts` en el paso a Kerberos, cuándo se ejecuta
+  `daclread`, a qué clientes llega la contraseña por entorno, qué compara `--resume` y cuándo se escribe
+  `index.html`.
+
 ## [2.49.0] - 2026-12-28
 
 ### Added
