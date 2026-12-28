@@ -128,7 +128,7 @@ The index becomes a menu and the cards rearrange themselves.
 ### 4. Looks for exploits and CVEs
 
 - It matches each version against your local copy of exploit-db (`searchsploit`), offline.
-- With `--cve` it also asks the NVD database, which brings the official score and says whether your version is within the affected range.
+- With `--cve` it also asks the NVD database, which brings the official score and says whether your version is within the affected range. Those already used in real attacks come first.
 - A matching version doesn't make it vulnerable: check each result by hand.
 
 ### 5. Tries factory credentials

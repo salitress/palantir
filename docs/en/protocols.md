@@ -58,6 +58,8 @@ That same phase 5d, with `certipy` installed and the AD domain already resolved,
 
 `version.bind`, `dig axfr` (zone transfer) + `dig any` for every discovered domain or one passed with `--vhost`. If a domain is known (discovered, or via `--vhost`/hostname): **WHOIS** (registrar/creation-expiry dates/name servers), **Certificate Transparency** via `crt.sh` (real subdomains confirmed by an issued certificate, never guessed) and **passive DNS** via hackertarget.com (public, unauthenticated API: subdomains with a seen DNS record, even if they never had HTTPS — complements `crt.sh`) — both sources feed phase 7's vhost fuzzing before the big wordlist.
 
+If one of those subdomains points (CNAME) at an external service —S3, GitHub Pages, Heroku, Azure…— and nobody owns the name any more, it flags a possible *subdomain takeover*: **crítica** (critical) if registering the name is enough, **alta** (high) if the provider sets some condition (it says which), **baja** (low) if it can't be claimed and only the DNS record is left over. If the site answers normally there's no finding. It claims nothing.
+
 A subdomain doesn't necessarily belong to **this** machine: only the ones pointing at the target go to `/etc/hosts` with its IP. Those resolving to another IP are listed with theirs, and the ones seen only in public sources wait until phase 7 confirms them.
 
 Also reads the domain's `_dmarc.<domain>` TXT record: an absent record or `p=none` flags the domain as **spoofable** (with an authorized `swaks` PoC), `p=quarantine` is informational, `p=reject` is clean.

@@ -60,7 +60,9 @@ Exploits and services get sorted by that severity, a service's overall finding i
 
 ## Phase 5b-bis · Known CVEs via NVD (`--cve`, opt-in)
 
-Same product+version set as 5b, but queries the public NVD API instead of the local exploit-db copy: CVEs with **no public exploit** too, and **official CVSS severity** instead of an estimate. NVD's own CPE applicability data says whether the detected version falls **inside** the CVE's vulnerable range (`en rango`) or outside it (`fuera de rango`, dropped from the listing — confirmed not applicable); without a pinned version in that data it's `sin verificar`. OFF by default: real network traffic to a third party, rate-limited (5 requests/30s, 50 with `--nvd-key`).
+Same product+version set as 5b, but queries the public NVD API instead of the local exploit-db copy: CVEs with **no public exploit** too, and **official CVSS severity** instead of an estimate. NVD's own CPE applicability data says whether the detected version falls **inside** the CVE's vulnerable range (`en rango`) or outside it (`fuera de rango`, dropped from the listing — confirmed not applicable); without a pinned version in that data it's `sin verificar`. CVEs in CISA's catalogue of vulnerabilities used in real attacks (KEV) are flagged **`YA EXPLOTADO`** (already exploited) and listed first, with an «Empieza por…» (start with) line; those that only take the service down are tagged `(DoS)` and left out of that line. Your version being in range doesn't prove it's vulnerable: Debian, Ubuntu and Red Hat ship patches without changing the number.
+
+The lookup uses the product identifier (CPE) nmap reports; if there is none or NVD doesn't know it, the name, which misses some CVEs. OFF by default: real network traffic to a third party, rate-limited (5 requests/30s, 50 with `--nvd-key`).
 
 ## Phase 5c · Verified default credentials
 

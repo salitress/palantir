@@ -4587,6 +4587,47 @@ def _selftest_aud_nucleo():
     shown, notes = _cve_cut([old_cve] * 9 + cves[0]["cves"][:3], 4)
     assert [c["status"] for c in shown] == ["en_rango"] * 3 + ["sin_verificar"] and "0 en rango, 8 sin" in notes[0], notes
 
+    # nvd_cve_search: primero el CPE; si NVD no lo conoce, el texto; si falla, no se tapa con el texto
+    web = [{"port": 80, "name": "http", "product": "Acme httpd", "version": "1.0", "cpe": ["cpe:/a:acme:httpd:1.0"]}]
+    found = ('{"vulnerabilities": [{"cve": {"id": "CVE-2000-1", "descriptions": [{"lang": "en", "value": "a – b"}]}}, '
+             '{"cve": {"id": "CVE-2000-2"}}]}').encode().decode("latin-1")            # como lo entrega _http_get
+    for _st in (200, 503):
+        _urls = []
+
+        def _get(url, *a, _st=_st, _urls=_urls, **k):
+            _urls.append(url)
+            return _st, {}, (found if "keywordSearch" in url else '{"vulnerabilities": []}') if _st == 200 else ""
+        with _patched(_http_get=_get):
+            _r = _quiet(nvd_cve_search, web, throttle=_NvdThrottle(sleep=lambda s: None))[0][0]
+        assert "virtualMatchString=cpe:2.3:a:acme:httpd&" in _urls[0], _urls
+        if _st == 200:
+            assert "cpe:2.3:a:*:httpd&" in _urls[1] and "keywordSearch=Acme" in _urls[2] and len(_r["cves"]) == 2, (_urls, _r)
+            assert _r["term"] == "Acme httpd" and _r["cves"][0]["desc"] == "a – b", _r
+        else:
+            assert len(_urls) == 1 and _r["http_status"] == 503 and _r["term"] == "acme:httpd (CPE)", (_urls, _r)
+            assert _nvd_unchecked([_r]) == ["Acme httpd 1.0 (HTTP 503)"]
+
+    # KEV: los ya explotados y en rango van los primeros, aunque su CVSS sea menor; un DoS o un «sin
+    # verificar» lleva la marca, pero no es por donde empezar. Sin la clave (findings.json antiguo), igual que antes.
+    def _c(n, sev="critica", status="en_rango", **k):
+        return {"id": f"CVE-2001-{n}", "sev": sev, "score": None, "desc": "d", "status": status, **k}
+    old = [{"product": "viejo", "version": "1", "ports": [1], "term": "v", "http_status": 200, "cves": [_c(1)]}]
+    kev = [*old, {"product": "nuevo", "version": "2", "ports": [2], "term": "n", "http_status": 200, "cves": [
+        *(_c(100 + i) for i in range(20)), _c(7, "media", kev="2024-01-02"), _c(8, kev="2024-01-02", dos=True),
+        _c(9, status="sin_verificar", kev="2024-01-02"), _c(55, status="fuera_de_rango", kev="2024-01-02")]}]
+    assert _cve_exploited(kev) == ["nuevo 2: CVE-2001-7"] and _cve_exploited(old) == _cve_exploited(None) == []
+    shown, notes = _cve_cut(kev[1]["cves"], 3)
+    assert shown[0]["id"] == "CVE-2001-7" and "; 2 ya explotados" in notes[0], (shown, notes)
+    _r, shown = _quiet(render_cves, kev)
+    html = _html_cve_block(kev)[0]
+    md = build_markdown("192.0.2.1", [], {}, [], None, [], {}, [], None, "hoy", cves=kev)
+    for text in (_ANSI_RE.sub("", shown), html, md):
+        assert "Empieza por nuevo 2: CVE-2001-7" in text and text.index("CVE-2001-100") < text.index("viejo"), text
+        assert "YA EXPLOTADO" in text and "CVE-2001-55" not in text, text
+    assert "YA EXPLOTADO (DoS)" in _html_cve_block([{**kev[1], "cves": [_c(8, kev="x", dos=True)]}])[0]
+    for text in (_quiet(render_cves, old)[1], _html_cve_block(old)[0]):
+        assert "Empieza por" not in text, text
+
     # NUC-14: un UDP sin respuesta no es un puerto abierto, y queda como no comprobado
     mute = dict(svc[0], port=161, proto="udp", state="open|filtered", name="snmp", scripts={}, ip="192.0.2.1")
     both = [dict(svc[0], scripts={}, ip="192.0.2.1"), mute]
@@ -13042,13 +13083,26 @@ def _selftest_impl():
     assert _cloud_storage_hits("") == []
     assert _cloud_storage_hits("nada de cloud aquí") == []
 
-    # A#12 Subdomain takeover: CNAME a S3/GitHub → candidato; con body que casa → confirmado
-    _tk = _takeover_from_cname("my-old-bucket.s3.amazonaws.com")
-    assert _tk and _tk["provider"] == "AWS S3" and _tk["status"] == "candidato"
-    _tk_c = _takeover_from_cname("my-old-bucket.s3.amazonaws.com",
-                                  "<Error><Code>NoSuchBucket</Code></Error>")
-    assert _tk_c["status"] == "confirmado"
-    assert _takeover_from_cname("legitimate.example.com") is None    # no casa ningún provider
+    # A#12 Subdomain takeover: la gravedad depende de si el proveedor deja que otro reclame el nombre
+    _tk = _takeover_from_cname("old.s3.amazonaws.com.")
+    assert _tk["provider"] == "AWS S3" and not _tk["evidence"] and _tk["cname"] == "old.s3.amazonaws.com"
+    assert _takeover_from_cname("legitimate.example.com") is None and _takeover_from_cname("") is None
+    for _cn, _body, _sev, _txt in (
+            ("old.s3.amazonaws.com", "<Code>NoSuchBucket</Code>", "critica", "Subdomain takeover confirmado"),
+            ("old.s3-website.eu-central-1.amazonaws.com", "NoSuchBucket", "critica", "misma región"),
+            ("foo.github.io", "There isn't a GitHub Pages site here.", "alta", "verificó el dominio"),
+            ("foo.global.fastly.net", "Fastly error: unknown domain: x", "baja", "no es un takeover")):
+        _tf = _takeover_finding("a.corp.local", _takeover_from_cname(_cn, _body), True)
+        assert _tf[0] == _sev and _txt in _tf[1] and bool(_tf[2]) == (_sev != "baja"), _tf
+    # en uso (S3 contesta 403: el bucket existe) no es un aviso; sin respuesta, «sin comprobar»
+    assert _takeover_finding("a.b", _takeover_from_cname("x.s3.amazonaws.com", "<Code>AccessDenied</Code>"), True) is None
+    _tf = _takeover_finding("a.b", _tk, False)
+    assert _tf[0] == "info" and "sin comprobar" in _tf[1] and not _tf[2], _tf
+    # Azure no tiene página de «libre»: lo delata que el nombre ya no exista en DNS
+    assert not _takeover_from_cname("x.blob.core.windows.net", "The specified bucket does not exist")["evidence"]
+    assert _takeover_from_cname("x.westeurope.cloudapp.azure.com", nxdomain=True)["evidence"] == "NXDOMAIN"
+    assert not _takeover_from_cname("x.s3.amazonaws.com", nxdomain=True)["evidence"]
+    assert all(c in ("si", "depende", "no") and (w or c != "depende") for _p, _r, _x, c, w in _TAKEOVER_FP)
 
     # A#13 IDOR candidates: param con nombre + valor secuencial; builder JS reconocido
     _idor = _idor_candidates(
@@ -17405,17 +17459,26 @@ def _selftest_impl():
             globals()["SMTP_USERLIST"] = _t48_u0
     assert _t48_rcs and _t48_rcs[0][_t48_rcs[0].index("-D") + 1] == "corp.htb", _t48_rcs
 
-    # fp_subdomains: DNS pasivo (hackertarget) + subdomain takeover confirmado por CNAME+GET.
+    # fp_subdomains: DNS pasivo (hackertarget) + subdomain takeover por CNAME + lo que contesta.
     def _t48_http_get_sub(url, timeout=8, **kw):
         if "hackertarget.com" in url:
-            return 200, {}, "old.corp.local,1.2.3.4\nblog.corp.local,1.2.3.5\n"
+            return 200, {}, "".join(f"{h}.corp.local,1.2.3.4\n" for h in ("old", "blog", "s3", "vivo", "az", "mudo"))
         if url.startswith("http://old.corp.local/"):
             return 200, {}, "<html>There isn't a GitHub Pages site here</html>"
-        return 0, {}, ""
+        if url.startswith("https://s3.corp.local/"):                 # solo contesta por HTTPS
+            return 404, {}, "<Code>NoSuchBucket</Code>"
+        if url.startswith("http://vivo.corp.local/"):
+            return 200, {}, "<html>mi blog</html>"
+        assert "az.corp.local" not in url, "Azure se mira por DNS"
+        return None, {}, ""
 
     def _t48_dig_cname(cmd, timeout=None, **kw):
         if cmd[:2] == ["dig", "CNAME"]:
-            return (0, "foo.github.io.\n") if cmd[2] == "old.corp.local" else (0, "")
+            return 0, {"old": "foo.github.io.\n", "s3": "s3.corp.local.s3.amazonaws.com.\n", "vivo": "bar.github.io.\n",
+                       "az": "viejo.westeurope.cloudapp.azure.com.\n", "mudo": "baz.herokuapp.com.\n",
+                       }.get(cmd[2].split(".")[0], "")
+        if cmd[:3] == ["dig", "A", "viejo.westeurope.cloudapp.azure.com"]:
+            return 0, ";; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 1\n"
         return 1, ""
 
     globals()["_http_get"] = _t48_http_get_sub
@@ -17424,11 +17487,12 @@ def _selftest_impl():
         _t48_sub_res = fp_subdomains(["corp.local"], None)
     finally:
         globals()["_http_get"], globals()["run_capture"] = _t48_http0, _t48_rc0
-    assert any(sev == "info" and "2 subdominios únicos" in t for sev, t in _t48_sub_res["findings"])
-    assert set(_t48_sub_res.get("passive_subdomains", [])) == {"old.corp.local", "blog.corp.local"}
-    assert any(sev == "critica" and "confirmado" in t and "old.corp.local" in t and "GitHub Pages" in t
-               for sev, t in _t48_sub_res["findings"])
-    assert any("registra el bucket/app foo.github.io en el proveedor" in n for n in _t48_sub_res["next"])
+    assert any(sev == "info" and "6 subdominios únicos" in t for sev, t in _t48_sub_res["findings"])
+    assert set(_t48_sub_res.get("passive_subdomains", [])) == {
+        f"{h}.corp.local" for h in ("old", "blog", "s3", "vivo", "az", "mudo")}
+    _t48_tk = {t.split(" → ")[0].split()[-1].split(".")[0]: sev for sev, t in _t48_sub_res["findings"] if " → " in t}
+    assert _t48_tk == {"old": "alta", "s3": "critica", "az": "critica", "mudo": "info"}, _t48_sub_res["findings"]
+    assert any("registra el bucket/app s3.corp.local.s3.amazonaws.com en el proveedor" in n for n in _t48_sub_res["next"])
 
     # _dns_axfr_against: AXFR del apex (con TXT=flag y un host nuevo) + AXFR de una subzona
     # delegada descubierta por SOA brute (hr.corp.local) — comparte la misma función para ambos
@@ -17978,6 +18042,57 @@ def _selftest_impl():
         {"nodes": [{"cpeMatch": [{"vulnerable": True, "criteria": "cpe:2.3:a:v:p:1.0:*:*:*:*:*:*:*"}]}]},
         {"nodes": [{"cpeMatch": [{"vulnerable": True, "criteria": "cpe:2.3:a:v:p2:*:*:*:*:*:*:*:*"}]}]}]}
     assert _nvd_cve_status("2.0", _cve_c) == "sin_verificar"
+
+    # Letras y ediciones: '7.2p2' es la 7.2 portable (NVD: '7.2' + 'p2'); 1.0.1f va antes que 1.0.1g; un
+    # tramo ('3.X - 4.X') no es una versión. Con números sueltos, 1.0.1f salía «fuera» de Heartbleed.
+    for _v, _cm, _want in (
+            ("7.2p2 Ubuntu 4ubuntu2.8", {**_cve_cpe_star, "versionEndIncluding": "7.2"}, "en_rango"),
+            ("7.2p2", {**_cve_cpe_star, "versionEndExcluding": "7.2"}, "fuera_de_rango"),
+            ("7.2p2", {"criteria": "cpe:2.3:a:openbsd:openssh:7.2:p2:*:*:*:*:*:*"}, "en_rango"),
+            ("7.2p2", {"criteria": "cpe:2.3:a:openbsd:openssh:7.2:p1:*:*:*:*:*:*"}, "fuera_de_rango"),
+            ("7.2p2", {"criteria": "cpe:2.3:a:openbsd:openssh:7.2:*:*:*:*:*:*:*"}, "en_rango"),
+            ("1.0.1f", {**_cve_cpe_star, "versionStartIncluding": "1.0.1", "versionEndExcluding": "1.0.1g"}, "en_rango"),
+            ("1.0.1g", {**_cve_cpe_star, "versionEndExcluding": "1.0.1g"}, "fuera_de_rango"),
+            ("1.3.5rc3", {**_cve_cpe_star, "versionEndExcluding": "1.3.5"}, "en_rango"),
+            ("2.4", {**_cve_cpe_star, "versionEndIncluding": "2.4.0"}, "en_rango"),
+            ("3.0.20-Debian", {**_cve_cpe_star, "versionEndIncluding": "3.0.20"}, "en_rango"),
+            ("3.X - 4.X", {**_cve_cpe_star, "versionEndExcluding": "4.6"}, "sin_verificar"),
+            ("9.6.0 or later", {**_cve_cpe_star, "versionEndExcluding": "9.5"}, "sin_verificar")):
+        assert _nvd_cpe_version_status(_v, _cm) == _want, (_v, _cm, _nvd_cpe_version_status(_v, _cm))
+
+    # Solo cuenta el producto buscado: por texto, OpenSSH 8.2 salía «en rango» de Shellshock (bash).
+    _cve_other = {"configurations": [{"nodes": [{"cpeMatch": [
+        {"vulnerable": True, "criteria": "cpe:2.3:o:v:otro:*:*:*:*:*:*:*:*", "versionEndExcluding": "99"},
+        {"vulnerable": True, "criteria": "cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"}]}]}]}
+    assert _nvd_cve_status("8.2p1", _cve_other) == "en_rango"
+    assert _nvd_cve_status("8.2p1", _cve_other, name="OpenSSH") == "sin_verificar"
+    assert _nvd_cve_status("2.4.49", _cve_other, cpe="apache:http_server") == "en_rango"
+    assert _nvd_cve_status("8.2p1", _cve_other, cpe="apache:http_server") == "fuera_de_rango"
+    assert _nvd_cve_status("8.2p1", _cve_other, cpe="openbsd:openssh") is None
+    assert _nvd_same_product("cpe:2.3:a:f5:nginx:*", "*:nginx") and not _nvd_same_product("cpe:2.3:a:ibm:http_server:*",
+                                                                                          "apache:http_server")
+    assert _nvd_same_product(r"cpe:2.3:a:nsclient:nsclient\+\+:0.5", "nsclient:nsclient++")
+    # el CPE de nmap: solo aplicaciones; el fabricante se ignora donde nmap y NVD no coinciden
+    assert _nvd_cpes(["cpe:/o:linux:linux_kernel", "cpe:/a:apache:http_server:2.4.49"]) == ["apache:http_server",
+                                                                                           "*:http_server"]
+    assert _nvd_cpes(["cpe:/a:igor_sysoev:nginx:1.18.0"]) == ["*:nginx"] and _nvd_cpes(None) == _nvd_cpes(["x"]) == []
+    assert _nvd_cpes(["cpe:/a:nsclient:nsclient%2b%2b"])[0] == "nsclient:nsclient++"
+    _cve_xml = Path(tempfile.mkdtemp()) / "n.xml"
+    _cve_xml.write_text('<nmaprun><host><ports><port protocol="tcp" portid="80"><state state="open"/><service name="http" '
+                        'product="Apache httpd" version="2.4.49"><cpe>cpe:/a:apache:http_server:2.4.49</cpe></service></port>'
+                        '<port protocol="tcp" portid="81"><state state="open"/></port></ports></host></nmaprun>')
+    assert [p["cpe"] for p in parse_nmap_xml(_cve_xml)["ports"]] == [["cpe:/a:apache:http_server:2.4.49"], []]
+
+    # KEV y DoS salen de la misma respuesta; la descripción va en una línea; lo de otro producto se cae
+    _cve_kev = _nvd_parse(json.dumps({"vulnerabilities": [
+        {"cve": {"id": "CVE-2024-1", "cisaExploitAdd": "2024-01-02", "descriptions": [{"lang": "en", "value": "a\n\nb"}],
+                 "metrics": {"cvssMetricV31": [{"cvssData": {"vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"}}]},
+                 **_cve_other}},
+        {"cve": {"id": "CVE-2024-2", "metrics": {"cvssMetricV2": [{"cvssData": {"vectorString": "AV:N/AC:L/Au:N/C:P/I:N/A:P"}}]},
+                 **_cve_other}},
+        {"cve": {"id": "CVE-2024-3", **_cve_a}}]}), "2.4.49", cpe="apache:http_server")
+    assert [(c["id"], c["kev"], c["dos"], c["desc"]) for c in _cve_kev] == [
+        ("CVE-2024-1", "2024-01-02", True, "a b"), ("CVE-2024-2", "", False, "")], _cve_kev
 
     # _nvd_parse: orden por severidad (critica antes que baja), descripción EN inglés elegida entre varios
     # idiomas, y entradas sin 'id' descartadas; cuerpo vacío/no-JSON -> [].

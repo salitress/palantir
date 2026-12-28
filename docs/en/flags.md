@@ -85,7 +85,7 @@
 
 | Flag | What it does |
 |---|---|
-| `--cve` | Phase 5b-bis: for every product+version nmap detected, queries the public NVD API for known CVEs — complements `searchsploit` (offline, exploits with a public PoC only) with CVEs that have no public exploit and **official CVSS severity** (not a title-based estimate), and says whether the detected version falls **inside** the CVE's vulnerable range per its own CPE data (`en rango` / `fuera de rango` / `sin verificar` if NVD never pinned a version). OFF by default: real network traffic to a third party and its rate limit (5 requests/30s without `--nvd-key`). [more](#--cve) |
+| `--cve` | Phase 5b-bis: for every product+version nmap detected, queries the public NVD API for known CVEs — complements `searchsploit` (offline, exploits with a public PoC only) with CVEs that have no public exploit and **official CVSS severity** (not a title-based estimate), and says whether the detected version falls **inside** the CVE's vulnerable range per its own CPE data (`en rango` / `fuera de rango` / `sin verificar` if NVD never pinned a version). Those already used in real attacks (CISA's KEV catalogue) are flagged and listed first. OFF by default: real network traffic to a third party and its rate limit (5 requests/30s without `--nvd-key`). [more](#--cve) |
 | `--nvd-key APIKEY` | Free NVD API key (nvd.nist.gov/developers/request-an-api-key) — with `--cve`, raises the rate limit from 5 to 50 requests/30s. Without it `--cve` still works, just slower on a target with many distinct services. |
 
 ## Tools and reports
@@ -187,7 +187,7 @@ If the site stops answering or gets saturated (429/502/503/504), palantir marks 
 
 ### --cve
 
-Phase 5b-bis: for every product+version nmap detected, queries the public NVD API for known CVEs — complements `searchsploit` (offline, exploits with a public PoC only) with CVEs that have no public exploit and **official CVSS severity** (not a title-based estimate), and says whether the detected version falls **inside** the CVE's vulnerable range per its own CPE data (`en rango` / `fuera de rango` / `sin verificar` if NVD never pinned a version). OFF by default: real network traffic to a third party and its rate limit (5 requests/30s without `--nvd-key`).
+Phase 5b-bis: for every product+version nmap detected, queries the public NVD API for known CVEs — complements `searchsploit` (offline, exploits with a public PoC only) with CVEs that have no public exploit and **official CVSS severity** (not a title-based estimate), and says whether the detected version falls **inside** the CVE's vulnerable range per its own CPE data (`en rango` / `fuera de rango` / `sin verificar` if NVD never pinned a version). CVEs in CISA's catalogue of vulnerabilities used in real attacks (KEV) are flagged **`YA EXPLOTADO`** (already exploited) and listed first, with an «Empieza por…» (start with) line; those that only take the service down are tagged `(DoS)` and left out of that line. OFF by default: real network traffic to a third party and its rate limit (5 requests/30s without `--nvd-key`).
 
 ### --winpeas
 

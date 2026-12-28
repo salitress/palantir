@@ -128,7 +128,7 @@ El índice se convierte en un menú y las tarjetas se recolocan.
 ### 4. Busca exploits y CVE
 
 - Cruza cada versión con tu copia local de exploit-db (`searchsploit`), sin conexión.
-- Con `--cve` pregunta además a la base del NVD, que trae la puntuación oficial y dice si tu versión está dentro del rango afectado.
+- Con `--cve` pregunta además a la base del NVD, que trae la puntuación oficial y dice si tu versión está dentro del rango afectado. Los que ya se han usado en ataques reales salen los primeros.
 - Coincidir en versión no es ser vulnerable: verifica cada resultado a mano.
 
 ### 5. Prueba credenciales de fábrica

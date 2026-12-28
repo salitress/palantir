@@ -58,6 +58,8 @@ Esa misma Fase 5d, con `certipy` instalado y el dominio AD ya resuelto, lanza ad
 
 `version.bind`, y `dig axfr` (transferencia de zona) + `dig any` por cada dominio descubierto o pasado con `--vhost`. Si hay un dominio (descubierto o `--vhost`/hostname): **WHOIS** (registrador/fechas de creación-expiración/name servers), **Certificate Transparency** vía `crt.sh` (subdominios reales confirmados por certificado, no adivinados) y **DNS pasivo** vía hackertarget.com (API pública sin auth: subdominios con registro DNS visto, aunque nunca hayan tenido HTTPS — complementa a `crt.sh`) — ambas fuentes alimentan la Fase 7 de vhost ANTES del diccionario grande.
 
+Si uno de esos subdominios apunta (CNAME) a un servicio externo —S3, GitHub Pages, Heroku, Azure…— y el nombre ya no es de nadie, avisa de un posible *subdomain takeover*: **crítica** si basta con registrar el nombre, **alta** si el proveedor pone alguna condición (la dice), **baja** si no deja reclamarlo y solo sobra el registro DNS. Si la web contesta con normalidad no hay aviso. No reclama nada.
+
 Un subdominio no es necesariamente de **esta** máquina: a `/etc/hosts` solo van, con la IP del objetivo, los que apuntan a él. Los que resuelven a otra IP se listan con la suya, y los vistos solo en fuentes públicas esperan a que la Fase 7 los confirme.
 
 También lee el TXT `_dmarc.<dominio>`: un registro ausente o `p=none` marca el dominio como **spoofable** (con PoC autorizada de `swaks`), `p=quarantine` es informativo, `p=reject` está limpio.

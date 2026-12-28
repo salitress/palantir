@@ -175,7 +175,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.47.0"
+__version__ = "2.48.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -1361,6 +1361,7 @@ def parse_nmap_xml(path):
             svc = svc.attrib if svc is not None else {}
             scripts = {s.get("id"): (s.get("output") or "").strip()
                        for s in port.findall("script")}
+            cpes = [(c.text or "").strip() for c in port.findall("./service/cpe")]
             ports.append({
                 "port": int(port.get("portid")), "proto": port.get("protocol"),
                 "state": state, "name": svc.get("name", ""),
@@ -1369,6 +1370,7 @@ def parse_nmap_xml(path):
                 "scripts": scripts, "banner": "",
                 # 'table' = -sV no lo identificó y el nombre sale del número de puerto (ver _table_guess)
                 "method": svc.get("method", ""), "servicefp": svc.get("servicefp", ""),
+                "cpe": [c for c in cpes if c],
             })
         for s in host.findall("./hostscript/script"):
             hostscripts[s.get("id")] = (s.get("output") or "").strip()
@@ -8833,32 +8835,34 @@ def fp_subdomains(domains, extra_domain):
     if found:
         res["next"].append(_SUBS_NEXT)
         res["passive_subdomains"] = sorted(set(found))
-        # A#12 subdomain-takeover: resolve CNAME de cada uno + fingerprint de servicio + GET opcional.
-        _takeovers = []
-        for _sub in sorted(set(found))[:30]:   # cap: no quemar DNS en subdominios gigantes
+        # A#12 subdomain-takeover: CNAME de cada uno y, si es de un proveedor conocido, qué contesta (solo lectura)
+        subs = res["passive_subdomains"]
+        for _sub in subs[:30]:   # cap: no quemar DNS en subdominios gigantes
             _rc, _cn = run_capture(["dig", "CNAME", _sub, "+short"], timeout=8)
             _cn_line = (_cn or "").strip().splitlines()
-            if not _cn_line:
-                continue
-            _cname = _cn_line[-1].strip().rstrip(".")
-            if not _cname or _cname == _sub:
-                continue
-            _t = _takeover_from_cname(_cname)
+            _cname = _cn_line[-1].strip().rstrip(".") if _cn_line else ""
+            _t = _takeover_from_cname(_cname) if _cname != _sub else None
             if not _t:
                 continue
-            # verificar con un GET read-only si el provider tiene firma confirmatoria
-            _st, _hd, _body = _http_get(f"http://{_sub}/", timeout=5)
-            _t2 = _takeover_from_cname(_cname, _body or "")
-            if _t2:
-                _takeovers.append({"subdomain": _sub, **_t2})
-        for _t in _takeovers:
-            _sev = "critica" if _t["status"] == "confirmado" else "alta"
-            res["findings"].append((_sev,
-                f"Subdomain takeover {_t['status']}: {_t['subdomain']} → {_t['cname']} ({_t['provider']})"
-                + (f" — evidencia: '{_t['evidence']}'" if _t['status'] == 'confirmado' else " — merece verificación manual")))
-            res["next"].append(
-                f"# subdomain takeover ({_t['provider']}): registra el bucket/app {_t['cname']} en el proveedor "
-                f"→ sirve contenido bajo {_t['subdomain']} (phishing/cookie stealing); contacta al owner ANTES")
+            if _t["by_dns"]:
+                _rc, _out = run_capture(["dig", "A", _cname, "+noall", "+comments"], timeout=8)
+                _t = _takeover_from_cname(_cname, nxdomain="status: NXDOMAIN" in (_out or "")) or _t
+                _answered = "status: NOERROR" in (_out or "")
+            else:
+                _answered = False
+                for _scheme in ("http", "https"):
+                    _st, _hd, _body = _http_get(f"{_scheme}://{_sub}/", timeout=5)
+                    _t = _takeover_from_cname(_cname, _body) or _t
+                    _answered = _answered or bool(_st)
+                    if _t["evidence"] or _st:
+                        break
+            _hit = _takeover_finding(_sub, _t, _answered)
+            if _hit:
+                res["findings"].append(_hit[:2])
+                if _hit[2]:
+                    res["next"].append(_hit[2])
+        if len(subs) > 30:
+            res["findings"].append(("info", f"Subdomain takeover: comprobados 30 de {len(subs)} subdominios"))
     return res
 
 
@@ -11686,51 +11690,81 @@ def _cloud_storage_hits(text):
     return sorted(out, key=lambda d: (d["provider"], d["bucket"]))
 
 
-# A#12 Subdomain-takeover (fingerprints de can-i-take-over-xyz). Cada entrada: proveedor →
-# (suffix del CNAME que delata el servicio, substring del cuerpo HTTP que confirma "unclaimed").
-# NO probamos la toma — solo marcamos el candidato. Texto del body como substring (menor falso
-# positivo que un regex permisivo). Lista deliberadamente corta y bien cimentada.
+# A#12 Subdomain-takeover (qué proveedor lo permite: lista can-i-take-over-xyz). Cada entrada:
+# (proveedor, sufijo del CNAME, textos con los que dice «aquí no hay nadie», ¿lo puede reclamar otro?, matiz).
+# Sin textos = Azure: el nombre borrado deja de existir en DNS y no hay web que mirar.
+# 'si' = basta con registrar el nombre · 'depende' = hay una condición que no se ve desde fuera ·
+# 'no' = el proveedor lo impide, solo sobra el registro DNS. NO probamos la toma: solo lo marcamos.
 _TAKEOVER_FP = [
-    ("AWS S3", re.compile(r"\.s3(?:[.\-][a-z0-9\-]+)?\.amazonaws\.com\.?$", re.I),
-     "NoSuchBucket"),
-    ("GitHub Pages", re.compile(r"\.github\.io\.?$", re.I),
-     "There isn't a GitHub Pages site here"),
-    ("Heroku", re.compile(r"\.herokuapp\.com\.?$", re.I),
-     "No such app"),
-    ("Azure CloudApp", re.compile(r"\.cloudapp\.(?:net|azure\.com)\.?$", re.I),
-     "404 Web Site not found"),
-    ("Azure Blob", re.compile(r"\.blob\.core\.windows\.net\.?$", re.I),
-     "The specified bucket does not exist"),
-    ("Fastly", re.compile(r"\.fastly\.net\.?$", re.I),
-     "Fastly error: unknown domain"),
-    ("Shopify", re.compile(r"\.myshopify\.com\.?$", re.I),
-     "Sorry, this shop is currently unavailable"),
-    ("Pantheon", re.compile(r"\.pantheonsite\.io\.?$", re.I),
-     "The gods are wise, but do not know of the site which you seek"),
-    ("Tumblr", re.compile(r"\.tumblr\.com\.?$", re.I),
-     "Whatever you were looking for doesn't currently exist at this address"),
-    ("Bitbucket", re.compile(r"\.bitbucket\.io\.?$", re.I),
-     "Repository not found"),
-    ("Readme", re.compile(r"\.readme\.io\.?$", re.I),
-     "Project doesnt exist"),
+    ("AWS S3", re.compile(r"\.s3(?:[.\-][a-z0-9\-]+)*\.amazonaws\.com$", re.I),
+     ("NoSuchBucket", "The specified bucket does not exist"), "si",
+     "el bucket se tiene que llamar igual que el subdominio y estar en la misma región"),
+    ("GitHub Pages", re.compile(r"\.github\.io$", re.I),
+     ("There isn't a GitHub Pages site here",), "depende",
+     "no se puede si el dueño verificó el dominio en GitHub"),
+    ("Heroku", re.compile(r"\.herokuapp\.com$", re.I),
+     ("No such app", "no-such-app.html"), "depende",
+     "solo si Heroku deja crear una app con ese mismo nombre"),
+    ("Azure CloudApp", re.compile(r"\.cloudapp\.(?:net|azure\.com)$", re.I), (), "si",
+     "hay que crear el recurso con el mismo nombre y en la misma región"),
+    ("Azure Web Apps", re.compile(r"\.azurewebsites\.net$", re.I), (), "depende",
+     "Azure puede pedir un TXT 'asuid' en el DNS del dueño"),
+    ("Azure Blob", re.compile(r"\.blob\.core\.windows\.net$", re.I), (), "si",
+     "hay que crear la cuenta de almacenamiento con el mismo nombre"),
+    ("Fastly", re.compile(r"\.fastly\.net$", re.I),
+     ("Fastly error: unknown domain",), "no", ""),
+    ("Shopify", re.compile(r"\.myshopify\.com$", re.I),
+     ("Sorry, this shop is currently unavailable",), "depende",
+     "una tienda cerrada o en pausa muestra el mismo aviso, y Shopify puede pedir verificar el dominio"),
+    ("Pantheon", re.compile(r"\.pantheonsite\.io$", re.I),
+     ("404 error unknown site!", "The gods are wise, but do not know of the site which you seek"), "si", ""),
+    ("Tumblr", re.compile(r"\.tumblr\.com$", re.I),
+     ("Whatever you were looking for doesn't currently exist at this address",), "depende",
+     "un blog que existe pero no tiene esa página muestra el mismo aviso"),
+    ("Bitbucket", re.compile(r"\.bitbucket\.io$", re.I),
+     ("Repository not found",), "si", ""),
+    ("Readme", re.compile(r"\.readme\.io$", re.I),
+     ("Project doesnt exist", "The creators of this project are still working on making everything perfect!"), "si", ""),
 ]
 
 
-def _takeover_from_cname(cname, body=""):
-    """¿El CNAME apunta a un servicio conocido Y el cuerpo HTTP trae la firma 'unclaimed'?
-    Si body='' solo se tiene el CNAME → devuelve 'candidato' (no confirmado) — merece un
-    GET manual. Si body trae la firma → devuelve 'confirmado'. None si el CNAME no casa.
-    Puro — el GET real lo hace el llamante. Para una lista grande, el llamante itera."""
-    if not cname:
-        return None
-    for provider, suffix_rx, fp_text in _TAKEOVER_FP:
-        if suffix_rx.search(cname.rstrip(".")):
-            if body and fp_text and fp_text.lower() in body.lower():
-                return {"provider": provider, "status": "confirmado",
-                        "evidence": fp_text, "cname": cname}
-            return {"provider": provider, "status": "candidato",
-                    "evidence": fp_text, "cname": cname}
+def _takeover_from_cname(cname, body="", nxdomain=False):
+    """¿El CNAME apunta a un servicio conocido, y el servicio dice que ahí no hay nadie? None si el CNAME
+    no es de ninguno. 'evidence' = lo que lo delata: su texto en `body` o, en los que no tienen texto
+    (Azure), que el nombre ya no exista en DNS (`nxdomain`); '' si no se ha visto nada de eso. Puro — el GET
+    y el DNS los hace el llamante."""
+    cname = (cname or "").rstrip(".")
+    for provider, suffix_rx, texts, claim, why in _TAKEOVER_FP:
+        if suffix_rx.search(cname):
+            seen = next((t for t in texts if t.lower() in (body or "").lower()), "")
+            if not texts and nxdomain:
+                seen = "NXDOMAIN"
+            return {"provider": provider, "claim": claim, "why": why, "by_dns": not texts,
+                    "evidence": seen, "cname": cname}
     return None
+
+
+def _takeover_finding(sub, t, answered):
+    """(severidad, texto, siguiente paso o '') de un subdominio con CNAME a un proveedor, o None si no hay
+    nada que contar: contesta y no dice que el nombre esté libre, o sea que está en uso. Puro."""
+    where = f"{sub} → {t['cname']} ({t['provider']})"
+    if not t["evidence"]:
+        if answered:
+            return None
+        return ("info", f"CNAME a un proveedor externo sin comprobar: {where} no contesta por HTTP ni HTTPS, "
+                        "no se sabe si el nombre está libre", "")
+    seen = f"evidencia: '{t['evidence']}'"
+    why = f"; {t['why']}" if t["why"] else ""
+    if t["claim"] == "no":
+        return ("baja", f"DNS huérfano: {where} — {seen}. {t['provider']} no deja que otro lo reclame: no es un "
+                        "takeover, pero el registro DNS sobra", "")
+    if t["claim"] == "depende":
+        return ("alta", f"Subdomain takeover posible: {where} — {seen}{why}",
+                f"# subdomain takeover ({t['provider']}): el nombre {t['cname']} parece libre, pero {t['why']}; "
+                f"míralo antes de darlo por bueno y contacta al owner ANTES de reclamar nada")
+    return ("critica", f"Subdomain takeover confirmado: {where} — {seen}{why}",
+            f"# subdomain takeover ({t['provider']}): registra el bucket/app {t['cname']} en el proveedor "
+            f"→ sirve contenido bajo {sub} (phishing/cookie stealing); contacta al owner ANTES")
 
 
 # A#13 IDOR candidate detector + JS function-disclosure.
@@ -27678,50 +27712,127 @@ def _nvd_cvss(metrics):
     return "", None
 
 
+def _nvd_only_dos(metrics):
+    """¿El vector CVSS dice que solo tumba el servicio (ni lee ni modifica nada)? Puro."""
+    for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+        arr = metrics.get(key) or []
+        if arr:
+            vector = (arr[0].get("cvssData") or {}).get("vectorString") or ""
+            return re.search(r"/C:N/I:N/A:[^N]", vector) is not None
+    return False
+
+
+_NVD_VER_RX = re.compile(r"\s*v?(\d+(?:\.\d+)*)(?:[-_.]?(alpha|beta|rc|pre|dev|[a-z])(?![a-z])\.?(\d*))?", re.I)
+# nmap a veces da un tramo y no una versión: '8.3.0 - 8.3.7', '3.X - 4.X', '9.6.0 or later'
+_NVD_VER_SPAN_RX = re.compile(r"\d\s+-\s+\d|\.x\b|\bor (?:later|earlier)\b", re.I)
+
+
+def _nvd_ver_key(text):
+    """Versión → (números, orden, letra, nº) comparable, o None si no es UNA versión.
+    '1.0.1f' < '1.0.1g', '1.3.5rc3' < '1.3.5' < '1.3.5a'. Sin ceros finales: 2.4 == 2.4.0. Puro."""
+    if not text or _NVD_VER_SPAN_RX.search(text):
+        return None
+    m = _NVD_VER_RX.match(text)
+    if not m:
+        return None
+    nums = [int(n) for n in m.group(1).split(".")]
+    while len(nums) > 1 and not nums[-1]:
+        nums.pop()
+    tag = (m.group(2) or "").lower()
+    order = 0 if not tag else 1 if len(tag) == 1 else -1
+    return tuple(nums), order, tag, int(m.group(3) or 0)
+
+
 def _nvd_cpe_version_status(version, cpe_match):
     """¿La `version` detectada por nmap cae DENTRO del rango vulnerable que marca ESTE
     cpeMatch de NVD? 'en_rango' / 'fuera_de_rango' / 'sin_verificar' (sin versión propia
     que comparar, o el cpeMatch no acota ninguna versión concreta — CPE con 'version:*' y
     sin ningún versionStart/End, el caso habitual cuando NIST solo documentó el producto
-    como afectado en general, sin precisar rango). Puro → testeable con un cpeMatch fijo,
-    sin red. Reusa _ver_tuple/_ver_lt/_ver_le (A#4, ya usados en _VERSION_CVES)."""
-    vt = _ver_tuple(version)
-    if not vt:
+    como afectado en general, sin precisar rango). El 'p1' de OpenSSH es la edición portable y
+    NVD lo guarda aparte ('7.2' + 'p2'): contra un límite sin 'p' cuenta como la 7.2 a secas.
+    Puro → testeable con un cpeMatch fijo, sin red."""
+    mine = _nvd_ver_key(version)
+    if not mine:
         return "sin_verificar"
-    parts = (cpe_match.get("criteria") or "").split(":")
-    cpe_ver = parts[5] if len(parts) > 5 else "*"   # cpe:2.3:a:vendor:producto:VERSION:...
+    parts = re.split(r"(?<!\\):", cpe_match.get("criteria") or "")
+    cpe_ver = parts[5] if len(parts) > 5 else "*"   # cpe:2.3:a:vendor:producto:VERSION:UPDATE:...
+    update = parts[6] if len(parts) > 6 else "*"
     bounds = {k: cpe_match[k] for k in
               ("versionStartIncluding", "versionStartExcluding",
                "versionEndIncluding", "versionEndExcluding") if cpe_match.get(k)}
     if cpe_ver not in ("*", "-") and not bounds:
-        return "en_rango" if _ver_tuple(cpe_ver) == vt else "fuera_de_rango"
+        theirs = _nvd_ver_key(cpe_ver + (update if update not in ("*", "-") else ""))
+        if theirs is None:
+            return "sin_verificar"
+        same = mine == theirs or (mine[0] == theirs[0] and not theirs[1]
+                                  and (update == "*" or mine[2] in ("", "p")) and update in ("*", "-"))
+        return "en_rango" if same else "fuera_de_rango"
     if not bounds:
         return "sin_verificar"
-    if "versionStartIncluding" in bounds and _ver_lt(version, bounds["versionStartIncluding"]):
-        return "fuera_de_rango"
-    if "versionStartExcluding" in bounds and not _ver_lt(bounds["versionStartExcluding"], version):
-        return "fuera_de_rango"
-    if "versionEndIncluding" in bounds and not _ver_le(version, bounds["versionEndIncluding"]):
-        return "fuera_de_rango"
-    if "versionEndExcluding" in bounds and not _ver_lt(version, bounds["versionEndExcluding"]):
-        return "fuera_de_rango"
+    for key, bound in bounds.items():
+        limit = _nvd_ver_key(bound)
+        if limit is None:
+            return "sin_verificar"
+        v = (mine[0], 0, "", 0) if mine[2] == "p" and limit[2] != "p" else mine
+        inside = {"versionStartIncluding": v >= limit, "versionStartExcluding": v > limit,
+                  "versionEndIncluding": v <= limit, "versionEndExcluding": v < limit}[key]
+        if not inside:
+            return "fuera_de_rango"
     return "en_rango"
 
 
-def _nvd_cve_status(version, cve):
+# Productos que cambiaron de dueño: NVD reparte sus CVE entre varios fabricantes, o usa otro que nmap
+# (nginx: igor_sysoev en nmap, f5 en NVD; MySQL: mysql hasta 2010 y oracle después).
+_NVD_ANY_VENDOR = {"mysql", "nginx", "vsftpd", "exim"}
+
+
+def _nvd_cpes(cpes):
+    """['fabricante:producto', …] con los que preguntar a NVD, del más exacto al más laxo, a partir de
+    los CPE que da nmap ('cpe:/a:apache:http_server:2.4.49'). Solo aplicaciones: el sistema operativo y
+    el hardware que nmap adivina no son el servicio. Sin ninguno → []. Puro."""
+    import urllib.parse
+    for cpe in cpes or []:
+        parts = cpe.split(":")
+        if parts[:2] != ["cpe", "/a"] or len(parts) < 4:
+            continue
+        vendor, product = (urllib.parse.unquote(x).strip().lower() for x in parts[2:4])
+        if vendor and product:
+            exact = [] if product in _NVD_ANY_VENDOR else [f"{vendor}:{product}"]
+            return [*exact, f"*:{product}"]
+    return []
+
+
+def _nvd_same_product(criteria, cpe="", name=""):
+    """¿El CPE de NVD es del producto por el que se preguntó? Con `cpe` ('fabricante:producto') se compara
+    tal cual; con `name` (búsqueda por texto) basta una palabra propia en común. Un CVE lista también otros
+    productos: Shellshock menciona OpenSSH, y la 8.2 «caía» en el rango de otra cosa. Puro."""
+    parts = [p.replace("\\", "").lower() for p in re.split(r"(?<!\\):", criteria or "")]
+    vendor, product = parts[3:5] if len(parts) > 4 else ("", "")
+    if cpe:
+        want_vendor, _, want = cpe.partition(":")
+        return product == want and want_vendor in ("*", vendor)
+    if name:
+        words = set(re.findall(r"[a-z0-9]{3,}", name.lower())) - GENERIC_VENDORS - {"httpd", "ftpd", "smtpd", "server"}
+        return bool(words & set(re.findall(r"[a-z0-9]{3,}", product)))
+    return True
+
+
+def _nvd_cve_status(version, cve, cpe="", name=""):
     """Estado agregado de UN CVE completo — puede traer varios cpeMatch en varias
-    'configurations'/'nodes' (varios productos/plataformas afectados por el mismo CVE).
+    'configurations'/'nodes' (varios productos/plataformas afectados por el mismo CVE); solo
+    cuentan los del producto buscado (ver _nvd_same_product).
     'en_rango' si AL MENOS UNO de los cpeMatch marcados vulnerable=true confirma que esta
     versión aplica; si ninguno la confirma pero alguno no se pudo verificar → 'sin_verificar'
     (nunca se afirma 'fuera de rango' con el beneficio de la duda); solo si TODOS los
     cpeMatch vulnerables dicen fuera de rango → 'fuera_de_rango'. Sin cpeMatch en absoluto
-    (CVE sin configuración de CPE todavía, visto en CVEs muy recientes) → 'sin_verificar'.
-    Puro → testeable con un dict de CVE fijo, sin red."""
+    (CVE sin configuración de CPE todavía, visto en CVEs muy recientes) → 'sin_verificar'; None si se
+    buscó por `cpe` y lo vulnerable es OTRO producto. Puro → testeable con un dict de CVE fijo, sin red."""
     matches = [cm for cfg in (cve.get("configurations") or [])
                for node in cfg.get("nodes", [])
-               for cm in node.get("cpeMatch", []) if cm.get("vulnerable")]
+               for cm in node.get("cpeMatch", []) if cm.get("vulnerable")
+               and _nvd_same_product(cm.get("criteria"), cpe, name)]
     if not matches:
-        return "sin_verificar"
+        return None if cpe else "sin_verificar"
     statuses = {_nvd_cpe_version_status(version, cm) for cm in matches}
     if "en_rango" in statuses:
         return "en_rango"
@@ -27730,13 +27841,15 @@ def _nvd_cve_status(version, cve):
     return "fuera_de_rango"
 
 
-def _nvd_parse(body, version=""):
-    """Parsea el JSON de 'GET .../cves/2.0?keywordSearch=...' → lista de
-    {id, sev, nvd_sev, score, desc, status}, ordenada por severidad (critica→baja),
+def _nvd_parse(body, version="", cpe="", name=""):
+    """Parsea el JSON de 'GET .../cves/2.0?...' → lista de
+    {id, sev, nvd_sev, score, desc, status, kev, dos}, ordenada por severidad (critica→baja),
     dentro de cada severidad por 'status' (en_rango primero) y luego por score descendente.
     'sev' ya está traducido al vocabulario del informe (NVD_SEV_MAP); sin CVSS puntuado
     cae a 'media' (ni se descarta ni se exagera). 'desc' es la descripción en inglés de
-    NVD (no hay traducción oficial al español). Cuerpo vacío/no-JSON/sin 'vulnerabilities'
+    NVD (no hay traducción oficial al español). 'kev' es la fecha en que CISA lo metió en su catálogo
+    de vulnerabilidades explotadas en ataques reales, o ''; 'dos', si solo sirve para tumbar el servicio.
+    Cuerpo vacío/no-JSON/sin 'vulnerabilities'
     → []. Puro → testeable con un cuerpo fijo, sin red."""
     if not body:
         return []
@@ -27753,8 +27866,12 @@ def _nvd_parse(body, version=""):
         descs = cve.get("descriptions") or []
         desc = next((d.get("value", "") for d in descs if d.get("lang") == "en"), "")
         nvd_sev, score = _nvd_cvss(cve.get("metrics") or {})
+        status = _nvd_cve_status(version, cve, cpe, name)
+        if status is None:
+            continue
         out.append({"id": cid, "nvd_sev": nvd_sev, "sev": NVD_SEV_MAP.get(nvd_sev, "media"),
-                    "score": score, "desc": desc, "status": _nvd_cve_status(version, cve)})
+                    "score": score, "desc": " ".join(desc.split()), "status": status,
+                    "kev": cve.get("cisaExploitAdd") or "", "dos": _nvd_only_dos(cve.get("metrics") or {})})
     out.sort(key=_nvd_sort_key)
     return out
 
@@ -27773,8 +27890,8 @@ class _NvdHits(list):
     partial = None
 
 
-def _nvd_query_one(term, version, throttle, api_key=None, timeout=60):
-    """Una consulta a NVD por `term` — respeta el rate-limit (`throttle.wait()`) ANTES de
+def _nvd_query_one(term, version, throttle, api_key=None, timeout=60, cpe=""):
+    """Una consulta a NVD por `cpe` ('fabricante:producto') o, sin él, por el texto `term` — respeta el rate-limit (`throttle.wait()`) ANTES de
     disparar cada petición, incluso la primera. Devuelve (status_http, _NvdHits de _nvd_parse).
     Error de red o HTTP != 200 (incl. 403/429 por rate-limit o clave inválida, tras UN reintento)
     → (status, []); un 200 con el JSON cortado → (None, []): ninguno de los dos es «sin CVEs» (ver
@@ -27783,7 +27900,12 @@ def _nvd_query_one(term, version, throttle, api_key=None, timeout=60):
     el resto del run sigue normal, igual que cualquier otra fuente externa que falle."""
     import urllib.parse
     headers = {"apiKey": api_key} if api_key else None
-    base = f"{NVD_API_URL}?keywordSearch={urllib.parse.quote(term)}&resultsPerPage={NVD_PAGE}"
+    if cpe:
+        match = "cpe:2.3:a:" + ":".join(re.sub(r"([^\w.*-])", r"\\\1", x) for x in cpe.split(":", 1))
+        query = f"virtualMatchString={urllib.parse.quote(match, safe=':*')}"
+    else:
+        query = f"keywordSearch={urllib.parse.quote(term)}"
+    base = f"{NVD_API_URL}?{query}&resultsPerPage={NVD_PAGE}"
     hits, start, read, total = _NvdHits(), 0, 0, 0
     for page in range(NVD_MAX_PAGES):
         url = base + (f"&startIndex={start}" if start else "")
@@ -27798,6 +27920,7 @@ def _nvd_query_one(term, version, throttle, api_key=None, timeout=60):
         data = None
         if status == 200:
             try:
+                body = body.encode("latin-1", "replace").decode("utf-8", "replace")   # _http_get lee en latin-1
                 data = json.loads(body)
             except ValueError:
                 status = None
@@ -27807,7 +27930,7 @@ def _nvd_query_one(term, version, throttle, api_key=None, timeout=60):
             break
         got = len(data.get("vulnerabilities") or [])
         total = max(total, data.get("totalResults") or got)
-        hits += _nvd_parse(body, version)
+        hits += _nvd_parse(body, version, cpe, "" if cpe else term)
         read += got
         start += got
         if not page and total > NVD_PAGE * NVD_MAX_PAGES:
@@ -27836,7 +27959,9 @@ def _nvd_unchecked(cves):
 
 def nvd_cve_search(services, host=None, api_key=None, throttle=None):
     """Por cada producto+versión que nmap detectó (mismo agrupado 'uniq' que vuln_search),
-    consulta la API 2.0 de NVD por CVEs conocidos. Usa SOLO términos por PRODUCTO
+    consulta la API 2.0 de NVD por CVEs conocidos. Pregunta por el CPE que da nmap; por texto,
+    'Apache httpd' no encuentra ni CVE-2021-41773 (su descripción dice 'Apache HTTP Server').
+    Sin CPE, o si NVD no lo conoce, busca por texto. Usa SOLO términos por PRODUCTO
     (`_ss_terms(prod, "")`, sin versión) — a diferencia de searchsploit, que indexa por
     texto completo y SÍ se beneficia de un término 'producto versión' exacto, el
     keywordSearch de NVD exige que TODAS las palabras aparezcan en la descripción del CVE,
@@ -27860,14 +27985,17 @@ def nvd_cve_search(services, host=None, api_key=None, throttle=None):
     out, cache = [], {}
     for (prod, ver), ps in uniq.items():
         cves, term_used, codes = [], "", []
-        for term in _ss_terms(prod, ""):
-            term_used = term
+        cpes = _nvd_cpes([c for p in ps for c in p.get("cpe") or []])
+        for term, by_cpe in [(c, True) for c in cpes] + [(t, False) for t in _ss_terms(prod, "")]:
+            term_used = f"{term} (CPE)" if by_cpe else term
             # con la versión en la clave: 'en rango'/'fuera de rango' se calcula para ESA versión
-            if (term, ver) not in cache:
-                cache[(term, ver)] = _nvd_query_one(term, ver, throttle, api_key=api_key)
-            code, cves = cache[(term, ver)]
+            if (term_used, ver) not in cache:
+                kw = {"cpe": term} if by_cpe else {}
+                cache[(term_used, ver)] = _nvd_query_one(term, ver, throttle, api_key=api_key, **kw)
+            code, cves = cache[(term_used, ver)]
             codes.append(code)
-            if cves:
+            # si falla la búsqueda buena, la de texto no la sustituye: queda como no comprobado
+            if cves or (by_cpe and code != 200):
                 break
         # sin CVEs, un término que falló pesa más que otro que contestó vacío
         status = 200 if cves else next((c for c in codes if c != 200), codes[-1] if codes else None)
@@ -27879,19 +28007,54 @@ def nvd_cve_search(services, host=None, api_key=None, throttle=None):
     return out
 
 
+def _cve_hot(c):
+    """¿Merece ir el primero? Ya explotado (KEV), la versión está en el rango y no es solo un DoS. Puro."""
+    return bool(c.get("kev")) and c["status"] == "en_rango" and not c.get("dos")
+
+
 def _cve_cut(found, limit):
     """(a mostrar, [avisos]) de los CVE de un producto: los que aplican y no caben son otra cosa que
     los descartados por versión. Primero los que están en rango: con cientos de CVE, los «sin
-    verificar» antiguos los echaban de la lista. Puro."""
-    applies = sorted((c for c in found if c["status"] != "fuera_de_rango"), key=lambda c: c["status"] != "en_rango")
+    verificar» antiguos los echaban de la lista. Entre iguales, antes los ya explotados. Puro."""
+    applies = sorted((c for c in found if c["status"] != "fuera_de_rango"),
+                     key=lambda c: (c["status"] != "en_rango", not _cve_hot(c)))
     notes = []
     if len(applies) > limit:
         inside = sum(c["status"] == "en_rango" for c in applies[limit:])
+        kev = sum(bool(c.get("kev")) for c in applies[limit:])
         notes.append(f"… y {len(applies) - limit} más que no caben aquí ({inside} en rango, "
-                     f"{len(applies) - limit - inside} sin verificar; todos en findings.json)")
+                     f"{len(applies) - limit - inside} sin verificar{f'; {kev} ya explotados' if kev else ''}; "
+                     "todos en findings.json)")
     if len(found) > len(applies):
         notes.append(f"{len(found) - len(applies)} fuera de rango de versión (no se listan)")
     return applies[:limit], notes
+
+
+def _cve_row_key(v):
+    """Orden de los productos: primero el que tiene algún _cve_hot; después, por severidad. Puro."""
+    return not any(map(_cve_hot, v["cves"])), min(SEV_ORDER.get(c["sev"], 9) for c in v["cves"])
+
+
+def _cve_exploited(cves):
+    """'producto versión: CVE-…, CVE-…' por cada producto con algún _cve_hot: por dónde empezar. Los «sin
+    verificar» y los DoS llevan la marca en la lista, pero no salen aquí. Puro."""
+    rows = sorted((v for v in cves or [] if v["cves"]), key=_cve_row_key)
+    return [f"{v['product']} {v['version']}: {_some([c['id'] for c in v['cves'] if _cve_hot(c)])}"
+            for v in rows if any(map(_cve_hot, v["cves"]))]
+
+
+def _cve_kev_label(c):
+    return ("YA EXPLOTADO (DoS)" if c.get("dos") else "YA EXPLOTADO") if c.get("kev") else ""
+
+
+def _some(items, limit=5):
+    """'a, b, c (+2 más)'. Puro."""
+    return ", ".join(items[:limit]) + (f" (+{len(items) - limit} más)" if len(items) > limit else "")
+
+
+# el número de versión no cambia cuando Debian/Ubuntu/Red Hat aplican el parche por su cuenta
+_CVE_KEV_NOTE = ("Según CISA (catálogo KEV) ya se han usado en ataques reales y el rango incluye tu versión. "
+                 "Compruébalo: una distro puede haberlo parcheado sin cambiar el número.")
 
 
 def render_cves(cves):
@@ -27911,7 +28074,12 @@ def render_cves(cves):
         print(); return
     sevcol = {"critica": C_RED, "alta": C_YELLOW, "media": C_BLUE, "baja": C_GREY}
     statuslbl = {"en_rango": "en rango", "sin_verificar": "sin verificar", "fuera_de_rango": "fuera de rango"}
-    rows.sort(key=lambda v: min(SEV_ORDER.get(c["sev"], 9) for c in v["cves"]))
+    rows.sort(key=_cve_row_key)
+    exploited = _cve_exploited(cves)
+    if exploited:
+        for line in exploited:
+            print(f"  {C_RED}{C_BOLD}★ Empieza por{C_RESET} {C_BOLD}{_vis_line(line)}{C_RESET}")
+        print(f"    {C_GREY}{_CVE_KEV_NOTE}{C_RESET}")
     for v in rows:
         pstr = ",".join(map(str, v["ports"]))
         shown, notes = _cve_cut(v["cves"], 12)
@@ -27920,13 +28088,15 @@ def render_cves(cves):
         for c in shown:
             col = sevcol.get(c["sev"], C_GREY)
             score = f" CVSS {c['score']}" if c.get("score") is not None else ""
-            print(f"    {col}[{c['sev']:<7}]{C_RESET} {C_RED}{c['id']}{C_RESET}  "
+            kev = f"{C_RED}{C_BOLD}{_cve_kev_label(c)}{C_RESET}  " if c.get("kev") else ""
+            print(f"    {col}[{c['sev']:<7}]{C_RESET} {C_RED}{c['id']}{C_RESET}  {kev}"
                   f"{sanitize(c['desc'])[:140]}  {C_GREY}[{statuslbl[c['status']]}{score}]{C_RESET}")
         for note in notes:
             print(f"    {C_GREY}{note}{C_RESET}")
     print(f"\n  {C_GREY}Severidad = CVSS oficial de NVD. 'en rango'/'fuera de rango' viene de los datos "
           f"de CPE del propio CVE — 'sin verificar' = NVD no acotó versión, revisa a mano. "
-          f"Búsqueda por texto (keywordSearch): hay falsos negativos.{C_RESET}\n")
+          f"'YA EXPLOTADO' = está en el catálogo KEV de CISA. Se busca por el CPE que da nmap; "
+          f"si no lo hay, por texto, y ahí hay falsos negativos.{C_RESET}\n")
 
 
 def _real_user_ids():
@@ -29704,7 +29874,7 @@ def _html_cve_block(cves):
     rows_c = [v for v in (cves or []) if v["cves"]]
     if not rows_c:
         return "", 0
-    rows_c.sort(key=lambda v: min(SEV_ORDER.get(c["sev"], 9) for c in v["cves"]))
+    rows_c.sort(key=_cve_row_key)
     _statuslbl = {"en_rango": "en rango", "sin_verificar": "sin verificar"}
     blocks_c = []
     for v in rows_c:
@@ -29713,9 +29883,11 @@ def _html_cve_block(cves):
         _crows = []
         for c in shown:
             _score = f' CVSS {c["score"]}' if c.get("score") is not None else ""
+            _kev = (f'<br><span class="badge critica" title="Catálogo KEV de CISA, desde {_h(c["kev"])}">'
+                    f'{_cve_kev_label(c)}</span>') if c.get("kev") else ""
             _crows.append(f'<tr><td><span class="badge {c["sev"]}">{c["sev"].upper()}</span></td>'
                           f'<td class="p">{_h(c["id"])}</td><td>{_h(c["desc"][:200])}</td>'
-                          f'<td class="miss">{_h(_statuslbl.get(c["status"], c["status"]))}{_score}</td></tr>')
+                          f'<td class="miss">{_h(_statuslbl.get(c["status"], c["status"]))}{_score}{_kev}</td></tr>')
         more_c = "".join(f'<p class="miss">{_h(note)}</p>' for note in notes)
         blocks_c.append(
             f'<h3>{_h(v["product"])} {_h(v["version"])} '
@@ -29723,14 +29895,18 @@ def _html_cve_block(cves):
             f'<table><tr><th>Severidad</th><th>CVE</th><th>Descripción</th><th>Estado</th></tr>'
             f'{"".join(_crows)}</table>{more_c}')
     n_c = len({c["id"] for v in rows_c for c in v["cves"] if c["status"] != "fuera_de_rango"})
+    exploited = _cve_exploited(cves)
+    first = ("<p>" + "".join(f"<b>★ Empieza por {_h(line)}</b><br>" for line in exploited)
+             + f'<span class="miss">{_h(_CVE_KEV_NOTE)}</span></p>') if exploited else ""
     cve_html = (
         '<details class="proto" id="sec-cves"><summary>CVEs conocidos (NVD) '
         f'<span class="pill">{n_c}</span></summary><div class="body">'
         "<p class=\"miss\">Severidad = CVSS oficial de NVD (no una estimación por título, a diferencia "
         "de la tabla de exploits de arriba). 'en rango'/'fuera de rango' sale de los datos de CPE del "
         "propio CVE contra la versión que detectó nmap; 'sin verificar' = NVD no acotó versión, revisa "
-        "a mano. Búsqueda por texto (keywordSearch) — hay falsos negativos.</p>"
-        f'{"".join(blocks_c)}</div></details>')
+        "a mano. 'YA EXPLOTADO' = está en el catálogo KEV de CISA. Se busca por el CPE que da nmap; si no "
+        "lo hay, por texto, y ahí hay falsos negativos.</p>"
+        f'{first}{"".join(blocks_c)}</div></details>')
     return cve_html, n_c
 
 
@@ -30062,17 +30238,22 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
 
     rows_c = [v for v in (cves or []) if v["cves"]]
     if rows_c:
-        rows_c.sort(key=lambda v: min(SEV_ORDER.get(c["sev"], 9) for c in v["cves"]))
+        rows_c.sort(key=_cve_row_key)
         _statuslbl_md = {"en_rango": "en rango", "sin_verificar": "sin verificar"}
         L += ["## CVEs conocidos (NVD)", "",
               "_Severidad = CVSS oficial de NVD. 'en rango'/'fuera de rango' sale de los datos de CPE del "
-              "CVE contra la versión detectada por nmap; 'sin verificar' = NVD no acotó versión._", ""]
+              "CVE contra la versión detectada por nmap; 'sin verificar' = NVD no acotó versión; "
+              "'YA EXPLOTADO' = está en el catálogo KEV de CISA._", ""]
+        exploited = _cve_exploited(cves)
+        if exploited:
+            L += [f"- **★ Empieza por {_md_esc(line)}**" for line in exploited] + ["", _CVE_KEV_NOTE, ""]
         for v in rows_c:
             L.append(f"### {_md_esc(v['product'])} {_md_esc(v['version'])} ({','.join(map(str, v['ports']))})")
             shown, notes = _cve_cut(v["cves"], 15)
             for c in shown:
                 _score = f" CVSS {c['score']}" if c.get("score") is not None else ""
-                L.append(f"- [{c['sev']}] {c['id']} — {_md_esc(c['desc'][:200])} "
+                _kev = f"**{_cve_kev_label(c)}** (CISA, {_md_esc(c['kev'])}) — " if c.get("kev") else ""
+                L.append(f"- [{c['sev']}] {c['id']} — {_kev}{_md_esc(c['desc'][:200])} "
                          f"[{_statuslbl_md.get(c['status'], c['status'])}{_score}]")
             L += [f"- _{note}_" for note in notes]
             L.append("")
@@ -34357,7 +34538,7 @@ _HELP_RESUMEN = {
     "--odat-brute": "Oracle: ~550 cuentas de fábrica por SID (OFF por defecto: lento y ruidoso).",
     "--nuclei": "Nuclei contra cada web: CVEs, exposiciones y malas configs (OFF por defecto).",
     "--web-sequential": "Escáneres web de uno en uno y después del fuzzing, para objetivos frágiles.",
-    "--cve": "CVEs de cada producto y versión según NVD (OFF por defecto: usa internet).",
+    "--cve": "CVEs por versión (NVD), antes los ya explotados (OFF por defecto: usa internet).",
     "--nvd-key": "Clave de API de NVD (gratis): con --cve, sube de 5 a 50 peticiones cada 30 s.",
     "--no-html": "No generar NINGÚN informe: ni HTML, ni Markdown, ni findings.json, ni el índice.",
     "--verbose": "Muestra en vivo cada comando y su salida cruda, para diagnosticar un run raro.",
@@ -34829,7 +35010,8 @@ def _build_argparser():
                          "(offline, solo exploits con PoC público) con CVEs sin exploit público y severidad "
                          "CVSS oficial (no una estimación por título), y dice si la versión detectada cae "
                          "DENTRO del rango vulnerable según los datos de CPE del propio CVE ('en rango' / "
-                         "'fuera de rango' / 'sin verificar' si NVD no acotó versión). OFF por defecto: red "
+                         "'fuera de rango' / 'sin verificar' si NVD no acotó versión). Los que están en el catálogo KEV de "
+                         "CISA (usados en ataques reales) salen marcados 'YA EXPLOTADO' y los primeros. OFF por defecto: red "
                          "real contra un tercero y su rate-limit (5 peticiones/30s sin --nvd-key).")
     g_lentas.add_argument("--nvd-key", metavar="APIKEY", default=None,
                     help="Clave de API de NVD (gratis, nvd.nist.gov/developers/request-an-api-key) — con "

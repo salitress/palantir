@@ -6,6 +6,25 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.48.0] - 2026-12-28
+
+### Added
+- **`--cve` marca los CVE que ya se están explotando** (catálogo KEV de CISA; viene en la misma respuesta de NVD).
+  Salen los primeros, con `YA EXPLOTADO` y una línea «Empieza por…» en consola, HTML y Markdown. Los que solo
+  tumban el servicio se marcan `(DoS)` y no cuentan para esa línea.
+
+### Changed
+- **Subdomain takeover según el proveedor**: crítica si basta con registrar el nombre, alta si hay alguna condición
+  (y la dice), baja si el proveedor no deja reclamarlo. Un subdominio que contesta con normalidad ya no da aviso.
+- **CI**: las acciones van fijadas por commit, en su versión actual, y el workflow solo tiene permiso de lectura.
+
+### Fixed
+- **`--cve` no encontraba los CVE de Apache**, ni CVE-2021-41773 con un 2.4.49: buscaba «Apache httpd» como texto y
+  NVD escribe «Apache HTTP Server». Ahora pregunta por el CPE que da nmap, y por texto solo si no lo hay.
+- `--cve` daba por «en rango» CVE de otros productos (Shellshock en OpenSSH): ahora solo mira el rango del suyo.
+- `--cve` descartaba CVE por no entender las letras de la versión: `7.2p2` contra «hasta 7.2», `1.0.1f` contra `1.0.1g`.
+- Takeover en Azure: se buscaba un texto que Azure no muestra. Ahora se mira si el nombre sigue existiendo en DNS.
+
 ## [2.47.0] - 2026-12-27
 
 Repaso de la primera auditoría (la de la 2.35.2): casi todo estaba ya arreglado y aquí va lo que seguía en pie.

@@ -60,7 +60,9 @@ Exploits y servicios se ordenan por criticidad, el hallazgo global del servicio 
 
 ## Fase 5b-bis · CVEs conocidos vía NVD (`--cve`, opt-in)
 
-El mismo conjunto de producto+versión que 5b, pero consulta la API pública de NVD en vez de la copia local de exploit-db: también trae CVEs **sin exploit público**, y **severidad CVSS oficial** en vez de una estimación. Los datos de CPE del propio CVE dicen si la versión detectada cae **dentro** del rango vulnerable (`en rango`) o fuera (`fuera de rango`, se descarta del listado — confirmado que no aplica); sin versión acotada en esos datos es `sin verificar`. OFF por defecto: red real contra un tercero, con rate-limit (5 peticiones/30s, 50 con `--nvd-key`).
+El mismo conjunto de producto+versión que 5b, pero consulta la API pública de NVD en vez de la copia local de exploit-db: también trae CVEs **sin exploit público**, y **severidad CVSS oficial** en vez de una estimación. Los datos de CPE del propio CVE dicen si la versión detectada cae **dentro** del rango vulnerable (`en rango`) o fuera (`fuera de rango`, se descarta del listado — confirmado que no aplica); sin versión acotada en esos datos es `sin verificar`. Los que CISA tiene en su catálogo de vulnerabilidades usadas en ataques reales (KEV) salen marcados **`YA EXPLOTADO`** y los primeros, con una línea «Empieza por…»; los que solo tumban el servicio llevan `(DoS)` y no cuentan para esa línea. Que tu versión esté en el rango no prueba que sea vulnerable: Debian, Ubuntu o Red Hat aplican parches sin cambiar el número.
+
+Se busca por el identificador del producto (CPE) que da nmap; si no lo da o NVD no lo conoce, por el nombre, y ahí se escapan CVEs. OFF por defecto: red real contra un tercero, con rate-limit (5 peticiones/30s, 50 con `--nvd-key`).
 
 ## Fase 5c · Credenciales por defecto (VERIFICADAS)
 
