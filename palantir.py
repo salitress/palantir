@@ -175,7 +175,7 @@ from pathlib import Path
 
 # Versión de la herramienta. Fuente única: la usan --version, el banner y el pie
 # del informe HTML. Mantener en sincronía con CHANGELOG.md y el tag de git.
-__version__ = "2.48.0"
+__version__ = "2.49.0"
 
 # ───────────────────────── Colores ─────────────────────────
 if sys.stdout.isatty() and os.name == "posix" and not os.environ.get("NO_COLOR"):
@@ -27471,12 +27471,12 @@ def _detect_win_build(services, host=None):
 # 'services'/'host' (disponibles desde el principio); esta necesita los footprints de Fase 5, así
 # que la rebaja va APARTE (_downgrade_old_samba_exploits), llamada en run_one justo después de
 # vuln_search(), no dentro de vuln_search() mismo.
-_SAMBA_VERSION_RX = re.compile(r"\bSamba\s+(\d+)\.(\d+)\.(\d+)", re.I)
+_SAMBA_VERSION_RX = re.compile(r"\bSamba\s+(\d+\.\d+\.\d+[-\w.+~]*)", re.I)
 
 
-def _detect_samba_version(footprints):
-    """(major, minor, patch) de la versión REAL de Samba, sacada del comentario del share IPC$
-    en el footprint SMB de la Fase 5 (ver _SAMBA_VERSION_RX) — None si no hay footprint SMB o su
+def _samba_version_text(footprints):
+    """'4.13.13-Debian': la versión REAL de Samba, sacada del comentario del share IPC$ en el
+    footprint SMB de la Fase 5 (ver _SAMBA_VERSION_RX) — '' si no hay footprint SMB o su
     salida no trae la versión (p.ej. el servidor no es Samba, o el comentario del share viene
     desactivado). Puro → testeable sin red."""
     for fpr in footprints:
@@ -27485,8 +27485,14 @@ def _detect_samba_version(footprints):
         for step in fpr.get("steps", []):
             m = _SAMBA_VERSION_RX.search(step.get("output", "") or "")
             if m:
-                return tuple(int(g) for g in m.groups())
-    return None
+                return m.group(1)
+    return ""
+
+
+def _detect_samba_version(footprints):
+    """_samba_version_text como (major, minor, patch), o None. Puro."""
+    text = _samba_version_text(footprints)
+    return tuple(int(n) for n in re.findall(r"\d+", text)[:3]) if text else None
 
 
 def _downgrade_old_samba_exploits(vulns, samba_version):
@@ -27712,14 +27718,23 @@ def _nvd_cvss(metrics):
     return "", None
 
 
-def _nvd_only_dos(metrics):
-    """¿El vector CVSS dice que solo tumba el servicio (ni lee ni modifica nada)? Puro."""
+def _nvd_vector(metrics):
+    """Vector CVSS del CVE, el de la versión más nueva que traiga ('' si no hay). Puro."""
     for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
         arr = metrics.get(key) or []
         if arr:
-            vector = (arr[0].get("cvssData") or {}).get("vectorString") or ""
-            return re.search(r"/C:N/I:N/A:[^N]", vector) is not None
-    return False
+            return (arr[0].get("cvssData") or {}).get("vectorString") or ""
+    return ""
+
+
+def _nvd_only_dos(metrics):
+    """¿El vector CVSS dice que solo tumba el servicio (ni lee ni modifica nada)? Puro."""
+    return re.search(r"/C:N/I:N/A:[^N]", _nvd_vector(metrics)) is not None
+
+
+def _nvd_only_local(metrics):
+    """¿Hace falta estar ya dentro de la máquina, o delante de ella? Puro."""
+    return re.search(r"(?:^|/)AV:[LP]\b", _nvd_vector(metrics)) is not None
 
 
 _NVD_VER_RX = re.compile(r"\s*v?(\d+(?:\.\d+)*)(?:[-_.]?(alpha|beta|rc|pre|dev|[a-z])(?![a-z])\.?(\d*))?", re.I)
@@ -27749,11 +27764,13 @@ def _nvd_cpe_version_status(version, cpe_match):
     que comparar, o el cpeMatch no acota ninguna versión concreta — CPE con 'version:*' y
     sin ningún versionStart/End, el caso habitual cuando NIST solo documentó el producto
     como afectado en general, sin precisar rango). El 'p1' de OpenSSH es la edición portable y
-    NVD lo guarda aparte ('7.2' + 'p2'): contra un límite sin 'p' cuenta como la 7.2 a secas.
+    NVD lo guarda aparte ('7.2' + 'p2'): contra un límite sin 'p' cuenta como la 7.2 a secas. Un número
+    suelto ('Samba 4') es CUALQUIER 4.x: solo está en rango si lo están todas.
     Puro → testeable con un cpeMatch fijo, sin red."""
     mine = _nvd_ver_key(version)
     if not mine:
         return "sin_verificar"
+    last = ((mine[0][0], math.inf), 0, "", 0) if not mine[2] and re.match(r"\s*v?\d+(?![\w.])", version) else None
     parts = re.split(r"(?<!\\):", cpe_match.get("criteria") or "")
     cpe_ver = parts[5] if len(parts) > 5 else "*"   # cpe:2.3:a:vendor:producto:VERSION:UPDATE:...
     update = parts[6] if len(parts) > 6 else "*"
@@ -27762,23 +27779,26 @@ def _nvd_cpe_version_status(version, cpe_match):
                "versionEndIncluding", "versionEndExcluding") if cpe_match.get(k)}
     if cpe_ver not in ("*", "-") and not bounds:
         theirs = _nvd_ver_key(cpe_ver + (update if update not in ("*", "-") else ""))
-        if theirs is None:
+        if theirs is None or (last and "." in cpe_ver and theirs[0][0] == mine[0][0]):
             return "sin_verificar"
         same = mine == theirs or (mine[0] == theirs[0] and not theirs[1]
                                   and (update == "*" or mine[2] in ("", "p")) and update in ("*", "-"))
         return "en_rango" if same else "fuera_de_rango"
     if not bounds:
         return "sin_verificar"
+    doubt = False
     for key, bound in bounds.items():
         limit = _nvd_ver_key(bound)
         if limit is None:
             return "sin_verificar"
-        v = (mine[0], 0, "", 0) if mine[2] == "p" and limit[2] != "p" else mine
-        inside = {"versionStartIncluding": v >= limit, "versionStartExcluding": v > limit,
-                  "versionEndIncluding": v <= limit, "versionEndExcluding": v < limit}[key]
-        if not inside:
+        first = (mine[0], 0, "", 0) if mine[2] == "p" and limit[2] != "p" else mine
+        inside = {{"versionStartIncluding": v >= limit, "versionStartExcluding": v > limit,
+                   "versionEndIncluding": v <= limit, "versionEndExcluding": v < limit}[key]
+                  for v in (first, last if last and "." in bound else first)}
+        if inside == {False}:
             return "fuera_de_rango"
-    return "en_rango"
+        doubt = doubt or len(inside) > 1
+    return "sin_verificar" if doubt else "en_rango"
 
 
 # Productos que cambiaron de dueño: NVD reparte sus CVE entre varios fabricantes, o usa otro que nmap
@@ -27843,7 +27863,7 @@ def _nvd_cve_status(version, cve, cpe="", name=""):
 
 def _nvd_parse(body, version="", cpe="", name=""):
     """Parsea el JSON de 'GET .../cves/2.0?...' → lista de
-    {id, sev, nvd_sev, score, desc, status, kev, dos}, ordenada por severidad (critica→baja),
+    {id, sev, nvd_sev, score, desc, status, kev, dos, local}, ordenada por severidad (critica→baja),
     dentro de cada severidad por 'status' (en_rango primero) y luego por score descendente.
     'sev' ya está traducido al vocabulario del informe (NVD_SEV_MAP); sin CVSS puntuado
     cae a 'media' (ni se descarta ni se exagera). 'desc' es la descripción en inglés de
@@ -27871,7 +27891,8 @@ def _nvd_parse(body, version="", cpe="", name=""):
             continue
         out.append({"id": cid, "nvd_sev": nvd_sev, "sev": NVD_SEV_MAP.get(nvd_sev, "media"),
                     "score": score, "desc": " ".join(desc.split()), "status": status,
-                    "kev": cve.get("cisaExploitAdd") or "", "dos": _nvd_only_dos(cve.get("metrics") or {})})
+                    "kev": cve.get("cisaExploitAdd") or "", "dos": _nvd_only_dos(cve.get("metrics") or {}),
+                    "local": _nvd_only_local(cve.get("metrics") or {})})
     out.sort(key=_nvd_sort_key)
     return out
 
@@ -27957,7 +27978,36 @@ def _nvd_unchecked(cves):
             for v in cves or [] if v.get("term") and not v["cves"] and v.get("http_status") != 200]
 
 
-def nvd_cve_search(services, host=None, api_key=None, throttle=None):
+def _nvd_reusable(cves):
+    """¿Sirve con --resume lo guardado de NVD? No si algo quedó sin comprobar, ni si es de una versión
+    (hasta la 2.48) que daba por «en rango» lo que ahora no: se vuelve a consultar. Puro."""
+    return not _nvd_unchecked(cves) and all("local" in c for v in cves or [] for c in v["cves"])
+
+
+def _nvd_service_version(p, samba=""):
+    """Versión con la que comparar en NVD. Para cualquier Samba moderno nmap escribe «4» o, en la 7.94,
+    «4.6.2»: es el texto fijo de su firma, no lo que corre, y con él SambaCry salía en todos los Linux.
+    `samba` es la de verdad, si el footprint la vio. Puro."""
+    ver = (p.get("version") or "").strip()
+    if "samba smbd" in (p.get("product") or "").lower() and ver in ("", "4", "4.6.2", "3.X - 4.X"):
+        return samba or ("4" if ver == "4.6.2" else ver)
+    return ver
+
+
+_DISTRO_PKG_RX = re.compile(r"(?<![a-z])(Ubuntu|Debian|Raspbian|Red ?Hat|RHEL|CentOS|Rocky|AlmaLinux|Oracle Linux|"
+                            r"Amazon Linux|Fedora|openSUSE|SUSE)|[+~.](deb|el)\d", re.I)
+
+
+def _distro_pkg(p, version=""):
+    """Distro que empaqueta ESTE servicio según lo que dice él mismo ('Apache/2.4.41 (Ubuntu)'), o ''. Puro."""
+    text = " ".join((version, p.get("version") or "", re.sub(r"workgroup: \S+", "", p.get("extrainfo") or ""),
+                     (p.get("scripts") or {}).get("http-server-header") or "",
+                     "" if "http" in (p.get("name") or "") else (p.get("banner") or "")[:200]))   # el de una web trae la página
+    m = _DISTRO_PKG_RX.search(text)
+    return (m.group(1) or {"deb": "Debian", "el": "Red Hat"}[m.group(2).lower()]) if m else ""
+
+
+def nvd_cve_search(services, host=None, api_key=None, throttle=None, samba=""):
     """Por cada producto+versión que nmap detectó (mismo agrupado 'uniq' que vuln_search),
     consulta la API 2.0 de NVD por CVEs conocidos. Pregunta por el CPE que da nmap; por texto,
     'Apache httpd' no encuentra ni CVE-2021-41773 (su descripción dice 'Apache HTTP Server').
@@ -27980,7 +28030,7 @@ def nvd_cve_search(services, host=None, api_key=None, throttle=None):
     for p in services:
         prod = (p["product"] or "").strip()
         if prod:
-            uniq.setdefault((prod, (p["version"] or "").strip()), []).append(p)
+            uniq.setdefault((prod, _nvd_service_version(p, samba)), []).append(p)
     throttle = throttle or _nvd_shared_throttle(bool(api_key))
     out, cache = [], {}
     for (prod, ver), ps in uniq.items():
@@ -28004,12 +28054,22 @@ def nvd_cve_search(services, host=None, api_key=None, throttle=None):
                     "term": term_used, "http_status": status, "cves": cves})
         if getattr(cves, "partial", None):
             out[-1]["partial"] = list(cves.partial)
+        distros = [_distro_pkg(p, ver) for p in ps]
+        if all(distros):
+            out[-1]["distro"] = distros[0]
     return out
 
 
 def _cve_hot(c):
-    """¿Merece ir el primero? Ya explotado (KEV), la versión está en el rango y no es solo un DoS. Puro."""
-    return bool(c.get("kev")) and c["status"] == "en_rango" and not c.get("dos")
+    """¿Merece ir el primero? Ya explotado (KEV), la versión está en el rango y sirve desde fuera: ni es
+    solo un DoS ni pide estar ya dentro. Puro."""
+    return bool(c.get("kev")) and c["status"] == "en_rango" and not c.get("dos") and not c.get("local")
+
+
+def _cve_start(v):
+    """¿Es este producto por donde empezar? Algún _cve_hot, y que no lo empaquete una distro: esas parchean
+    sin cambiar el número, y todo Apache de Ubuntu cae en el rango de tres CVE ya explotados. Puro."""
+    return not v.get("distro") and any(map(_cve_hot, v["cves"]))
 
 
 def _cve_cut(found, limit):
@@ -28031,20 +28091,58 @@ def _cve_cut(found, limit):
 
 
 def _cve_row_key(v):
-    """Orden de los productos: primero el que tiene algún _cve_hot; después, por severidad. Puro."""
-    return not any(map(_cve_hot, v["cves"])), min(SEV_ORDER.get(c["sev"], 9) for c in v["cves"])
+    """Orden de los productos: primero por los que empezar (_cve_start); después, por severidad. Puro."""
+    return not _cve_start(v), min(SEV_ORDER.get(c["sev"], 9) for c in v["cves"])
 
 
 def _cve_exploited(cves):
-    """'producto versión: CVE-…, CVE-…' por cada producto con algún _cve_hot: por dónde empezar. Los «sin
-    verificar» y los DoS llevan la marca en la lista, pero no salen aquí. Puro."""
+    """'producto versión: CVE-…, CVE-…' por cada producto por el que empezar (_cve_start). Los demás KEV
+    llevan la marca en la lista, pero no salen aquí. Puro."""
     rows = sorted((v for v in cves or [] if v["cves"]), key=_cve_row_key)
     return [f"{v['product']} {v['version']}: {_some([c['id'] for c in v['cves'] if _cve_hot(c)])}"
-            for v in rows if any(map(_cve_hot, v["cves"]))]
+            for v in rows if _cve_start(v)]
 
 
 def _cve_kev_label(c):
-    return ("YA EXPLOTADO (DoS)" if c.get("dos") else "YA EXPLOTADO") if c.get("kev") else ""
+    return "YA EXPLOTADO" + (" (DoS)" if c.get("dos") else " (local)" if c.get("local") else "") if c.get("kev") else ""
+
+
+def _cve_distro_note(v):
+    """Aviso de un producto con CVE ya explotados que viene empaquetado por una distro, o []. Puro."""
+    return [f"Es el paquete de {v['distro']}: puede llevar ya el parche con este mismo número. Mira la revisión del "
+            "paquete antes de dar por bueno un «YA EXPLOTADO»."] if v.get("distro") and any(map(_cve_hot, v["cves"])) else []
+
+
+_KEV_TIP = ("CISA confirma que se usa en ataques reales, pero aquí solo coincide el número de versión. Lee qué pide "
+            "el CVE (a veces, un módulo o una configuración concreta), mira si se cumple y prueba el PoC a mano.")
+
+
+def _kev_findings(cves, footprints=(), vulns=None):
+    """Un hallazgo por producto con CVE ya explotados y en rango: [{sev, title, cmds}]. Es «alta», no
+    «crítica»: solo coincide la versión. Si lo empaqueta una distro queda en «info» (ver _cve_start). Los
+    CVE que ya nombra otro hallazgo grave no se repiten. Puro."""
+    said = set(re.findall(r"CVE-\d{4}-\d+", " ".join(
+        [t for f in footprints for s, t in f["findings"] if s in ("critica", "alta")]
+        + [v.get("known_note") or "" for v in vulns or []])))
+    local_poc: dict = {}
+    for v in vulns or []:
+        for e in v["exploits"]:
+            for cve in re.findall(r"CVE-\d{4}-\d+", e.get("codes") or ""):
+                local_poc.setdefault(cve, e["edb"])
+    out = []
+    for v in sorted((v for v in cves or [] if v["cves"]), key=_cve_row_key):
+        ids = [c["id"] for c in v["cves"] if _cve_hot(c) and c["id"] not in said]
+        if not ids:
+            continue
+        name = f"{v['product']} {v['version']}".strip()
+        out.append({"sev": "alta" if _cve_start(v) else "info",
+                    "title": f"{name} (puerto {', '.join(map(str, v['ports']))}): {_some(ids)} — ya "
+                             f"{'usado' if len(ids) == 1 else 'usados'} en ataques reales (KEV de CISA). Coincide por versión"
+                             + (f", pero es el paquete de {v['distro']} y puede llevar ya el parche" if v.get("distro")
+                                else ", sin comprobar"),
+                    "cmds": [f"searchsploit -x {local_poc[i]}   # PoC local de {i}" if i in local_poc
+                             else f"searchsploit --cve {i[4:]}   # ¿hay PoC para {i}?" for i in ids[:2]]})
+    return out
 
 
 def _some(items, limit=5):
@@ -28083,6 +28181,7 @@ def render_cves(cves):
     for v in rows:
         pstr = ",".join(map(str, v["ports"]))
         shown, notes = _cve_cut(v["cves"], 12)
+        notes += _cve_distro_note(v)
         print(f"\n  {C_BOLD}{C_CYAN}▸ {_vis_line(v['product'])} {_vis_line(v['version'])}{C_RESET} "
               f"{C_GREY}({pstr}) · término: {_vis_line(v['term'])}{C_RESET}")
         for c in shown:
@@ -28467,12 +28566,13 @@ def _card_order(card):
     return SEV_ORDER.get(card["sev"], 9), not card["cmds"], not card.get("targeted")
 
 
-def quick_wins(footprints, vulns=None):
+def quick_wins(footprints, vulns=None, cves=None):
     """De todos los footprints extrae lo más accionable (hallazgos críticos/altos) y
     le asocia los comandos concretos del propio protocolo para explotarlo. Si se pasa
     `vulns` (de vuln_search), también saca ahí las filas known=True — un producto
     identificado por KNOWN_VULN_WEB_PRODUCTS es crítico aunque el searchsploit local
-    no tenga copia del exploit (no depende de que exploit-db esté actualizado).
+    no tenga copia del exploit (no depende de que exploit-db esté actualizado). De `cves`
+    (de nvd_cve_search), los productos con CVE ya explotados (ver _kev_findings).
     Alimenta la caja de 'quick wins' de pantalla, HTML y Markdown.
 
     Los next-steps se buscan en TODO el protocolo (anónimo + credenciales por defecto +
@@ -28536,6 +28636,7 @@ def quick_wins(footprints, vulns=None):
         wins.append({"sev": "critica",
                      "title": f"{v['product']} en puerto {v['ports'][0]}: {v['known_note']}",
                      "cmds": cmds, "targeted": True})   # searchsploit -x <edb> es específico del producto
+    wins += [dict(k, tip=_KEV_TIP, targeted=True) for k in _kev_findings(cves, footprints, vulns) if k["sev"] == "alta"]
     # A igual severidad, un simple «credencial válida» va detrás de lo que aporta un secreto o una cuenta.
     wins.sort(key=lambda w: (SEV_ORDER.get(w["sev"], 9), "credencial aportada válida" in w["title"]))
     # Dedup DESPUÉS de ordenar: un MISMO next-step se muestra una sola vez, en el win de MAYOR
@@ -28629,12 +28730,12 @@ def _fmt_elapsed(seconds):
     return " ".join(parts)
 
 
-def print_run_summary(ip, name, base, services, host, footprints, vulns, elapsed):
+def print_run_summary(ip, name, base, services, host, footprints, vulns, elapsed, cves=None):
     """Resumen final de UN objetivo, impreso SIEMPRE al terminar run_one: lo esencial de un
     vistazo (tiempo, puertos, protocolos, hallazgos por severidad, el mejor 'por dónde
     empezar' y la ruta del informe). Tras un escaneo largo evita rebuscar hacia arriba en la
     terminal — es el '¿y ahora qué?' resuelto en pocas líneas."""
-    findings = _all_findings(services, host, footprints, vulns)
+    findings = _all_findings(services, host, footprints, vulns, cves)
     counts = {}
     for sev, _ in findings:
         counts[sev] = counts.get(sev, 0) + 1
@@ -28653,7 +28754,7 @@ def print_run_summary(ip, name, base, services, host, footprints, vulns, elapsed
              "critica": C_RED + C_BOLD}.get(_pt["band"], C_GREY)
     lines.append(f"Exposición: {_pcol}{_expo_label(_pt['band'])} · postura {_pt['score']}/100{C_RESET}   "
                  f"{C_GREY}· heurística de triage, no compromiso confirmado{C_RESET}")
-    wins = quick_wins(footprints, vulns)
+    wins = quick_wins(footprints, vulns, cves)
     if wins:
         w = wins[0]
         col = C_RED + C_BOLD if w["sev"] == "critica" else C_RED
@@ -29491,9 +29592,9 @@ def _group_footprints_by_protocol(footprints):
     return out
 
 
-def _all_findings(services, host, footprints, vulns):
+def _all_findings(services, host, footprints, vulns, cves=None):
     """Hallazgos agregados: footprints + highlight() (NSE destacado) + resumen de
-    exploits de searchsploit por producto — el MISMO conjunto para HTML, Markdown y
+    exploits de searchsploit por producto + CVE ya explotados (--cve) — el MISMO conjunto para HTML, Markdown y
     findings.json (antes cada informe se quedaba con un subconjunto distinto: el JSON
     solo tenía footprints, y Markdown se perdía el resumen de exploits que sí sale en HTML)."""
     all_findings = []
@@ -29516,6 +29617,7 @@ def _all_findings(services, host, footprints, vulns):
             ids = ", ".join(f"EDB-{e['edb']}" for e in exps[:4])
             all_findings.append((sev, f"{v['product']} {v['version']}: {len(v['exploits'])} exploits "
                                  f"en exploit-db (peor: {worst}; {ids}…) — verificar"))
+    all_findings += [(k["sev"], k["title"]) for k in _kev_findings(cves, footprints, vulns)]
     # Dedup conservando orden: el MISMO hallazgo puede venir de varias fases (p. ej. anónimo y
     # con credencial), y repetirlo solo añade ruido al informe.
     # El MISMO hecho visto con otra severidad, o confirmado con otra credencial («(cred X)»), es UN
@@ -29880,6 +29982,7 @@ def _html_cve_block(cves):
     for v in rows_c:
         pstr = ",".join(map(str, v["ports"]))
         shown, notes = _cve_cut(v["cves"], 10)
+        notes += _cve_distro_note(v)
         _crows = []
         for c in shown:
             _score = f' CVSS {c["score"]}' if c.get("score") is not None else ""
@@ -30040,9 +30143,9 @@ def _html_appendices(all_findings):
 
 def build_html(ip, services, host, footprints, vulns, domains, web_hits, vhosts, extra_domain, when,
                preliminary=False, no_fuzz=False, cves=None):
-    all_findings = _all_findings(services, host, footprints, vulns)
+    all_findings = _all_findings(services, host, footprints, vulns, cves)
     sev_bar_html, n_cards, actionable_html, context_html = _html_actionable_block(
-        all_findings, quick_wins(footprints, vulns))
+        all_findings, quick_wins(footprints, vulns, cves))
     cards_html, _bandcol, _pt = _html_cards(services, footprints, all_findings)
     ports_tbl = _html_ports_table(services)
     fp_html, fp_toc = _html_footprint_sections(footprints)
@@ -30148,7 +30251,7 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
     if names:
         L += [f"`/etc/hosts`: `{ip} {' '.join(names)}`", ""]
 
-    wins = quick_wins(footprints, vulns)
+    wins = quick_wins(footprints, vulns, cves)
     if wins:
         L += [f"## ★ Quick wins ({len(wins)})", ""]
         for w in wins[:15]:
@@ -30161,7 +30264,7 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
             L.append(f"- _… y {len(wins) - 15} más (ver la sección de Hallazgos más abajo)_")
         L.append("")
 
-    all_findings = _all_findings(services, host, footprints, vulns)
+    all_findings = _all_findings(services, host, footprints, vulns, cves)
     if all_findings:
         _sc = {}
         for s, _ in all_findings:
@@ -30250,6 +30353,7 @@ def build_markdown(ip, services, host, footprints, vulns, domains, web_hits, vho
         for v in rows_c:
             L.append(f"### {_md_esc(v['product'])} {_md_esc(v['version'])} ({','.join(map(str, v['ports']))})")
             shown, notes = _cve_cut(v["cves"], 15)
+            notes += _cve_distro_note(v)
             for c in shown:
                 _score = f" CVSS {c['score']}" if c.get("score") is not None else ""
                 _kev = f"**{_cve_kev_label(c)}** (CISA, {_md_esc(c['kev'])}) — " if c.get("kev") else ""
@@ -30388,7 +30492,7 @@ def write_reports(base, ip, services, host, footprints, vulns, domains, web_hits
     # agregar o serializar se avisa pero no deja el JSON sin escribir ni tumba el resto.
     try:
         domains_out = sorted(set(domains) | ({extra_domain} if extra_domain else set()))
-        _fin_json = _all_findings(services, host, footprints, vulns)
+        _fin_json = _all_findings(services, host, footprints, vulns, cves)
         data = {
             "target": ip, "name": name or "", "generated": when, "preliminary": preliminary,
             "palantir_version": __version__,
@@ -33491,7 +33595,7 @@ def run_one(ip, name, args, folder=None):
     # TAMBIÉN pide --cve explícitamente — un --resume sin --cve no debe mostrar datos de
     # NVD que el operador no pidió en ESTA invocación, aunque el run anterior sí los tuviera.
     if args.cve:
-        if "cve" in prev_phases and not _nvd_unchecked((prev or {}).get("cves")):
+        if "cve" in prev_phases and _nvd_reusable((prev or {}).get("cves")):
             cves = prev.get("cves") or []
             if cves:
                 info(f"[--resume] CVEs (NVD) reutilizados del run anterior ({len(cves)} producto(s) "
@@ -33499,7 +33603,7 @@ def run_one(ip, name, args, folder=None):
             cve_ok = True
         else:
             try:
-                cves = nvd_cve_search(services, host, api_key=args.nvd_key)
+                cves = nvd_cve_search(services, host, api_key=args.nvd_key, samba=_samba_version_text(footprints))
                 render_cves(cves)
                 _nvd_bad = _nvd_unchecked(cves)
                 if _nvd_bad:
@@ -34341,7 +34445,7 @@ def run_one(ip, name, args, folder=None):
         if _vh_all and (NIKTO or NUCLEI or CMS_SCAN or CRAWL):
             scan_gaps.append(f"Los escáneres web opt-in no se lanzan contra los vhosts ({', '.join(_vh_all[:6])}): "
                              "repite con --vhost <nombre>.")
-        render_quick_wins(quick_wins(footprints, vulns))   # lo más accionable, al final y bien visible
+        render_quick_wins(quick_wins(footprints, vulns, cves))   # lo más accionable, al final y bien visible
         _check_abort()   # el fuzzing se traga el Ctrl-C: que un run abortado no conste como completo
         completed = True
     finally:
@@ -34375,7 +34479,7 @@ def run_one(ip, name, args, folder=None):
         # seguir, sin tener que rebuscar hacia arriba tras un escaneo largo.
         try:
             print_run_summary(ip, name, base, services, host, footprints, vulns,
-                              time.monotonic() - _t0)
+                              time.monotonic() - _t0, cves=cves)
         except Exception as _e:
             warn(f"no pude imprimir el resumen final: {_e}")
 

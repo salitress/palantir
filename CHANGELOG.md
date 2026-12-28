@@ -6,6 +6,21 @@ commit log — see `git log` for that.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows [Semantic Versioning](https://semver.org/).
 
+## [2.49.0] - 2026-12-28
+
+### Added
+- **Los CVE ya explotados (`--cve`) llegan a Quick wins, a los hallazgos y al resumen final**, con su comando para
+  buscar el PoC. Con un Apache 2.4.49 el resumen decía «exposición media» y no nombraba CVE-2021-41773. Son «alta»,
+  no «crítica»: solo coincide la versión.
+- Los CVE ya explotados que piden estar dentro de la máquina llevan `(local)` y no son «Empieza por…».
+
+### Fixed
+- **`--cve` decía «Empieza por…» en casi cualquier Linux.** Un Apache u OpenSSH empaquetado por Ubuntu, Debian o Red Hat
+  cae en el rango aunque lleve el parche: ahora queda en `info` y dice de qué distro es.
+- **`--cve` daba SambaCry por «en rango» en todo Samba moderno**: el «4» (o «4.6.2») de nmap es un texto fijo, no la
+  versión. Se usa la real, si el listado de shares la enseña; si no, sale «sin verificar».
+- Con `--resume`, los CVE que guardó una versión anterior se vuelven a consultar: arrastraban esos dos fallos.
+
 ## [2.48.0] - 2026-12-28
 
 ### Added

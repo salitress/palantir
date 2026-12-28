@@ -4628,6 +4628,64 @@ def _selftest_aud_nucleo():
     for text in (_quiet(render_cves, old)[1], _html_cve_block(old)[0]):
         assert "Empieza por" not in text, text
 
+    # y llegan a Quick wins, a los hallazgos y al resumen final, con el mismo texto en todas partes. «Alta», no
+    # «crítica»: solo coincide la versión. Uno que pide estar dentro de la máquina, o un DoS, no.
+    kev[1]["cves"].append(_c(6, kev="2024-01-02", local=True))
+    title = ("nuevo 2 (puerto 2): CVE-2001-7 — ya usado en ataques reales (KEV de CISA). Coincide por versión, sin comprobar")
+    assert _all_findings([], {}, [], None, kev) == [("alta", title)] and _confidence_for("alta", title) == "heuristico"
+    wins = quick_wins([], None, kev)
+    assert [(w["sev"], w["title"], w["cmds"]) for w in wins] == [
+        ("alta", title, ["searchsploit --cve 2001-7   # ¿hay PoC para CVE-2001-7?"])] and wins[0]["tip"], wins
+    assert quick_wins([], None, old) == quick_wins([], None, None) == [] == _all_findings([], {}, [], None, old)
+    assert [t for t, _c2 in _actionable_cards(_all_findings([], {}, [], None, kev), wins)] == [title]
+    _r, shown = _quiet(print_run_summary, "192.0.2.1", "", Path("/no/existe"), [], {}, [], None, 1, cves=kev)
+    shown = re.sub(r"[\s│]+", " ", _ANSI_RE.sub("", shown))
+    assert "Empieza por: [alta] nuevo 2 (puerto 2): CVE-2001-7" in shown and "Exposición: alta" in shown, shown
+    with tempfile.TemporaryDirectory() as td:
+        _quiet(write_reports, Path(td), "192.0.2.1", [], {}, [], None, [], {}, [], None, quiet=True, cves=kev)
+        data = json.loads((Path(td) / "findings.json").read_text())
+        assert [f["text"] for f in data["findings"]] == [title] and data["posture"]["band"] == "alta", data["findings"]
+        for name in ("report.html", "report.md"):
+            assert "searchsploit --cve 2001-7" in (Path(td) / name).read_text(), name
+    # con el PoC en la copia local de exploit-db, su comando; si otro hallazgo grave ya nombra el CVE, no se repite
+    poc = [{"product": "nuevo", "version": "2", "ports": [2], "known": False, "known_note": "",
+            "exploits": [{"edb": "77", "sev": "alta", "title": "t", "codes": "OSVDB-1;CVE-2001-7"}]}]
+    assert _kev_findings(kev, vulns=poc)[0]["cmds"] == ["searchsploit -x 77   # PoC local de CVE-2001-7"]
+    for sev, n in (("critica", 0), ("info", 1)):
+        assert len(_kev_findings(kev, [{"findings": [(sev, "NSE: CVE-2001-7")]}])) == n, sev
+    assert _kev_findings(kev, vulns=[dict(poc[0], known_note="CVE-2001-7: RCE")]) == []
+    # el paquete de una distro suele traer el parche con el mismo número: se dice, pero no es por donde empezar
+    pkg = [dict(kev[1], distro="Ubuntu")]
+    assert _cve_exploited(pkg) == quick_wins([], None, pkg) == [], pkg
+    (sev, text), = _all_findings([], {}, [], None, pkg)
+    assert sev == "info" and "es el paquete de Ubuntu" in text, (sev, text)
+    md = build_markdown("192.0.2.1", [], {}, [], None, [], {}, [], None, "hoy", cves=pkg)
+    for text in (_ANSI_RE.sub("", _quiet(render_cves, pkg)[1]), _html_cve_block(pkg)[0], md):
+        assert "Es el paquete de Ubuntu" in text and "Empieza por" not in text and "YA EXPLOTADO" in text, text
+    assert _cve_kev_label(kev[1]["cves"][-1]) == "YA EXPLOTADO (local)"
+    assert "Es el paquete" not in _quiet(render_cves, [dict(old[0], distro="Ubuntu")])[1]
+    for want, p in (("Ubuntu", {"version": "2.4.41", "extrainfo": "(Ubuntu)"}), ("", {"version": "2.4.49", "extrainfo": "(Unix)"}),
+                    ("ubuntu", {"version": "5.7.33-0ubuntu0.18.04.1"}), ("Debian", {"version": "9.2p1", "banner": "x 2+deb12u3"}),
+                    ("Red Hat", {"version": "8.0-1.el8"}), ("", {"extrainfo": "workgroup: DEBIAN"}),
+                    ("", {"name": "http", "banner": "<p>Instálalo en Debian</p>"}),
+                    ("CentOS", {"scripts": {"http-server-header": "Apache/2.4.6 (CentOS)"}})):
+        assert _distro_pkg(p) == want, (want, p, _distro_pkg(p))
+
+    # nvd_cve_search: la distro, solo si lo dicen todos los puertos de ese producto y versión; Samba, con su versión real
+    ubu = dict(web[0], extrainfo="(Ubuntu)")
+    smb = {"port": 445, "name": "smb", "product": "Samba smbd", "version": "4.6.2", "cpe": []}
+    with _patched(_nvd_query_one=lambda *a, **k: (200, [_c(1)])):
+        for ports, want in (([ubu], "Ubuntu"), ([ubu, dict(web[0], port=81)], None)):
+            assert _quiet(nvd_cve_search, ports)[0][0].get("distro") == want, ports
+        for real, want in (("", ("4", None)), ("4.13.13-Debian", ("4.13.13-Debian", "Debian"))):
+            row = _quiet(nvd_cve_search, [smb], samba=real)[0][0]
+            assert (row["version"], row.get("distro")) == want, row
+    assert _nvd_service_version(dict(smb, version="4.3.11-Ubuntu"), "4.9.9") == "4.3.11-Ubuntu"
+    assert _nvd_service_version(dict(smb, product="otro")) == "4.6.2"
+    done = [dict(old[0], cves=[_c(1, local=False)])]
+    assert _nvd_reusable(done) and _nvd_reusable([]) and _nvd_reusable(None) and not _nvd_reusable(old)
+    assert not _nvd_reusable([*done, {"product": "x", "version": "1", "term": "x", "http_status": 503, "cves": []}])
+
     # NUC-14: un UDP sin respuesta no es un puerto abierto, y queda como no comprobado
     mute = dict(svc[0], port=161, proto="udp", state="open|filtered", name="snmp", scripts={}, ip="192.0.2.1")
     both = [dict(svc[0], scripts={}, ip="192.0.2.1"), mute]
@@ -8462,6 +8520,7 @@ def _selftest_impl():
         {"cmd": "nxc smb ... --shares", "ok": True,
          "output": "SMB  10.0.0.1  445  X  IPC$   IPC Service (Samba 4.13.13-Debian)", "note": ""}]}]
     assert _detect_samba_version(_samba_fp) == (4, 13, 13)
+    assert _samba_version_text(_samba_fp) == "4.13.13-Debian" and _samba_version_text([]) == ""
     assert _detect_samba_version([{"proto": "smb", "steps": [{"cmd": "x", "ok": True, "output": "", "note": ""}]}]) is None
     assert _detect_samba_version([]) is None   # sin footprint SMB: no revienta
 
@@ -18057,7 +18116,15 @@ def _selftest_impl():
             ("2.4", {**_cve_cpe_star, "versionEndIncluding": "2.4.0"}, "en_rango"),
             ("3.0.20-Debian", {**_cve_cpe_star, "versionEndIncluding": "3.0.20"}, "en_rango"),
             ("3.X - 4.X", {**_cve_cpe_star, "versionEndExcluding": "4.6"}, "sin_verificar"),
-            ("9.6.0 or later", {**_cve_cpe_star, "versionEndExcluding": "9.5"}, "sin_verificar")):
+            ("9.6.0 or later", {**_cve_cpe_star, "versionEndExcluding": "9.5"}, "sin_verificar"),
+            # «4» a secas es cualquier 4.x: con SambaCry (3.5.0 - 4.4.14) no se sabe
+            ("4", {**_cve_cpe_star, "versionStartIncluding": "3.5.0", "versionEndExcluding": "4.4.14"}, "sin_verificar"),
+            ("4", {**_cve_cpe_star, "versionStartIncluding": "4.0.0", "versionEndExcluding": "5.0"}, "en_rango"),
+            ("4", {**_cve_cpe_star, "versionEndExcluding": "3.6.4"}, "fuera_de_rango"),
+            ("4", {**_cve_cpe_star, "versionStartIncluding": "4.5.0", "versionEndExcluding": "4.6"}, "sin_verificar"),
+            ("4", {"criteria": "cpe:2.3:a:samba:samba:4.0.0:*:*:*:*:*:*:*"}, "sin_verificar"),
+            ("4", {"criteria": "cpe:2.3:a:samba:samba:3.0.0:*:*:*:*:*:*:*"}, "fuera_de_rango"),
+            ("10", {**_cve_cpe_star, "versionEndIncluding": "10"}, "en_rango")):
         assert _nvd_cpe_version_status(_v, _cm) == _want, (_v, _cm, _nvd_cpe_version_status(_v, _cm))
 
     # Solo cuenta el producto buscado: por texto, OpenSSH 8.2 salía «en rango» de Shellshock (bash).
@@ -18091,6 +18158,9 @@ def _selftest_impl():
         {"cve": {"id": "CVE-2024-2", "metrics": {"cvssMetricV2": [{"cvssData": {"vectorString": "AV:N/AC:L/Au:N/C:P/I:N/A:P"}}]},
                  **_cve_other}},
         {"cve": {"id": "CVE-2024-3", **_cve_a}}]}), "2.4.49", cpe="apache:http_server")
+    assert [_nvd_only_local({"cvssMetricV31": [{"cvssData": {"vectorString": v}}]}) for v in (
+        "CVSS:3.1/AV:L/AC:L", "AV:L/AC:L/Au:N", "CVSS:3.1/AV:P/AC:L", "CVSS:3.1/AV:N/AC:L", "CVSS:3.1/AV:A/AC:L")] == [
+        True, True, True, False, False] and _nvd_only_local({}) is False
     assert [(c["id"], c["kev"], c["dos"], c["desc"]) for c in _cve_kev] == [
         ("CVE-2024-1", "2024-01-02", True, "a b"), ("CVE-2024-2", "", False, "")], _cve_kev
 
